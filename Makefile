@@ -27,6 +27,7 @@ export ONEZ_HOST_DEVELOPER_DIR := $(if $(MACOS_SDK),$(DEVELOPER_DIR),)
 ZIG = $(if $(MACOS_SDK),env DEVELOPER_DIR=$(CURDIR)/.no-macos-sdk ,)zig
 
 TIMEOUT := 45
+MAKEFLAGS += -j4
 
 all: build test
 
