@@ -160,6 +160,7 @@ pub fn build(b: *std.Build) void {
 
     // Update golden files step
     const update_golden_step = b.step("update-golden", "Update golden files for integration tests");
+    update_golden_step.dependOn(&install_toy_shared.step);
     var update_files = b.addUpdateSourceFiles();
 
     case_library_installs = b.allocator.dupe(*std.Build.Step, &.{ &install_toy_shared.step }) catch @panic("OOM");
