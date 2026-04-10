@@ -26,7 +26,8 @@ export ONEZ_HOST_DEVELOPER_DIR := $(if $(MACOS_SDK),$(DEVELOPER_DIR),)
 # execs its argument directly and cannot parse an assignment.
 ZIG = $(if $(MACOS_SDK),env DEVELOPER_DIR=$(CURDIR)/.no-macos-sdk ,)zig
 
-TIMEOUT := 60
+TARGET_TIMEOUT ?= 60
+TEST_CASE_TIMEOUT ?= 10
 MAKEFLAGS += -j4
 ZIG_PREFIX ?= zig-out
 DOCKER_IMAGE ?= gcr.io/$(GCP_PROJECT_ID)/zag:v0.15.2
@@ -34,10 +35,10 @@ DOCKER_IMAGE ?= gcr.io/$(GCP_PROJECT_ID)/zag:v0.15.2
 all: build test
 
 build: ## Build the project (default)
-	( time $(ZIG) build --prefix $(ZIG_PREFIX) )
+	$(ZIG) build --prefix $(ZIG_PREFIX)
 
 release: ## Build with optimizations
-	( time $(ZIG) build --release --prefix $(ZIG_PREFIX) )
+	$(ZIG) build --release --prefix $(ZIG_PREFIX)
 
 run: build ## Build and run the 1z interpreter
 	./$(ZIG_PREFIX)/bin/1z $(ARGS)
@@ -46,46 +47,52 @@ fmt: build ## Format zig and 1z source files
 	$(ZIG) fmt src/ build.zig
 	./$(ZIG_PREFIX)/bin/1z fmt $$(find . \( -path './.zig-cache' -o -path './$(ZIG_PREFIX)' \) -prune -o -name '*.1z' -print)
 
-test: unit-test integration-test fmt-test eager-test lsp-test aot-test ## Run all tests
+test: ## Run all tests
+	timeout $(TARGET_TIMEOUT) $(ZIG) build test --prefix $(ZIG_PREFIX) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT)
+	timeout $(TARGET_TIMEOUT) $(ZIG) build integration-test --prefix $(ZIG_PREFIX) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT)
+	timeout $(TARGET_TIMEOUT) $(ZIG) build fmt-test --prefix $(ZIG_PREFIX) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT)
+	timeout $(TARGET_TIMEOUT) $(ZIG) build eager-integration-test --prefix $(ZIG_PREFIX) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT)
+	timeout $(TARGET_TIMEOUT) $(ZIG) build lsp-test --prefix $(ZIG_PREFIX) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT)
+	timeout $(TARGET_TIMEOUT) $(ZIG) build aot-test --prefix $(ZIG_PREFIX) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT)
 
 unit-test: ## Run unit tests
-	( time timeout $(TIMEOUT) $(ZIG) build test --prefix $(ZIG_PREFIX) $(if $(VERBOSE),--summary all,) )
+	timeout $(TARGET_TIMEOUT) $(ZIG) build test --prefix $(ZIG_PREFIX) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT)
 
 integration-test: ## Run integration tests
-	( time timeout $(TIMEOUT) $(ZIG) build integration-test --prefix $(ZIG_PREFIX) $(if $(VERBOSE),--summary all,) )
+	timeout $(TARGET_TIMEOUT) $(ZIG) build integration-test --prefix $(ZIG_PREFIX) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT)
 
 jit-build: ## Build only the 1z-jit binary
-	( time timeout $(TIMEOUT) $(ZIG) build jit-build --prefix $(ZIG_PREFIX) )
+	timeout $(TIMEOUT) $(ZIG) build jit-build --prefix $(ZIG_PREFIX)
 
 jit-test: ## Run integration tests with JIT auto-compilation
-	( time timeout $(TIMEOUT) $(ZIG) build jit-integration-test --prefix $(ZIG_PREFIX) $(if $(VERBOSE),--summary all,) )
+	timeout $(TIMEOUT) $(ZIG) build jit-integration-test --prefix $(ZIG_PREFIX) $(if $(VERBOSE),--summary all,)
 
 eager-test: ## Run integration tests with eager compilation
-	( time timeout $(TIMEOUT) $(ZIG) build eager-integration-test --prefix $(ZIG_PREFIX) $(if $(VERBOSE),--summary all,) )
+	timeout $(TARGET_TIMEOUT) $(ZIG) build eager-integration-test --prefix $(ZIG_PREFIX) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT)
 
 fmt-test: ## Run formatter tests
-	( time timeout $(TIMEOUT) $(ZIG) build fmt-test --prefix $(ZIG_PREFIX) $(if $(VERBOSE),--summary all,) )
+	timeout $(TARGET_TIMEOUT) $(ZIG) build fmt-test --prefix $(ZIG_PREFIX) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT)
 
 lint: ## Check src/ and lib/ comments for em-dash and prose double-dash usage
 	./scripts/lint-dashes.sh
 
 aot-test: ## Run AOT build integration tests
-	( time timeout $(TIMEOUT) $(ZIG) build aot-test --prefix $(ZIG_PREFIX) $(if $(VERBOSE),--summary all,) )
+	timeout $(TARGET_TIMEOUT) $(ZIG) build aot-test --prefix $(ZIG_PREFIX) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT)
 
 lsp-test: ## Run LSP server tests
-	( time timeout $(TIMEOUT) $(ZIG) build lsp-test --prefix $(ZIG_PREFIX) $(if $(VERBOSE),--summary all,) )
+	timeout $(TARGET_TIMEOUT) $(ZIG) build lsp-test --prefix $(ZIG_PREFIX) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT)
 
 update-aot-golden: ## Update AOT test golden files
-	( time timeout $(TIMEOUT) $(ZIG) build update-aot-golden --prefix $(ZIG_PREFIX) )
+	timeout $(TARGET_TIMEOUT) $(ZIG) build update-aot-golden --prefix $(ZIG_PREFIX)
 
 update-lsp-golden: ## Update LSP test golden files
-	( time timeout $(TIMEOUT) $(ZIG) build update-lsp-golden --prefix $(ZIG_PREFIX) )
+	timeout $(TARGET_TIMEOUT) $(ZIG) build update-lsp-golden --prefix $(ZIG_PREFIX)
 
 update-golden: ## Update integration test golden files
-	( time timeout $(TIMEOUT) $(ZIG) build update-golden )
+	timeout $(TARGET_TIMEOUT) $(ZIG) build update-golden --prefix $(ZIG_PREFIX)
 
 update-fmt-golden: ## Update formatter test golden files
-	( time timeout $(TIMEOUT) $(ZIG) build update-fmt-golden )
+	timeout $(TARGET_TIMEOUT) $(ZIG) build update-fmt-golden --prefix $(ZIG_PREFIX)
 
 BENCHMARK_FILES := $(wildcard tests/benchmark/*.1z)
 
