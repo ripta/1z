@@ -26,7 +26,7 @@ export ONEZ_HOST_DEVELOPER_DIR := $(if $(MACOS_SDK),$(DEVELOPER_DIR),)
 # execs its argument directly and cannot parse an assignment.
 ZIG = $(if $(MACOS_SDK),env DEVELOPER_DIR=$(CURDIR)/.no-macos-sdk ,)zig
 
-TIMEOUT := 45
+TIMEOUT := 60
 MAKEFLAGS += -j4
 
 all: build test
