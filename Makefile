@@ -26,7 +26,6 @@ export ONEZ_HOST_DEVELOPER_DIR := $(if $(MACOS_SDK),$(DEVELOPER_DIR),)
 # execs its argument directly and cannot parse an assignment.
 ZIG = $(if $(MACOS_SDK),env DEVELOPER_DIR=$(CURDIR)/.no-macos-sdk ,)zig
 
-ONE_Z_FILES := $(shell find . -name '*.1z' -not -path './.zig-cache/*' -not -path './zig-out/*')
 TIMEOUT := 45
 
 all: build test
@@ -42,7 +41,7 @@ run: build ## Build and run the 1z interpreter
 
 fmt: build ## Format zig and 1z source files
 	$(ZIG) fmt src/ build.zig
-	./zig-out/bin/1z fmt $(ONE_Z_FILES)
+	./zig-out/bin/1z fmt $$(find . \( -path './.zig-cache' -o -path './zig-out' \) -prune -o -name '*.1z' -print)
 
 test: unit-test integration-test fmt-test eager-test lsp-test aot-test ## Run all tests
 
@@ -68,16 +67,16 @@ lint: ## Check src/ and lib/ comments for em-dash and prose double-dash usage
 	./scripts/lint-dashes.sh
 
 aot-test: ## Run AOT build integration tests
-	timeout $(TIMEOUT) zig build aot-test $(if $(VERBOSE),--summary all,)
+	timeout $(TIMEOUT) $(ZIG) build aot-test $(if $(VERBOSE),--summary all,)
 
 lsp-test: ## Run LSP server tests
-	timeout $(TIMEOUT) zig build lsp-test $(if $(VERBOSE),--summary all,)
+	timeout $(TIMEOUT) $(ZIG) build lsp-test $(if $(VERBOSE),--summary all,)
 
 update-aot-golden: ## Update AOT test golden files
-	timeout $(TIMEOUT) zig build update-aot-golden
+	timeout $(TIMEOUT) $(ZIG) build update-aot-golden
 
 update-lsp-golden: ## Update LSP test golden files
-	timeout $(TIMEOUT) zig build update-lsp-golden
+	timeout $(TIMEOUT) $(ZIG) build update-lsp-golden
 
 update-golden: ## Update integration test golden files
 	( time timeout $(TIMEOUT) $(ZIG) build update-golden )
