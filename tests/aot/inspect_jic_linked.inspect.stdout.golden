@@ -1,0 +1,8 @@
+kind: aot-binary
+target: <target>
+build-mode: <build-mode>
+interpreter: linked=yes, fallback=true, locked=no
+aot-callbacks: jit-interpreted-call=yes
+runtime-image: present=no
+1z-version: <version>
+prelude-hash: <prelude-hash>
