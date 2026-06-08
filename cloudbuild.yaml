@@ -29,6 +29,17 @@ steps:
         make test TARGET_TIMEOUT=2400 TEST_CASE_TIMEOUT=60 VERBOSE=1
         make run ARGS=./examples/showcase.1z
 
+  - name: '1z-build:local'
+    env:
+      - ZIG_GLOBAL_CACHE_DIR=/home/build/.cache/zig
+      - ZIG_LOCAL_CACHE_DIR=/home/build/.zig-cache
+    entrypoint: 'bash'
+    args:
+      - -c
+      - |
+        set -eux
+        make baremetal-riscv64-test TARGET_TIMEOUT=300
+
 timeout: 7200s
 
 # The test step scales with cores. On the same commit, 8 vCPUs finish in 9.5 minutes against 60 on
