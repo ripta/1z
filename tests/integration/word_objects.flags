@@ -1,1 +1,2 @@
 --no-jit
+--test-timeout=30
