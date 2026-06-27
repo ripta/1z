@@ -10,6 +10,10 @@
 \ symbol, so Debian's ICU 76 exports `u_errorName_76` and not `u_errorName`. It also ships the
 \ unversioned `libicuuc.so` only in its -dev package. Supporting Linux means learning the ICU
 \ version at build time and opening `libicuuc.so.<major>` with suffixed names.
+\
+\ The library is chosen at parse time via the `target-os` accessor, so only the
+\ build target's branch reaches an AOT binary. A cross-build to an unenumerated
+\ target such as `freestanding` fails at the accessor by construction.
 
 use "ffi" ;
 
@@ -22,7 +26,10 @@ sys-info "os" @get "macos" = not [
   f "i18n supports only macOS for now; ICU on Linux exports version-suffixed symbols" EICUError make-error throw
 ] when
 
-"icucore" lib-open
+target-os choose{
+  macos: [ "icucore" lib-open ]
+  linux: [ "icuuc" lib-open ]
+}
 
 ffi-def{
   (u-error-name):    "u_errorName" ffi{ i32 -> cstring }
