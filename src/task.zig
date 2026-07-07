@@ -242,6 +242,12 @@ pub const TaskScope = struct {
     /// afterwards starts with its cancellation pending, so a scope body that is still spawning
     /// cannot outlive the cancel.
     owner_cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// When true, the first child to finish with any status fires the
+    /// sibling-cancellation cascade, not only a failing child. `with-timeout`
+    /// sets this so its winner cancels the loser: the main task cancels the
+    /// timer when it completes, and the timer cancels the main task when it
+    /// fires.
+    race_first_finisher: bool = false,
     /// Fire-and-forget detached tasks. Not in `children`, so they are never
     /// walked by sibling cancellation or `firstFailedChildError`. Reaped at
     /// their own completion, so this holds only in-flight detached tasks.
