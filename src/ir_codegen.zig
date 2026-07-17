@@ -9418,7 +9418,7 @@ pub fn emitProgramC(
             var ic: u8 = 0;
             while (ic <= max_discovered_quotation_arity) : (ic += 1) {
                 var dreason: ?NotCompilableReason = null;
-                const dres = emitWordCAotPass(q.instructions, ic, 0, q.c_name, q.c_name, resolver, null, &compiled_names, null, null, null, allocator, null, null, &dreason, null, null, interp_ctx, null, null, null, slot_maps_ptr, emit_slot_table_literals, q.source_file, strict_interpreter_free, false) catch {
+                const dres = emitWordCAotPass(q.instructions, ic, 0, q.c_name, q.c_name, resolver, null, &compiled_names, null, null, null, allocator, null, null, &dreason, null, null, interp_ctx, null, null, null, slot_maps_ptr, emit_slot_table_literals, q.source_file, strict_interpreter_free, meta.freestanding, false) catch {
                     emitAotEffectTrace(interp_ctx, q.c_name, ic, null, dreason);
                     continue;
                 };
@@ -15316,7 +15316,7 @@ test "emitWordCAotPass reports discovered_output as the body's final depth" {
     const dup_instrs = [_]Instruction{
         .{ .op = .{ .call_word = "dup" }, .line = 1 },
     };
-    const dup_res = try emitWordCAotPass(&dup_instrs, 1, 2, "q", "q", null, null, &compiled_names, null, null, null, testing.allocator, null, null, &reason, null, null, null, null, null, null, null, false, null, false, false);
+    const dup_res = try emitWordCAotPass(&dup_instrs, 1, 2, "q", "q", null, null, &compiled_names, null, null, null, testing.allocator, null, null, &reason, null, null, null, null, null, null, null, false, null, false, false, false);
     if (dup_res.body) |b| testing.allocator.free(b);
     try testing.expectEqual(@as(u8, 2), dup_res.discovered_output);
 
@@ -15324,7 +15324,7 @@ test "emitWordCAotPass reports discovered_output as the body's final depth" {
     const drop_instrs = [_]Instruction{
         .{ .op = .{ .call_word = "drop" }, .line = 1 },
     };
-    const drop_res = try emitWordCAotPass(&drop_instrs, 1, 0, "q", "q", null, null, &compiled_names, null, null, null, testing.allocator, null, null, &reason, null, null, null, null, null, null, null, false, null, false, false);
+    const drop_res = try emitWordCAotPass(&drop_instrs, 1, 0, "q", "q", null, null, &compiled_names, null, null, null, testing.allocator, null, null, &reason, null, null, null, null, null, null, null, false, null, false, false, false);
     if (drop_res.body) |b| testing.allocator.free(b);
     try testing.expectEqual(@as(u8, 0), drop_res.discovered_output);
 }
@@ -15827,6 +15827,91 @@ test "emitWordCAot interpreter-free quotation call traps instead of interpreter 
     // fallback (jitCallQuotation) is emitted.
     try testing.expect(std.mem.indexOf(u8, source, "jitCallValue(") != null);
     try testing.expect(std.mem.indexOf(u8, source, "jitCallQuotation(") == null);
+}
+
+test "emitWordCAot freestanding routes non-generic natives through jitNativeWordCall" {
+    // The `onez_n_*` direct wrapper symbols are exported by the hosted runtime
+    // only, so a freestanding build must route every native through
+    // `jitNativeWordCall`. A hosted build keeps the direct wrapper call.
+    const Resolver = struct {
+        fn resolve(name: []const u8, _: *anyopaque) ?ResolvedWord {
+            if (std.mem.eql(u8, name, "stream-flush")) {
+                return .{ .word_id = 0, .input_count = 1, .output_count = 0, .is_native = true };
+            }
+            return null;
+        }
+    };
+    var dummy: u8 = 0;
+    const resolver = WordResolver{
+        .resolve = Resolver.resolve,
+        .user_data = @ptrCast(&dummy),
+        .dispatch_table_ptr = @ptrFromInt(1),
+    };
+    const instrs = makeInstructions(.{"stream-flush"});
+    var compiled_names: std.StringHashMapUnmanaged(u32) = .{};
+    defer compiled_names.deinit(testing.allocator);
+
+    const hosted = try emitWordCAot(
+        &instrs,
+        1,
+        0,
+        "flush-it",
+        resolver,
+        null,
+        &compiled_names,
+        null,
+        null,
+        null,
+        testing.allocator,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        false,
+        null,
+        false,
+        false,
+    );
+    defer testing.allocator.free(hosted);
+
+    try testing.expect(std.mem.indexOf(u8, hosted, "onez_n_stream_flush") != null);
+    try testing.expect(std.mem.indexOf(u8, hosted, "jitNativeWordCall") == null);
+
+    const freestanding = try emitWordCAot(
+        &instrs,
+        1,
+        0,
+        "flush-it",
+        resolver,
+        null,
+        &compiled_names,
+        null,
+        null,
+        null,
+        testing.allocator,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        false,
+        null,
+        false,
+        true, // freestanding
+    );
+    defer testing.allocator.free(freestanding);
+
+    try testing.expect(std.mem.indexOf(u8, freestanding, "onez_n_") == null);
+    try testing.expect(std.mem.indexOf(u8, freestanding, "jitNativeWordCall") != null);
 }
 
 test "emitProgramC generates complete C source" {
@@ -17447,6 +17532,7 @@ test "epilogue reifies an escaping quotation output instead of bailing" {
         false,
         null,
         false,
+        false,
     );
     defer testing.allocator.free(source);
     try testing.expect(std.mem.indexOf(u8, source, "onez_push_quotation") != null);
@@ -17503,6 +17589,7 @@ test "branch merge reifies an escaping quotation arm instead of bailing" {
         false,
         null,
         false,
+        false,
     );
     defer testing.allocator.free(source);
     try testing.expect(std.mem.indexOf(u8, source, "onez_push_quotation") != null);
@@ -17551,6 +17638,7 @@ test "loop carry reifies an escaping quotation before the loop header" {
         null,
         false,
         null,
+        false,
         false,
     );
     defer testing.allocator.free(source);
@@ -17615,6 +17703,7 @@ test "self-tail-call carry reifies an escaping quotation argument" {
         null,
         false,
         null,
+        false,
         false,
     );
     defer testing.allocator.free(source);
