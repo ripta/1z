@@ -98,6 +98,9 @@ branch-info: ## Print branch, HEAD, and describe before building/testing
 build: branch-info ## Build the project (default)
 	$(ZIG) build --prefix $(ZIG_PREFIX) $(ZIG_CPU_ARG)
 
+build-leaks: branch-info ## Build with allocation stack traces, so leak reports name the allocation site
+	$(ZIG) build -Dalloc-stack-traces --prefix $(ZIG_PREFIX) $(ZIG_CPU_ARG)
+
 release: branch-info ## Build with optimizations
 	$(ZIG) build --release=fast --prefix $(ZIG_PREFIX) $(ZIG_CPU_ARG)
 
