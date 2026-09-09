@@ -200,7 +200,6 @@ pub fn build(b: *std.Build) void {
         },
     });
     const run_lib_unit_tests = b.addRunArtifact(lib_unit_tests);
-    restoreHostDeveloperDir(b, run_lib_unit_tests);
     run_lib_unit_tests.setName("unit tests");
     // `zig build` does not forward the ambient environment to a Run step, so the
     // -Dtest-filter option is plumbed to the custom runner (which reads
@@ -880,20 +879,6 @@ const baremetal_verify_script =
     \\echo "PASS: linked freestanding ELF carries _start/kernel_main/onez_baremetal_main/onez_virt_uart_writer and no hosted libc imports"
 ;
 
-/// Give `run` the host's real `DEVELOPER_DIR`, for a step whose program shells out to the toolchain.
-///
-/// Zig picks a macOS SDK by matching the running OS and offers no override, so the Makefile hands
-/// it a `DEVELOPER_DIR` that xcrun rejects. Zig's own compile steps need that, and it has to be on
-/// zig's command line, because the build runner links before this file ever runs.
-///
-/// Everything the build then runs inherits the same rejected path and finds no SDK at all.
-/// `ONEZ_HOST_DEVELOPER_DIR` carries the real one past the override, for the spawned steps alone.
-fn restoreHostDeveloperDir(b: *std.Build, run: *std.Build.Step.Run) void {
-    const host = b.graph.env_map.get("ONEZ_HOST_DEVELOPER_DIR") orelse return;
-    if (host.len == 0) return;
-    run.setEnvironmentVariable("DEVELOPER_DIR", host);
-}
-
 /// The macOS SDK the build reads headers and stub libraries out of.
 ///
 /// `ONEZ_MACOS_SDK` names it outright. Zig picks an SDK by matching the running OS and offers no
@@ -906,7 +891,7 @@ fn macosSdk(b: *std.Build, target: std.Build.ResolvedTarget) ?[]const u8 {
     return std.zig.system.darwin.getSdk(b.allocator, &target.result);
 }
 
-fn addFfiIncludePath(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+fn addFfiPaths(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     // @cInclude("ffi.h") needs an extra include path on macOS where the
     // SDK places ffi.h under <sysroot>/usr/include/ffi/.  On Linux the
     // header is already in the default multiarch search path.
@@ -1294,7 +1279,6 @@ fn addWrappedCommand(
     run.addArg("--");
     for (extra_inputs) |input| run.addFileInput(input);
     run.setName(label);
-    restoreHostDeveloperDir(b, run);
     return run;
 }
 
@@ -2551,7 +2535,7 @@ fn createCommonModule(
         module.addCSourceFile(.{ .file = b.path("ext/minicoro/minicoro.c"), .flags = &.{} });
         module.addIncludePath(b.path("ext/minicoro"));
         module.linkSystemLibrary("ffi", .{});
-        addFfiIncludePath(b, module, target);
+        addFfiPaths(b, module, target);
         addIrSources(b, module);
     }
     module.addOptions("build_options", options);

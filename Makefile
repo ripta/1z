@@ -1,7 +1,6 @@
 .PHONY: all branch-info build release run fmt test test-threads-1 test-threads-auto unit-test capi-test capi-release-run embed-stdlib-test integration-test lib-test games-test eager-test fmt-test fmt-1z-test leak-goldens-check lsp-test tree-sitter-test contrib aot-test aot-build aot-run aot-checks aot-checks-linux aot-interpreter-strip-check aot-line-directives-check aot-asm-name-check aot-string-literal-direct-check aot-symbol-literal-direct-check aot-trace-instr-check aot-trace-word-filter-check aot-param-inference-check aot-determinism-check aot-symbol-verify aot-symbol-verify-linux bail-stats ir-check ir-check-upstream ir-vendor lua-vendor font8x8-vendor update-golden update-fmt-golden update-aot-golden update-lsp-golden benchmark benchmark-ab benchmark-fib benchmark-quotation benchmark-quotation-bracket benchmark-param-effects benchmark-loop-paths benchmark-param-inference benchmark-ffi-gen-filter benchmark-word-resolution benchmark-protocol-dispatch benchmark-lint benchmark-fmt benchmark-fmt-profile benchmark-fmt-modes benchmark-collision-build benchmark-retention benchmark-task-shapes benchmark-tokenize benchmark-tokenize-alloc benchmark-data-structures benchmark-packed benchmark-route-lookup benchmark-expr benchmark-fn benchmark-stmt profiles build-example clean help docs docker-build docker-test freestanding-build wasm-freestanding-build wasm wasm-game-verify wasm-snake-verify wasm-minesweeper-verify baremetal-riscv64-test unit-coverage integration-coverage coverage
 
 export DEVELOPER_DIR := /Library/Developer/CommandLineTools
-export DEVELOPER_DIR := /Library/Developer/CommandLineTools
 SHELL := /bin/bash
 
 # The macOS SDK the toolchain reads headers and stub libraries out of.
@@ -14,19 +13,16 @@ SHELL := /bin/bash
 # to the libSystem stub it ships, which does carry arm64-macos. MACOS_SDK names the SDK for
 # everything that still needs real headers, and build.zig reads it as ONEZ_MACOS_SDK.
 #
-# The override has to be on zig's own command line, because the build runner is linked before
-# build.zig runs. Zig then hands its environment to every compile child and every test step it
-# spawns, so build.zig puts ONEZ_HOST_DEVELOPER_DIR back as DEVELOPER_DIR for those steps.
+# The override is scoped to zig alone. DEVELOPER_DIR above stays intact for git, cc, and every
+# other tool that resolves through xcrun.
 #
 # Set MACOS_SDK empty to hand SDK selection back to zig.
 MACOS_SDK ?= $(wildcard /Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk)
 export ONEZ_MACOS_SDK := $(MACOS_SDK)
-export ONEZ_HOST_DEVELOPER_DIR := $(if $(MACOS_SDK),$(DEVELOPER_DIR),)
 #
 # `env` rather than a bare VAR=value prefix, because most call sites run under `timeout`, which
 # execs its argument directly and cannot parse an assignment.
 ZIG = $(if $(MACOS_SDK),env DEVELOPER_DIR=$(CURDIR)/.no-macos-sdk ,)zig
-
 TARGET_TIMEOUT ?= 60
 TEST_CASE_TIMEOUT ?= 10
 AOT_TIMEOUT ?= 10
@@ -108,7 +104,7 @@ run: build ## Build and run the 1z interpreter
 	./$(ZIG_PREFIX)/bin/1z $(ARGS)
 
 fmt: build ## Format zig and 1z source files
-	timeout $(TARGET_TIMEOUT) $(ZIG) fmt src/ build.zig
+	timeout $(TARGET_TIMEOUT) zig fmt src/ build.zig
 	timeout $(TARGET_TIMEOUT) ./$(ZIG_PREFIX)/bin/1z fmt $$(find . \( -path './.zig-cache' -o -path './$(ZIG_PREFIX)' \) -prune -o -name '*.1z' -print)
 
 # `aot-checks` runs here rather than inside the two thread-mode targets: it
