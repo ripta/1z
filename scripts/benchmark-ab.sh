@@ -44,6 +44,10 @@ done
 # Format: "label|path|flags". The archetypes match
 # scripts/benchmark-interpreter-suite.sh; the task shapes match
 # scripts/benchmark-task-shape.sh, whose thread axis makes one file two rows.
+#
+# call_word_micro belongs to neither. It is here so the workload filter reaches
+# it, and it stays out of the archetype suite, whose curation and recorded
+# baseline a seventh row would change.
 workloads=(
     "quotation_seq.1z|tests/benchmark/quotation_seq.1z|"
     "fibonacci.1z|tests/benchmark/fibonacci.1z|"
@@ -54,6 +58,7 @@ workloads=(
     "task_body_entry.1z --threads=auto|tests/benchmark/task_body_entry.1z|--threads=auto"
     "task_body_entry.1z --threads=1|tests/benchmark/task_body_entry.1z|--threads=1"
     "combinator_contention.1z|tests/benchmark/combinator_contention.1z|--threads=auto"
+    "call_word_micro.1z|tests/benchmark/call_word_micro.1z|"
 )
 
 # median of the integers passed as args
