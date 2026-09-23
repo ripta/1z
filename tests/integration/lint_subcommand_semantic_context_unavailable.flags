@@ -1,4 +1,4 @@
 @raw
 lint
 --stdlib-path=lib
-tests/fixtures/lint/semantic-context-self-collision.1z
+tests/fixtures/check_mode/redefine_within_file.1z
