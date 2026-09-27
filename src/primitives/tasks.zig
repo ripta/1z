@@ -34,7 +34,7 @@ const container_limits = @import("../container_limits.zig");
 // builds have larger frames, so we use 1/8 of the total stack as the reserve
 // rather than a fixed byte count.
 const task_stack_size: usize = 768 * 1024;
-pub const task_stack_reserve: usize = task_stack_size / 8;
+const task_stack_reserve: usize = task_stack_size / 8;
 
 const RegistryEntry = @import("types.zig").RegistryEntry;
 
@@ -1225,6 +1225,7 @@ fn deepCopyErrorObjectValue(err: ErrorObject, alloc: Allocator, longlived: Alloc
                 .word_name = try alloc.dupe(u8, frame.word_name),
                 .source = try alloc.dupe(u8, frame.source),
                 .line = frame.line,
+                .elided = frame.elided,
             };
         }
         break :blk new_frames;
