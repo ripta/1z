@@ -70,6 +70,9 @@ PASS: last variant value
 === parse-zig-decls filters non-declarations ===
 PASS: only the extern fn is parsed, builtins are ignored
 PASS: parsed declaration is toy_add
+=== parse-zig-decls malformed function inherits split-once's parse-error: ===
+PASS: a function without ( raises parse-error:
+PASS: the message names the missing delimiter
 === parse-zig-decls mixed declarations ===
 PASS: parses four declarations total
 PASS: first is opaque
