@@ -18,7 +18,7 @@
 use "ffi" ;
 
 \\ ICU error marker for make-error.
-EICUError: [ icu-error: ] ;
+EICUError: ( -- sym ) [ icu-error: ] ;
 
 \ --- Library loading and FFI bindings ---
 
@@ -114,4 +114,4 @@ uchar>utf8: ( byte-array fixnum -- string ) [
   ] if
 ] ;
 
-pragma{ lint-suppress: { complex-word-undocumented: dead-definition: missing-stack-effect: missing-type-annotation: non-kebab-case: } }
+pragma{ lint-suppress: { complex-word-undocumented: dead-definition: missing-type-annotation: non-kebab-case: } }
