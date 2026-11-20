@@ -31,7 +31,6 @@ const StackSnapshot = @import("stack_snapshot.zig").StackSnapshot;
 
 const aot_image_mod = @import("aot_image.zig");
 const aot_image_emit_mod = @import("aot_image_emit.zig");
-const bail_stats_mod = @import("bail_stats.zig");
 const ibc = @import("instruction_bytecode.zig");
 const inline_region_table = @import("inline_region_table.zig");
 const may_define = @import("may_define.zig");
@@ -12903,6 +12902,7 @@ pub fn emitProgramC(
         \\extern int onez_set_static_libs(void *rt, const char **names, unsigned int count);
         \\extern int32_t onez_set_interpreter_fallback(void *rt, _Bool allowed);
         \\extern int32_t onez_set_trace_words(void *rt, const char *pattern);
+        \\extern int32_t onez_set_bail_stats(void *rt, _Bool enabled);
         \\extern int32_t onez_set_stdlib_path_z(void *rt, const char *path);
         \\extern int32_t onez_set_task_stack_cap_z(void *rt, const char *value);
         \\extern const char *onez_last_error(void *rt);
@@ -14895,6 +14895,26 @@ pub fn emitProgramC(
             \\    {
             \\        const char *trace_env = getenv("ONEZ_TRACE_WORDS");
             \\        if (trace_env) onez_set_trace_words(rt, trace_env);
+            \\    }
+            \\
+        );
+
+        // The runtime reads no environment, so this variable is an AOT binary's only bail-stats
+        // switch.
+        //
+        // A value other than 1 or 0 fails the run, so a typo never leaves the counters off.
+        try out.appendSlice(allocator,
+            \\    {
+            \\        const char *bail_env = getenv("ONEZ_BAIL_STATS");
+            \\        if (bail_env && bail_env[0] != '\0') {
+            \\            if (strcmp(bail_env, "1") == 0) {
+            \\                onez_set_bail_stats(rt, 1);
+            \\            } else if (strcmp(bail_env, "0") != 0) {
+            \\                fprintf(stderr, "Error: invalid value for ONEZ_BAIL_STATS: '%s' (expected 1 or 0)\n", bail_env);
+            \\                onez_deinit(rt);
+            \\                return 1;
+            \\            }
+            \\        }
             \\    }
             \\
         );
@@ -19853,9 +19873,7 @@ export fn jitNativeWordCall(ctx_raw: usize, word_id_raw: usize, src_ptr_raw: usi
     const word_name = entry.word_name;
     const display_name = entry.displayName();
 
-    if (bail_stats_mod.enabled) {
-        bail_stats_mod.global.recordInterpretedCall(word_id, display_name);
-    }
+    if (ctx.bail_stats) |b| b.recordInterpretedCall();
 
     ctx.startWordProfile(display_name);
     ctx.pushCallFrame(display_name, ctx.traceFrameSource(src_ptr_raw, src_len_raw), @intCast(line_raw), 0, if (entry.native) |leaf| leaf.stack_effect else null);
@@ -20084,9 +20102,7 @@ export fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize, src_ptr_raw: us
         ctx.jit_pending_error = error.InterpreterFallbackDisabled;
         return 2;
     }
-    if (bail_stats_mod.enabled) {
-        bail_stats_mod.global.recordInterpretedCall(word_id, display_name);
-    }
+    if (ctx.bail_stats) |b| b.recordInterpretedCall();
 
     ctx.startWordProfile(display_name);
     ctx.pushCallFrame(display_name, ctx.traceFrameSource(src_ptr_raw, src_len_raw), @intCast(line_raw), 0, null);
@@ -20307,9 +20323,7 @@ pub fn executeCompiled(ctx: *Context, word_id: u32) ExecResult {
 
     const result = ExecResult.fromStatus(status);
     if (result == .bail) {
-        if (bail_stats_mod.enabled) {
-            bail_stats_mod.global.recordBail(word_id, entry.displayName());
-        }
+        if (ctx.bail_stats) |b| b.recordBail(entry.displayName());
         bailFromEntry(ctx, own_table, word_id, &operands, saved_sp);
     } else {
         operands.release(&ctx.stack);
@@ -22585,6 +22599,8 @@ test "emitProgramC: hosted preamble contains libc includes and main shim" {
     try testing.expect(std.mem.indexOf(u8, source, "onez_set_trace_words(rt, trace_env)") != null);
     try testing.expect(std.mem.indexOf(u8, source, "getenv(\"ONEZ_TASK_STACK_CAP\")") != null);
     try testing.expect(std.mem.indexOf(u8, source, "onez_set_task_stack_cap_z(rt, cap_env) != 0") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "getenv(\"ONEZ_BAIL_STATS\")") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "onez_set_bail_stats(rt, 1)") != null);
     try testing.expect(std.mem.indexOf(u8, source, "fprintf(stderr,") != null);
     try testing.expect(std.mem.indexOf(u8, source, "kernel_main") == null);
 }
@@ -22612,6 +22628,7 @@ test "emitProgramC: freestanding preamble drops libc and emits kernel_main" {
     // only require that the call site (which references argc/argv) is gone.
     try testing.expect(std.mem.indexOf(u8, source, "onez_set_args(rt,") == null);
     try testing.expect(std.mem.indexOf(u8, source, "getenv(") == null);
+    try testing.expect(std.mem.indexOf(u8, source, "onez_set_bail_stats(rt, 1)") == null);
     try testing.expect(std.mem.indexOf(u8, source, "fprintf(") == null);
     try testing.expect(std.mem.indexOf(u8, source, "int kernel_main(void)") != null);
     // The entry-frame push is unconditional across tiers; freestanding satisfies it

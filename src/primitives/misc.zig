@@ -1010,6 +1010,7 @@ fn nativeSysExit(ctx: *Context) anyerror!void {
 
     const code = try helpers.popFixnum(ctx);
     hooks.fireHooks(ctx, "on:exit", &.{.{ .fixnum = code }});
+    ctx.reportBailStats();
     std.process.exit(@intCast(code));
 }
 

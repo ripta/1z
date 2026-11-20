@@ -1,0 +1,19 @@
+=== the flag and the variable turn it on ===
+PASS: child exit code
+PASS: flag alone prints a report
+PASS: eager root run counts fallback calls
+PASS: child exit code
+PASS: ONEZ_BAIL_STATS=1 prints a report
+=== every compile mode reports ===
+PASS: child exit code
+PASS: --compile=off reports
+PASS: child exit code
+PASS: --compile=hybrid reports
+=== a spawned task's counters reach the report ===
+PASS: child exit code
+PASS: task run counts what the same work counts on the main context
+=== a command that executes no program ignores the variable ===
+PASS: child exit code
+PASS: fmt with ONEZ_BAIL_STATS=1 prints no report
+PASS: child exit code
+PASS: fmt with an invalid ONEZ_BAIL_STATS prints no report and succeeds

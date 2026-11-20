@@ -275,6 +275,12 @@ such as a quotation path that could not receive a native code pointer. The
 similarly named `--allow-interpreter-fallback` flag only suppresses quotation
 fallback warnings; it does not change this policy.
 
+A hosted binary also reads `ONEZ_BAIL_STATS`. Set to `1`, it counts the
+callbacks into the interpreter and prints a report to stderr at exit. Any value
+other than `1` or `0` fails the run. See
+[Profiling 1z Programs](profiling.md). A freestanding binary has no environment,
+so it has no bail stats.
+
 Fallback sites are classified separately:
 
 | Site | Runtime path | Strict behavior |

@@ -1,0 +1,6 @@
+
+=== BAIL STATS ===
+Total interpreter fallback calls: 0
+Total quotation bails: 0
+Total word bails: 0
+=== END BAIL STATS ===

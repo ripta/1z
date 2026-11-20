@@ -831,13 +831,15 @@ aot-interpreter-strip-check: build ## Verify linker GC strips the prelude loader
 	done; \
 	echo "PASS: 1z inspect reports linked=no for interpreter-free, linked=yes for interpreter-linked"
 
-bail-stats: ## Build with bail instrumentation and AOT-run a file (FILE=)
-	$(ZIG) build --prefix $(ZIG_PREFIX) -Dbail-stats=true
+bail-stats: build ## AOT-compile a file and run it with bail stats on (FILE=)
 	$(eval _aot_tmp := $(call mktemp_or_die,/tmp/1z-bail-stats-XXXXXX))
 	@trap 'rm -f $(_aot_tmp)' EXIT; \
 	timeout $(AOT_TIMEOUT) ./$(ZIG_PREFIX)/bin/1z build $(FILE) -o $(_aot_tmp) && \
 	chmod +x $(_aot_tmp) && \
-	timeout $(AOT_TIMEOUT) $(_aot_tmp)
+	ONEZ_BAIL_STATS=1 timeout $(AOT_TIMEOUT) $(_aot_tmp)
+
+bail-stats-hybrid: build ## Run a file under hybrid compilation with bail stats on (FILE=)
+	./$(ZIG_PREFIX)/bin/1z run --compile=hybrid --bail-stats $(FILE)
 
 ir-check: ## Verify ext/ir/ matches pinned upstream plus patches/
 	./ext/ir/check-local-patches.sh

@@ -19,6 +19,13 @@ const std = @import("std");
 ///
 /// Level 9: jitdump writer mutex (leaf-only Mutex in jitdump.zig)
 ///
+/// Level 10: bail stats sink mutex (leaf-only Mutex in bail_stats.zig)
+///
+/// The bail stats sink mutex is held around the move of one task's counters into the shared
+/// collection, or around printing the report. The move allocates through the context allocator and
+/// acquires nothing else. The reap path and a `sys-exit` can reach it from inside other critical
+/// sections, so it sits above every level.
+///
 /// The jitdump mutex is held around one record's timestamp and `writev`. Nothing is acquired under
 /// it, and an install can reach it from inside any other critical section, so it sits above every
 /// level.
@@ -59,6 +66,7 @@ pub const LockLevel = enum(u8) {
     load_paths = 7,
     obligation_sink = 8,
     jitdump = 9,
+    bail_stats = 10,
 };
 
 /// One run of held locks at a single level. Only channel peers repeat a level, so a select over

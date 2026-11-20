@@ -1,0 +1,7 @@
+\ The same callbacks as bail_stats_root, run only inside a spawned task.
+
+bs-twice:   ( n: fixnum -- n: fixnum ) [ 2 * ] ;
+bs-label:   ( n: fixnum -- s )         [ bs-twice >string "n=" swap #append ] ;
+bs-run-all: ( -- )                     [ 0 3 [ dup bs-label print-line 1 + ] times drop ] ;
+
+[ [ bs-run-all ] spawn drop ] task-scope

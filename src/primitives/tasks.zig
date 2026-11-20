@@ -224,6 +224,10 @@ fn nativeTaskScope(ctx: *Context) anyerror!void {
         }
     }
 
+    if (ctx.bail_stats_sink) |sink| {
+        for (pool.workers) |*w| w.scheduler.bail_stats_sink = sink;
+    }
+
     // Arm the periodic sampler when either axis is enabled. A tick with no
     // axis is a no-op: `sampler_on` is false and the pool keeps sampling off.
     const sampler_on = ctx.trace.sample_tasks or ctx.trace.sample_memory;
