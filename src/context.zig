@@ -11844,6 +11844,17 @@ pub const Context = struct {
         if (self.profile) |p| p.recordWordStart(self.allocator, name);
     }
 
+    /// `startWordProfile` for `--profile` alone. The allocation profile of `--benchmark` is left
+    /// alone, so a diagnostic switch that only chooses a helper cannot change another tool's rows.
+    pub inline fn startProfileSample(self: *Context, name: []const u8) void {
+        if (self.profile) |p| p.recordWordStart(self.allocator, name);
+    }
+
+    /// Close the sample `startProfileSample` opened for the same `name`.
+    pub inline fn endProfileSample(self: *Context, name: []const u8) void {
+        if (self.profile) |p| p.recordWordEnd(self.allocator, name);
+    }
+
     /// Close the samples `startWordProfile` opened for the same `name`.
     pub inline fn endWordProfile(self: *Context, name: []const u8) void {
         if (self.benchmark) |b| b.endWordProfile(self.allocator, name);

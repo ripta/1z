@@ -1,0 +1,9 @@
+\ A compiled word calls a native that raises. The native's sample must close on the error return, so
+\ the enclosing word's own cleanup never ends it.
+
+ppq-first: ( a -- x ) [ 0 #nth ] ;
+ppq-try: ( -- x ) [ [ { } ppq-first ] [ drop 0 ] recover ] ;
+
+ppq-try drop
+ppq-try drop
+ppq-try drop

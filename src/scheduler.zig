@@ -449,11 +449,12 @@ pub const Scheduler = struct {
         if (!task.ctx.profile_owned) return;
         const src = task.ctx.profile orelse return;
         src.assertBalanced();
-        if (src.samples.items.len == 0) return;
+        if (src.samples.items.len == 0 and !src.compiled_code_ran) return;
 
         var drained: profile.TaskProfile = .{
             .task_id = task.id,
             .worker_id = self.worker_id,
+            .compiled_code_ran = src.compiled_code_ran,
         };
 
         if (task.name) |name| {
@@ -1938,6 +1939,7 @@ test "drainTaskProfile copies samples into the worker collection with labels" {
     ctx.profile_owned = true;
     pstats.recordWordStart(alloc, "spawned-word");
     pstats.recordWordEnd(alloc, "spawned-word");
+    pstats.compiled_code_ran = true;
 
     var task: Task = .{
         .id = 42,
@@ -1955,6 +1957,7 @@ test "drainTaskProfile copies samples into the worker collection with labels" {
     try std.testing.expectEqual(@as(u64, 42), dp.task_id);
     try std.testing.expectEqual(@as(usize, 2), dp.worker_id);
     try std.testing.expectEqualStrings("job", dp.task_name.?);
+    try std.testing.expect(dp.compiled_code_ran);
     try std.testing.expectEqual(@as(usize, 1), dp.samples.items.len);
     try std.testing.expectEqualStrings("spawned-word", dp.samples.items[0].name);
     // The drained name is a distinct allocation, not the source slice.
@@ -1966,6 +1969,7 @@ test "drainTaskProfile copies samples into the worker collection with labels" {
     // Teardown folds the collection into the sink.
     sched.deinit();
     try std.testing.expectEqual(@as(usize, 1), sink.task_profiles.items.len);
+    try std.testing.expect(sink.anyCompiledCodeRan());
     try std.testing.expectEqualStrings(
         "spawned-word",
         sink.task_profiles.items[0].samples.items[0].name,
@@ -2106,6 +2110,38 @@ test "Scheduler.deinit frees drained task profiles when no sink is set" {
     // No sink: teardown frees the drained buffers. The testing allocator asserts
     // no leak or double-free at test end.
     sched.deinit();
+}
+
+test "drainTaskProfile keeps the compiled-code flag of a task with no samples" {
+    const alloc = std.testing.allocator;
+    const Context = @import("context.zig").Context;
+
+    var sched = try Scheduler.init(alloc);
+    defer sched.deinit();
+
+    var ctx = Context.init(alloc);
+    defer ctx.deinit();
+    const pstats = try alloc.create(ProfileStats);
+    pstats.* = .{};
+    ctx.profile = pstats;
+    ctx.profile_owned = true;
+
+    var task: Task = .{
+        .id = 8,
+        .name = null,
+        .status = std.atomic.Value(TaskStatus).init(.completed),
+        .ctx = &ctx,
+        .scope = undefined,
+        .callable = undefined,
+    };
+
+    sched.drainTaskProfile(&task);
+    try std.testing.expectEqual(@as(usize, 0), sched.drained_task_profiles.items.len);
+
+    pstats.compiled_code_ran = true;
+    sched.drainTaskProfile(&task);
+    try std.testing.expectEqual(@as(usize, 1), sched.drained_task_profiles.items.len);
+    try std.testing.expect(sched.drained_task_profiles.items[0].compiled_code_ran);
 }
 
 test "drainTaskProfile is a no-op when the task carries no owned profile" {

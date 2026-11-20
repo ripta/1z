@@ -13,6 +13,17 @@ pub const ProfileConfig = struct {
     out_path: ?[]const u8 = null,
 };
 
+/// Printed under the table when compiled code ran. The profile times words the interpreter runs, the
+/// callbacks compiled code makes into the interpreter, and the natives compiled code calls. It does
+/// not time a call from one compiled word to another.
+pub const compiled_code_footer =
+    \\
+    \\Note: compiled code ran during this profile.
+    \\Words the interpreter runs, callbacks from compiled code, and natives called from compiled code have their own rows.
+    \\A call from one compiled word to another has no row. Its time folds into the nearest timed ancestor.
+    \\
+;
+
 /// One recorded word dispatch: the word's name, the start timestamp at
 /// dispatch entry, and the end timestamp once execution returned.
 pub const ProfileSample = struct {
@@ -31,6 +42,8 @@ pub const TaskProfile = struct {
     task_id: u64 = 0,
     task_name: ?[]const u8 = null,
     worker_id: usize = 0,
+    /// The task entered compiled code, which the root's report must say even when the root did not.
+    compiled_code_ran: bool = false,
 
     pub fn deinit(self: *TaskProfile, alloc: std.mem.Allocator) void {
         for (self.samples.items) |s| alloc.free(s.name);
@@ -67,6 +80,8 @@ pub const ProfileStats = struct {
     /// Starts not yet ended, whether or not each one was stored. The stored length equals this
     /// depth until a start fails to store, and trails it from then until that start's end.
     logical_depth: usize = 0,
+    /// Set when this context entered compiled code. The report states what the profile sees of it.
+    compiled_code_ran: bool = false,
     /// Buffers drained from reaped task Contexts, one per task, kept separable so
     /// each is aggregated within its own timeline. Only the main context's buffer
     /// accumulates these; task buffers leave it empty.
@@ -147,6 +162,15 @@ pub const ProfileStats = struct {
         if (self.samples.items.len > 0) return true;
         for (self.task_profiles.items) |tp| {
             if (tp.samples.items.len > 0) return true;
+        }
+        return false;
+    }
+
+    /// True when the main context or any drained task entered compiled code.
+    pub fn anyCompiledCodeRan(self: *const ProfileStats) bool {
+        if (self.compiled_code_ran) return true;
+        for (self.task_profiles.items) |tp| {
+            if (tp.compiled_code_ran) return true;
         }
         return false;
     }
@@ -286,6 +310,8 @@ pub const ProfileStats = struct {
             try formatTimeFixed(writer, per_call_ns, 10);
             try writer.writeAll("\n");
         }
+
+        if (self.anyCompiledCodeRan()) try writer.writeAll(compiled_code_footer);
     }
 
     /// Per-sample ancestry recovered from interval containment: the caller's
@@ -791,6 +817,34 @@ test "aggregateWholeProgram sums main and task buffers by word" {
     const d = map.get("dup") orelse unreachable;
     try std.testing.expectEqual(@as(u64, 1), d.calls);
     try std.testing.expectEqual(@as(i128, 20), d.total_ns);
+}
+
+test "formatHuman prints the compiled-code footer only when compiled code ran" {
+    const alloc = std.testing.allocator;
+    var stats: ProfileStats = .{};
+    defer stats.deinit(alloc);
+    try pushSample(&stats, alloc, "a", 0, 1000);
+
+    var buf: [2048]u8 = undefined;
+
+    var plain = std.io.fixedBufferStream(&buf);
+    try stats.formatHuman(alloc, plain.writer(), 20);
+    try std.testing.expect(std.mem.indexOf(u8, plain.getWritten(), "compiled code ran") == null);
+
+    // Only a drained task entered compiled code, which the root report must still say.
+    var tp: TaskProfile = .{ .task_id = 2, .compiled_code_ran = true };
+    try addTaskSample(&tp, alloc, "b", 0, 10);
+    try stats.task_profiles.append(alloc, tp);
+
+    var with_task = std.io.fixedBufferStream(&buf);
+    try stats.formatHuman(alloc, with_task.writer(), 20);
+    try std.testing.expect(std.mem.endsWith(u8, with_task.getWritten(), compiled_code_footer));
+
+    stats.task_profiles.items[0].compiled_code_ran = false;
+    stats.compiled_code_ran = true;
+    var with_root = std.io.fixedBufferStream(&buf);
+    try stats.formatHuman(alloc, with_root.writer(), 20);
+    try std.testing.expect(std.mem.endsWith(u8, with_root.getWritten(), compiled_code_footer));
 }
 
 test "formatHuman renders a word that only ran in a task buffer" {
