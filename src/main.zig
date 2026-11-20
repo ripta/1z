@@ -5406,6 +5406,8 @@ test {
     _ = @import("analysis_shadow.zig");
     _ = @import("context.zig");
     _ = @import("body_keyed_stores.zig");
+    _ = @import("quotation_origin.zig");
+    _ = @import("quotation_origin_tests.zig");
     _ = @import("arena_origin.zig");
     _ = @import("analysis_build.zig");
     _ = @import("quotation_stamp_store.zig");

@@ -55,6 +55,7 @@ const CatchSnapshots = @import("stack_snapshot.zig").CatchSnapshots;
 const ir_codegen = @import("ir_codegen.zig");
 const call_graph_mod = @import("call_graph.zig");
 const bail_stats_mod = @import("bail_stats.zig");
+const quotation_origin = @import("quotation_origin.zig");
 const entry_census_mod = @import("entry_census.zig");
 const scheduler_mod = @import("scheduler.zig");
 const portable_atomic = @import("portable_atomic.zig");
@@ -855,6 +856,14 @@ pub const ParseDiagnostics = struct {
     line: ?usize = null,
 };
 
+/// One row of the image's quotation origin table, as the loader reads it.
+pub const ImageQuotationOrigin = struct {
+    quotation_id: u32,
+    line: u32,
+    column: u32,
+    word: []const u8,
+};
+
 pub const AotQuotationFnTable = struct {
     table: [*]const ?*const anyopaque,
     size: u32,
@@ -1074,6 +1083,11 @@ pub const Context = struct {
     bail_stats_sink: ?*bail_stats_mod.Sink = null,
     /// True when this Context allocated `bail_stats_sink` and must free it in `deinit`.
     bail_stats_sink_owned: bool = false,
+    /// The compiled word whose callback is running, while bail stats are on. A quotation body that
+    /// starts under it counts under this caller, whatever path started it. Each instrumented
+    /// callback helper sets it on entry and puts the previous value back on exit, so nested runs
+    /// restore it. Null outside any callback, which is where an interpreter-to-interpreter run is.
+    compiled_caller: ?bail_stats_mod.CallerRef = null,
     /// Counters for unique VirtualType/StructType allocations, used by
     /// --benchmark to report prelude output inventory. A definition bumps the counter of its
     /// state target, so a load from a task counts on its load owner. Bump them through
@@ -1433,6 +1447,13 @@ pub const Context = struct {
     /// image loader on process-lifetime storage and shared by pointer with
     /// spawned task contexts.
     image_reified_quotation_modules: ?*const std.AutoHashMapUnmanaged(usize, *const value_mod.Module) = null,
+    /// Where each compiled quotation function of the image was written, ascending by id. The
+    /// loader fills it only while bail stats are on, on process-lifetime storage that spawned
+    /// task contexts share by slice.
+    image_quotation_origins: []const ImageQuotationOrigin = &.{},
+    /// The site of each AOT quotation function, keyed by its code pointer. `indexImageOrigins`
+    /// builds it once after the image loads, so a run reads it with no lock.
+    image_origin_by_code: ?*const std.AutoHashMapUnmanaged(usize, *const quotation_origin.Site) = null,
     /// Side channel for the image load: every decoded value-map entry, parked until the loader can
     /// install it. The storage is owned by `loadIntoContext` for the duration of the load, and this
     /// is null everywhere else.
@@ -2506,6 +2527,8 @@ pub const Context = struct {
         // Share the loader-built reified-quotation module table so a task's
         // `jitPushQuotation` stamps decoded bodies the same way the root does.
         ctx.image_reified_quotation_modules = parent.image_reified_quotation_modules;
+        ctx.image_quotation_origins = parent.image_quotation_origins;
+        ctx.image_origin_by_code = parent.image_origin_by_code;
 
         // Share the parent's hook registry so all contexts fire the same hooks.
         ctx.hook_registry = parent.hook_registry;
@@ -3327,6 +3350,86 @@ pub const Context = struct {
     pub fn quotationBodySource(self: *const Context, instructions: []const Instruction) ?[]const u8 {
         if (instructions.len == 0) return null;
         return self.body_stores.quotation_source_store.lookup(@intFromPtr(instructions.ptr));
+    }
+
+    /// Record `word` as the enclosing word of every quotation literal nested in `instructions`,
+    /// with the line and column of each literal's `[`. A no-op unless bail stats are on.
+    ///
+    /// `;` calls this once a definition is final, so a literal an inline expansion rebuilt is
+    /// stamped at its final address. The word's module is not known yet. Module finalization binds
+    /// it onto the same sites.
+    ///
+    /// A literal that already has a site keeps it, and the walk stops there: a definer that runs
+    /// again walks the same bodies. A literal inside a container literal has no position of its
+    /// own, because the container's one instruction carries it, so it is recorded at line 0.
+    pub fn stampQuotationOrigins(self: *Context, word: []const u8, instructions: []const Instruction) !void {
+        if (self.bail_stats == null) return;
+
+        const target = self.stateTarget();
+        if (!target.owns_loads) return;
+
+        try self.stampOriginsIn(target, word, instructions, false);
+    }
+
+    fn stampOriginsIn(self: *Context, target: *Context, word: []const u8, instructions: []const Instruction, buried: bool) error{OutOfMemory}!void {
+        for (instructions) |instr| {
+            switch (instr.op) {
+                .push_literal => |val| try self.stampOriginsInValue(target, word, val, instr.line, instr.column, buried),
+                else => {},
+            }
+        }
+    }
+
+    fn stampOriginsInValue(self: *Context, target: *Context, word: []const u8, val: Value, line: usize, column: usize, buried: bool) error{OutOfMemory}!void {
+        switch (val) {
+            .quotation => |q| {
+                if (q.instructions.len == 0) return;
+                if (!arena_origin.contains(target.arena, @intFromPtr(q.instructions.ptr))) return;
+                assertBodyKeyOrigin(target, @intFromPtr(q.instructions.ptr));
+
+                const fresh = try target.body_stores.quotation_origin_store.stamp(
+                    @intFromPtr(q.instructions.ptr),
+                    word,
+                    if (buried) 0 else line,
+                    if (buried) 0 else column,
+                );
+                if (!fresh) return;
+
+                try self.stampOriginsIn(target, word, q.instructions, buried);
+            },
+            .parameter => |p| try self.stampOriginsInValue(target, word, .{ .quotation = p.default_quotation }, 0, 0, true),
+            .array => |a| for (a.items) |item| try self.stampOriginsInValue(target, word, item, 0, 0, true),
+            .vector => |v| for (v.list.items) |item| try self.stampOriginsInValue(target, word, item, 0, 0, true),
+            .hash => |h| {
+                var it = h.map.valueIterator();
+                while (it.next()) |vp| try self.stampOriginsInValue(target, word, vp.*, 0, 0, true);
+            },
+            else => {},
+        }
+    }
+
+    /// Give a quotation literal that no definition claimed an origin from the file it is written
+    /// in. The interpreter calls it as a literal is pushed, while bail stats are on.
+    ///
+    /// A literal nested in a word body is already stamped by then, and keeps its word. What reaches
+    /// here is code at the top level of a file.
+    fn stampTopLevelOrigin(self: *Context, quotation: Quotation, line: usize, column: usize) void {
+        const instructions = quotation.instructions;
+        if (instructions.len == 0) return;
+
+        const target = self.stateTarget();
+        if (!target.owns_loads) return;
+
+        const key = @intFromPtr(instructions.ptr);
+        if (target.body_stores.quotation_origin_store.lookup(key) != null) return;
+        if (!arena_origin.contains(target.arena, key)) return;
+        assertBodyKeyOrigin(target, key);
+
+        var buf: [512]u8 = undefined;
+        const file = self.quotationBodySource(instructions) orelse self.current_source;
+        const word = std.fmt.bufPrint(&buf, "<top-level:{s}>", .{std.fs.path.basename(file)}) catch return;
+
+        _ = target.body_stores.quotation_origin_store.stamp(key, word, line, column) catch {};
     }
 
     /// Record the bare-word names `instructions`' nested quotation literals call, so the capture
@@ -4694,6 +4797,9 @@ pub const Context = struct {
         const scope_copy = try dupeCapturedScope(alloc, scope);
         errdefer scope_copy.release();
 
+        const origin = try self.literalOrigin(alloc, quot.instructions);
+        errdefer if (origin.len != 0) alloc.free(origin);
+
         // The body aliases the module-owned quotation literal, so the closure
         // owns only the segments and the scope copy. It carries no defining
         // module either: an aliased body is not closure-owned, so body entry
@@ -4706,6 +4812,8 @@ pub const Context = struct {
             .header = undefined,
             .owns_segments = true,
             .owns_scope = true,
+            .origin = origin,
+            .owns_origin = origin.len != 0,
         }, self.containerOwnerTag());
     }
 
@@ -4927,6 +5035,12 @@ pub const Context = struct {
         // A false return means this body and everything nested under it were already stamped, so
         // stop here. The store's writer mutex is not held across the recursion below.
         if (!try layer_owner.body_stores.quotation_stamp_store.stamp(@intFromPtr(instructions.ptr), module)) return;
+
+        // A site learns its module here and nowhere else. `;` named the word before the module was
+        // final, and a report resolves the name only when it prints.
+        if (layer_owner.body_stores.quotation_origin_store.lookup(@intFromPtr(instructions.ptr))) |site| {
+            site.bindModule(module);
+        }
 
         // Repair this context's own read-through entry. Stamped-before-reachable covers other
         // executors only: the loading context itself can push or execute this body before
@@ -5728,6 +5842,8 @@ pub const Context = struct {
             _ = try self.defineWordLocked(name, def, false);
         }
 
+        if (def.action == .compound) try self.stampQuotationOrigins(name, def.action.compound);
+
         self.compileAfterDefine(name, def);
     }
 
@@ -5762,6 +5878,8 @@ pub const Context = struct {
             try self.expandInlineCallsLocked(def.name, &def);
             def.frame_owned = try self.defineWordLocked(def.name, def, adopts_owner);
         }
+
+        if (def.action == .compound) try self.stampQuotationOrigins(def.name, def.action.compound);
 
         self.compileAfterDefine(def.name, def);
         return def.name;
@@ -11047,6 +11165,185 @@ pub const Context = struct {
         return self.executeQuotationWithOwner(quotation, null);
     }
 
+    /// Make `caller` the compiled word whose callback is running, and answer the caller it
+    /// replaces. The helper restores the answer on exit. Nothing changes while bail stats are off.
+    pub inline fn enterCompiledCaller(self: *Context, caller: bail_stats_mod.CallerRef) ?bail_stats_mod.CallerRef {
+        const saved = self.compiled_caller;
+        if (self.bail_stats != null) self.compiled_caller = caller;
+        return saved;
+    }
+
+    /// The origin of the body at `instructions`. A closure that owns the body carries it on the
+    /// value. Any other body is looked up by its address. `one` holds the single site a lookup
+    /// finds, so the answer needs no allocation.
+    fn bodyOrigin(
+        self: *const Context,
+        one: *[1]*const quotation_origin.Site,
+        instructions: []const Instruction,
+        owner: ?*const value_mod.Closure,
+    ) ?quotation_origin.Origin {
+        if (owner) |c| {
+            if (c.origin.len != 0 and c.instructions.ptr == instructions.ptr) return c.origin;
+        }
+        if (instructions.len == 0) return null;
+        if (owner) |c| {
+            if (c.ownsBody(instructions)) return null;
+        }
+
+        one[0] = self.body_stores.quotation_origin_store.lookup(@intFromPtr(instructions.ptr)) orelse return null;
+        return one[0..1];
+    }
+
+    fn imageOriginRow(self: *const Context, quotation_id: u32) ?*const ImageQuotationOrigin {
+        const rows = self.image_quotation_origins;
+
+        var lo: usize = 0;
+        var hi: usize = rows.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (rows[mid].quotation_id == quotation_id) return &rows[mid];
+            if (rows[mid].quotation_id < quotation_id) lo = mid + 1 else hi = mid;
+        }
+        return null;
+    }
+
+    /// Name the decoded body of AOT quotation `quotation_id` by its image row. The decode cache's
+    /// arena lives for the process, so the key outlives the root's layer.
+    pub fn stampDecodedOrigin(self: *Context, instructions: []const Instruction, quotation_id: usize) error{OutOfMemory}!void {
+        if (self.bail_stats == null or instructions.len == 0) return;
+
+        const row = self.imageOriginRow(std.math.cast(u32, quotation_id) orelse return) orelse return;
+
+        const root = self.rootContext();
+        assertBodyKeyOrigin(root, @intFromPtr(instructions.ptr));
+        _ = try root.body_stores.quotation_origin_store.stamp(@intFromPtr(instructions.ptr), row.word, row.line, row.column);
+    }
+
+    /// Build the table that names an AOT quotation function from its code pointer. It runs once
+    /// the image rows and the quotation table are both in place, and only while bail stats are on.
+    ///
+    /// Each site is allocated here and keyed by nothing but the code pointer, so a run reads the
+    /// table with no lock and no scan. The rows are static data, and the table lives on the load
+    /// owner's arena. Spawned task contexts share it by pointer. A site made here is outside the
+    /// body-keyed store, so the body-key rule does not apply to it.
+    pub fn indexImageOrigins(self: *Context) error{OutOfMemory}!void {
+        if (self.bail_stats == null or self.image_quotation_origins.len == 0) return;
+        const fns = self.aot_quotation_fns orelse return;
+
+        const arena = self.quotationAllocator();
+        const index = try arena.create(std.AutoHashMapUnmanaged(usize, *const quotation_origin.Site));
+        index.* = .{};
+
+        for (self.image_quotation_origins) |row| {
+            if (row.quotation_id >= fns.size) continue;
+            const code = fns.table[row.quotation_id] orelse continue;
+
+            const site = try arena.create(quotation_origin.Site);
+            site.* = .{ .word = row.word, .line = row.line, .column = row.column };
+            try index.put(arena, @intFromPtr(code), site);
+        }
+
+        self.image_origin_by_code = index;
+    }
+
+    /// Count a run of the AOT quotation function at `code_ptr` that compiled code started
+    /// directly, from the compiled word `caller`.
+    pub fn recordCodePtrRun(self: *Context, code_ptr: usize, caller: bail_stats_mod.CallerRef) void {
+        if (comptime is_freestanding) return;
+
+        const stats = self.bail_stats orelse return;
+
+        var one: [1]*const quotation_origin.Site = undefined;
+        var origin: ?quotation_origin.Origin = null;
+        if (self.image_origin_by_code) |index| {
+            if (index.get(code_ptr)) |site| {
+                one[0] = site;
+                origin = one[0..1];
+            }
+        }
+
+        stats.recordQuotationRun(.quotation_compiled, ir_codegen.callerIdentity(caller, self), origin);
+    }
+
+    /// Count a compiled quotation body that bailed, under its origin.
+    pub inline fn recordQuotationBail(self: *const Context, instructions: []const Instruction, owner: ?*const value_mod.Closure) void {
+        if (self.bail_stats == null) return;
+        self.recordQuotationBailCounted(instructions, owner);
+    }
+
+    fn recordQuotationBailCounted(self: *const Context, instructions: []const Instruction, owner: ?*const value_mod.Closure) void {
+        var one: [1]*const quotation_origin.Site = undefined;
+        self.bail_stats.?.recordQuotationBail(self.bodyOrigin(&one, instructions, owner));
+    }
+
+    /// Count a quotation body that starts under a compiled callback, split by whether its compiled
+    /// code or the interpreter runs it. A run that starts with no callback in flight is not
+    /// counted: it was not started from compiled code.
+    ///
+    /// Inline so a run with bail stats off pays one null test.
+    pub inline fn recordQuotationRun(
+        self: *Context,
+        kind: bail_stats_mod.CallKind,
+        instructions: []const Instruction,
+        owner: ?*const value_mod.Closure,
+    ) void {
+        if (self.bail_stats == null) return;
+        self.recordQuotationRunCounted(kind, instructions, owner);
+    }
+
+    fn recordQuotationRunCounted(
+        self: *Context,
+        kind: bail_stats_mod.CallKind,
+        instructions: []const Instruction,
+        owner: ?*const value_mod.Closure,
+    ) void {
+        if (comptime is_freestanding) return;
+
+        const caller = self.compiled_caller orelse return;
+
+        var one: [1]*const quotation_origin.Site = undefined;
+        self.bail_stats.?.recordQuotationRun(kind, ir_codegen.callerIdentity(caller, self), self.bodyOrigin(&one, instructions, owner));
+    }
+
+    /// Debug-only. Assert that `site` lives in a layer of this context's origin store chain.
+    ///
+    /// The invariant: a closure holds only sites that a layer at or above its running context's
+    /// load owner owns. A layer dies with its load owner, so a site from any other layer could
+    /// outlive the memory it names. Every writer of a closure's origin calls this, which makes
+    /// the writers the choke point.
+    pub fn assertSiteReachable(self: *const Context, site: *const quotation_origin.Site) void {
+        if (comptime builtin.mode != .Debug) return;
+
+        var layer: ?*const BodyKeyedStores = self.body_stores;
+        while (layer) |l| : (layer = l.parent) {
+            if (@constCast(&l.quotation_origin_store).ownsSite(site)) return;
+        }
+
+        std.debug.panic("quotation origin site {s} at 0x{x} is outside every layer of the running context", .{ site.word, @intFromPtr(site) });
+    }
+
+    /// The origin a closure promoted from the literal at `instructions` carries, on `alloc`, or
+    /// empty while bail stats are off or when no site names the body.
+    ///
+    /// A promoted closure aliases the literal, and a deep copy gives the copy a new body that the
+    /// store cannot name. So the closure has to carry the site itself.
+    pub fn literalOrigin(self: *const Context, alloc: Allocator, instructions: []const Instruction) error{OutOfMemory}!quotation_origin.Origin {
+        if (self.bail_stats == null or instructions.len == 0) return &.{};
+
+        const site = self.body_stores.quotation_origin_store.lookup(@intFromPtr(instructions.ptr)) orelse return &.{};
+        self.assertSiteReachable(site);
+
+        const out = try alloc.alloc(*const quotation_origin.Site, 1);
+        out[0] = site;
+        return out;
+    }
+
+    /// Put back the caller `enterCompiledCaller` replaced. Nothing changes while bail stats are
+    /// off, so a helper pays one null test on the way out.
+    pub inline fn leaveCompiledCaller(self: *Context, saved: ?bail_stats_mod.CallerRef) void {
+        if (self.bail_stats != null) self.compiled_caller = saved;
+    }
+
     /// `executeQuotation` for a body reached through a value that may own it.
     ///
     /// `owner` is the closure the body belongs to, or null. A body a closure owns carries its
@@ -11431,6 +11728,7 @@ pub const Context = struct {
                 if (comptime builtin.is_test) compiled_quotation_entries_for_test += 1;
                 const result = ir_codegen.ExecResult.fromStatus(func(&jit_ctx));
                 if (result != .bail) operands.release(&self.stack);
+                if (result != .bail) self.recordQuotationRun(.quotation_compiled, quotation.instructions, owner);
                 switch (result) {
                     .ok => {
                         if (drain) try protocols_mod.drainObligationSink(self, drain_sink);
@@ -11453,7 +11751,7 @@ pub const Context = struct {
                         return err;
                     },
                     .bail => {
-                        if (self.bail_stats) |b| b.recordQuotationBail();
+                        self.recordQuotationBail(quotation.instructions, owner);
                         operands.restore(&self.stack, saved_sp);
 
                         // A function that bailed once is likely to bail again, and each attempt
@@ -11470,6 +11768,7 @@ pub const Context = struct {
             }
         }
 
+        self.recordQuotationRun(.quotation_interpreted, quotation.instructions, owner);
         try self.executeQuotationWithOwner(quotation, owner);
 
         if (drain) try protocols_mod.drainObligationSink(self, drain_sink);
@@ -11484,6 +11783,7 @@ pub const Context = struct {
     /// `owner` is the closure `quotation` came out of, when the body may be one that closure
     /// owns. See `executeQuotationWithOwner`.
     pub fn executeQuotationInline(self: *Context, quotation: Quotation, owner: ?*const value_mod.Closure) anyerror!void {
+        self.recordQuotationRun(.quotation_interpreted, quotation.instructions, owner);
         try self.pushOwnedLocalFrame(@intFromPtr(quotation.instructions.ptr));
         defer self.popLocalFrame();
 
@@ -12738,6 +13038,7 @@ pub const Context = struct {
                     // non-null scope promotes the pushed value to a `.closure` carrying it
                     // directly; a non-capturing push (the common case) is pushed unchanged.
                     if (val == .quotation) {
+                        if (self.bail_stats != null) self.stampTopLevelOrigin(val.quotation, instr.line, instr.column);
                         const pushed = try self.quotationPushValue(val.quotation);
                         if (pushed == .closure) {
                             // The promotion's creation reference transfers into the slot.
@@ -22890,4 +23191,28 @@ test "formatAbortFrame renders innermost and caller frames" {
 
     const caller = Context.formatAbortFrame(&buf, .{ .word_name = "outer", .source = "lib/util.1z", .line = 20 }, false);
     try std.testing.expectEqualStrings("  called from lib/util.1z:20: outer\n", caller);
+}
+
+test "a capturing literal's closure carries the literal's origin, so a task copy keeps it" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    try ctx.enableBailStats();
+
+    const alloc = ctx.arena.allocator();
+    const body = try alloc.alloc(Instruction, 1);
+    body[0] = .{ .op = .{ .push_literal = .{ .fixnum = 1 } }, .line = 5 };
+    const word_body = try alloc.alloc(Instruction, 1);
+    word_body[0] = .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = body } } }, .line = 4, .column = 3 };
+    try ctx.stampQuotationOrigins("step", word_body);
+
+    const scope = try std.testing.allocator.create(CapturedScope);
+    scope.* = .{ .lexical_frames = &.{}, .deps_modules = &.{}, .allocator = std.testing.allocator };
+    defer scope.release();
+
+    const closure = try ctx.promoteToClosure(.{ .instructions = body }, scope);
+    defer container_backing.releaseValue(.{ .closure = closure });
+
+    try std.testing.expectEqual(@as(usize, 1), closure.origin.len);
+    try std.testing.expectEqualStrings("step", closure.origin[0].word);
+    try std.testing.expect(closure.owns_origin);
 }

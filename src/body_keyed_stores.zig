@@ -2,6 +2,7 @@ const std = @import("std");
 
 const QuotationStampStore = @import("quotation_stamp_store.zig").QuotationStampStore;
 const QuotationSourceStore = @import("quotation_source_store.zig").QuotationSourceStore;
+const QuotationOriginStore = @import("quotation_origin.zig").QuotationOriginStore;
 const CarryableScopeGate = @import("carryable_scope_gate.zig").CarryableScopeGate;
 const NestedNameCache = @import("nested_name_cache.zig").NestedNameCache;
 const LexicalParentMap = @import("lexical_parent_map.zig").LexicalParentMap;
@@ -37,6 +38,10 @@ pub const BodyKeyedStores = struct {
     /// The file a body was parsed from. A call frame names the body's file, not the innermost
     /// executing word's.
     quotation_source_store: QuotationSourceStore,
+
+    /// The word, line, and column each literal body was written at. It is filled only while bail
+    /// stats are on, and names a quotation in the report.
+    quotation_origin_store: QuotationOriginStore,
 
     /// The bodies that have ever had a carryable captured scope installed. An absent body lets a
     /// body entry skip the ancestor walk.
@@ -78,6 +83,12 @@ pub const BodyKeyedStores = struct {
         );
         errdefer self.quotation_source_store.deinit();
 
+        self.quotation_origin_store = try QuotationOriginStore.init(
+            allocator,
+            if (parent) |p| &p.quotation_origin_store else null,
+        );
+        errdefer self.quotation_origin_store.deinit();
+
         self.carryable_scope_gate = try CarryableScopeGate.init(
             allocator,
             if (parent) |p| &p.carryable_scope_gate else null,
@@ -117,6 +128,7 @@ pub const BodyKeyedStores = struct {
         self.lexical_parents.deinit();
         self.nested_name_cache.deinit();
         self.carryable_scope_gate.deinit();
+        self.quotation_origin_store.deinit();
         self.quotation_source_store.deinit();
         self.quotation_stamp_store.deinit();
 
@@ -141,6 +153,7 @@ pub const BodyKeyedStores = struct {
 
         return self.quotation_stamp_store.map.anyKey(arena, Probe.on) or
             self.quotation_source_store.map.anyKey(arena, Probe.on) or
+            self.quotation_origin_store.map.anyKey(arena, Probe.on) or
             self.carryable_scope_gate.map.anyKey(arena, Probe.on) or
             self.nested_name_cache.map.anyKey(arena, Probe.on) or
             self.lexical_parents.parents.anyKey(arena, Probe.on) or

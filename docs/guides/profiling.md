@@ -123,25 +123,52 @@ ONEZ_BAIL_STATS=1 ./program
 ```
 
 The report goes to stderr when the program ends. It has one section per kind:
-interpreter fallback calls, native calls, word bails, and quotation bails. The
-two call sections list the callees with their counts, the callers with their
-counts, and the top 20 caller-to-callee pairs. Words are named `module/word`, or
-by the bare name for a word with no module. Rows sort by count, then by name.
-Each section says which tiers it covers, so a zero means none were made. A
-callback made by an inlined body is charged to the word it was inlined into.
+interpreter fallback calls, native calls, quotation runs (compiled and
+interpreted), word bails, and quotation bails. The call and run sections list the
+callees or origins with their counts, the callers with their counts, and the top
+20 caller-to-callee pairs. Words are named `module/word`, or by the bare name for
+a word with no module. Rows sort by count, then by name. Each section says which
+tiers it covers, so a zero means none were made. A callback made by an inlined
+body is charged to the word it was inlined into.
+
+A quotation is named by its origin: `<word>/quot@<line>:<column>`, the word it
+was written in and the position of its `[`. A quotation written outside any word
+is named `<top-level:file>/quot@<line>:<column>`. `curry` gives its product the
+origin of the quotation it was built from, so a curried rule keeps its own row.
+`compose` lists the origins of both halves in order, joined by ` + `. A body no
+origin names is listed as `<unknown origin>`. Origins are recorded only while bail
+stats are on.
+
+A quotation run is counted when it starts under a callback from compiled code,
+by any path: a call, a combinator such as `each`, or an iterator operation. The
+run is charged to the compiled word whose callback started it. The run section
+for compiled code covers AOT quotation functions, and the interpreted section
+covers every other body. A bail is counted as a bail by the quotation's origin,
+and its rerun counts as one interpreted run.
 
 What the sections cannot see:
 
-- The iterator operations such as `each` and `map` are not counted as native
-  calls yet.
 - The protocol-bounded dispatch helpers are not counted.
-- An AOT binary counts only its generic natives and its interpreter fallbacks.
-  A call to a direct native wrapper is not a callback.
+- The iterator operations are not counted as native calls. A quotation one of them
+  runs is counted as a quotation run.
+- An AOT binary counts its generic natives and its interpreter fallbacks as
+  callbacks. A call to a direct native wrapper is not a callback, though a
+  quotation it runs is counted.
+- A quotation function run through `jitCallValue` is not counted in any tier.
+- A branch of `if` or a `call` in tail position continues its caller's loop and
+  is not counted.
+- A bare quotation, one that is not a closure, copied across a task boundary has
+  a new body, so it is listed as `<unknown origin>`. A closure carries its origin
+  across, and so does a quotation literal that captures a local, which becomes a
+  closure when it is pushed.
+- An AOT binary loads the prelude before it reads `ONEZ_BAIL_STATS`, so prelude
+  quotations have no origin there.
 - A bail inside a direct chain of compiled words is charged to the word the
   interpreter or the program's entry called.
 
-Code compiled while bail stats were on routes its native calls through a
-counting helper. Code compiled with them off is unchanged.
+Code compiled while bail stats were on routes its native calls, quotation calls,
+and iterator operations through counting helpers. Code compiled with them off is
+unchanged.
 
 A spawned task counts into its own counters, and they are merged into the report
 when the task is reaped. A program that ends with `sys-exit` reports too.

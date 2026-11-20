@@ -9,6 +9,7 @@
 
 const std = @import("std");
 
+const bail_stats_mod = @import("bail_stats.zig");
 const Context = @import("context.zig").Context;
 const NativeFn = @import("dictionary.zig").NativeFn;
 const Marker = @import("value.zig").Marker;
@@ -34,9 +35,14 @@ const extracted_registry_entries = @import("primitives/mod.zig").extracted_regis
 /// call site's baked source file, with the null pair falling back to the per-entry trace source.
 pub fn AotDirectWrapper(comptime func: NativeFn, comptime word_name: []const u8, comptime effect_str: ?[]const u8) type {
     return struct {
-        fn call(ctx_raw: usize, src_ptr_raw: usize, src_len_raw: usize, line_raw: usize) callconv(.c) i32 {
+        fn call(ctx_raw: usize, src_ptr_raw: usize, src_len_raw: usize, line_raw: usize, caller_raw: usize) callconv(.c) i32 {
             if (ctx_raw == 0) return 1;
             const ctx: *Context = @ptrFromInt(ctx_raw);
+
+            // A quotation this native runs counts under the compiled word that made the call.
+            const saved_caller = ctx.enterCompiledCaller(.{ .baked = caller_raw });
+            defer ctx.leaveCompiledCaller(saved_caller);
+
             ctx.startWordProfile(word_name);
             ctx.pushCallFrame(word_name, ctx.traceFrameSource(src_ptr_raw, src_len_raw), line_raw, 0, null);
             func(ctx) catch |err| {
@@ -182,7 +188,7 @@ pub const registry_wrapper_externs = blk: {
     @setEvalBranchQuota(8_000_000);
     var s: []const u8 = "";
     for (direct_natives) |w| {
-        s = s ++ "extern int32_t " ++ w.symbol ++ "(uintptr_t ctx, const char *src, uintptr_t src_len, uintptr_t line);\n";
+        s = s ++ "extern int32_t " ++ w.symbol ++ "(uintptr_t ctx, const char *src, uintptr_t src_len, uintptr_t line, const char *caller);\n";
     }
     break :blk s;
 };
@@ -273,9 +279,10 @@ test "wrapper invokes its native: borrowed? on a fixnum returns false" {
     try ctx.stack.push(.{ .fixnum = 7 });
 
     const wrapper = AotDirectWrapper(registryFunc("borrowed?"), "borrowed?", "value -- bool").call;
-    const status = wrapper(@intFromPtr(&ctx), 0, 0, 0);
+    const status = wrapper(@intFromPtr(&ctx), 0, 0, 0, 0);
 
     try testing.expectEqual(@as(i32, 0), status);
+    try testing.expectEqual(@as(?bail_stats_mod.CallerRef, null), ctx.compiled_caller);
     const top = try ctx.stack.pop();
     try testing.expect(top == .boolean);
     try testing.expectEqual(false, top.boolean);
@@ -287,7 +294,7 @@ test "wrapper maps a native error to status 2 and sets the pending error" {
 
     // Empty stack: `borrowed?` pops an operand and underflows.
     const wrapper = AotDirectWrapper(registryFunc("borrowed?"), "borrowed?", "value -- bool").call;
-    const status = wrapper(@intFromPtr(&ctx), 0, 0, 0);
+    const status = wrapper(@intFromPtr(&ctx), 0, 0, 0, 0);
 
     try testing.expectEqual(@as(i32, 2), status);
     try testing.expect(ctx.jit_pending_error != null);
@@ -309,5 +316,5 @@ test "wrapper maps a native error to status 2 and sets the pending error" {
 
 test "wrapper bails with status 1 on a null context" {
     const wrapper = AotDirectWrapper(registryFunc("borrowed?"), "borrowed?", null).call;
-    try testing.expectEqual(@as(i32, 1), wrapper(0, 0, 0, 0));
+    try testing.expectEqual(@as(i32, 1), wrapper(0, 0, 0, 0, 0));
 }

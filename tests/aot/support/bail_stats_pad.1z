@@ -1,0 +1,7 @@
+\ A module whose word makes a native callback, so the bail-stats report names a module-qualified
+\ caller without depending on any standard library line. The recursion keeps the compiler from
+\ inlining `bsp-show` into its caller.
+
+bsp-show: ( x n -- s ) [
+  dup 0 > [ 1 - bsp-show ] [ drop inspect ] if
+] ;

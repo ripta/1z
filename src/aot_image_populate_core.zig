@@ -464,6 +464,18 @@ pub const ReifiedQuotationModule = extern struct {
     module_name_len: u32,
 };
 
+/// Zig mirror of `onez_image_quotation_origin_t`.
+///
+/// Where one compiled quotation function was written. The rows ascend by `quotation_id`, so a
+/// reader finds one by binary search.
+pub const QuotationOrigin = extern struct {
+    quotation_id: u32,
+    line: u32,
+    column: u32,
+    word_len: u32,
+    word: [*]const u8,
+};
+
 /// Zig mirror of `onez_image_module_dep_t`.
 ///
 /// One import edge: the owning module's deps entry for a word it imported from another image
@@ -537,6 +549,8 @@ pub const Header = extern struct {
     /// module index, the name, and the public-or-private flag, so no further row shape is needed.
     call_target_count: u32 = 0,
     call_targets: ?[*]const u32 = null,
+    quotation_origin_count: u32 = 0,
+    quotation_origins: ?[*]const QuotationOrigin = null,
 };
 
 /// Slot table type matching the C declaration:

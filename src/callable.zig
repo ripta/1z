@@ -63,6 +63,7 @@ pub const Callable = struct {
 
     /// Run the body without a lexical frame of its own.
     pub fn execute(self: Callable, ctx: *Context) anyerror!void {
+        ctx.recordQuotationRun(.quotation_interpreted, self.quot.instructions, self.ownerClosure());
         return ctx.executeQuotationWithOwner(self.quot, self.ownerClosure());
     }
 

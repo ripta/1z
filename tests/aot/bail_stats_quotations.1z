@@ -1,0 +1,23 @@
+\ An AOT binary names the quotations that compiled code starts. Each quotation function's origin is
+\ the word it was written in and the position of its `[`, the same text the interpreter and the JIT
+\ print for the same literal. A literal written outside any word is named by its file.
+\
+\ The origin rows travel in the image, so no quotation falls into the unknown-origin row.
+\
+\ - `bq-sort` runs a literal through a direct native wrapper, which names its caller.
+\ - `bq-curried` runs a curried quotation, which keeps the origin of its literal.
+\ - `bq-apply` calls a quotation whose effect has row variables, so it reaches `jitCallQuotation`.
+\   The run is charged to `bq-apply`, the word that made the call, and not to the word it was
+\   written in.
+
+bq-sort: ( -- ) [ { 3 1 2 } [ 1 + ] #sort-by drop ] ;
+
+bq-curried: ( -- ) [ { 3 1 2 } 1 [ + ] curry #sort-by drop ] ;
+
+bq-apply: ( ..a quot: ( ..a -- ..b ) -- ..b ) [ call ] ;
+
+bq-apply-site: ( -- ) [ [ 3 4 + drop ] bq-apply ] ;
+
+bq-sort
+bq-curried
+bq-apply-site

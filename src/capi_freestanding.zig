@@ -1922,7 +1922,8 @@ fn onez_set_static_libs(ptr: ?*anyopaque, names: [*]const [*:0]const u8, count: 
     return ONEZ_ERR_LOAD_FAILED;
 }
 
-fn jitCallCodePtr(jit_ctx_raw: usize, code_ptr_raw: usize) callconv(.c) i32 {
+fn jitCallCodePtr(jit_ctx_raw: usize, code_ptr_raw: usize, caller_raw: usize) callconv(.c) i32 {
+    _ = caller_raw;
     if (code_ptr_raw == 0) return 1;
     const func: *const fn (*JitContext) callconv(.c) i32 = @ptrFromInt(code_ptr_raw);
     const jit_ctx = contextFromJit(jit_ctx_raw) orelse return 1;
@@ -2102,12 +2103,14 @@ fn jitPushMutableValueMapSlot(ctx_raw: usize, slot: usize) callconv(.c) i32 {
     return unsupportedJit(ctx_raw, "runtime-image mutable-value-map slots");
 }
 
-fn jitCallQuotation(ctx_raw: usize) callconv(.c) i32 {
+fn jitCallQuotation(ctx_raw: usize, caller_raw: usize) callconv(.c) i32 {
+    _ = caller_raw;
     return unsupportedJit(ctx_raw, "quotation calls");
 }
 
-fn jitCallQuotationValue(ctx_raw: usize, value_ptr_raw: usize) callconv(.c) i32 {
+fn jitCallQuotationValue(ctx_raw: usize, value_ptr_raw: usize, caller_raw: usize) callconv(.c) i32 {
     _ = value_ptr_raw;
+    _ = caller_raw;
     return unsupportedJit(ctx_raw, "quotation calls");
 }
 

@@ -1994,7 +1994,7 @@ test "drainTaskBailStats copies counters into the sink and survives the task Con
     counters.recordBail(.{ .name = name });
     counters.recordBail(.{ .name = name });
     counters.recordCall(.interpreter_fallback, .{ .name = name }, .{ .module = "m", .name = "callee" });
-    counters.recordQuotationBail();
+    counters.recordQuotationBail(null);
 
     var task: Task = .{
         .id = 3,
@@ -2014,7 +2014,7 @@ test "drainTaskBailStats copies counters into the sink and survives the task Con
 
     try std.testing.expectEqual(@as(u64, 2), sink.stats.word_bails.get("task-word").?);
     try std.testing.expectEqual(@as(u64, 1), sink.stats.calls[@intFromEnum(bail_stats_mod.CallKind.interpreter_fallback)].get("task-word\x00m/callee").?);
-    try std.testing.expectEqual(@as(u64, 1), sink.stats.quotation_bails);
+    try std.testing.expectEqual(@as(u64, 1), sink.stats.quotation_bails.get(bail_stats_mod.unknown_origin).?);
 }
 
 test "drainLiveBailStats drains unreaped tasks once" {
