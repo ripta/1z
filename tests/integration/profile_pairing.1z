@@ -1,0 +1,132 @@
+\ Every profile start pairs with exactly one end, and every end with one start, for --profile and for
+\ the --benchmark allocation profile.
+\
+\ The suite builds the interpreter in Debug, where the profilers assert at each end that the start it
+\ pops belongs to the same word, and at exit that no start is left pending. A pairing fault therefore
+\ aborts the child run, which fails the exit-code check here. Each --profile case also reads the call
+\ count of words the fixture calls, which a mispaired end changes. Timing columns are never compared.
+\
+\ This runs about 30 Debug child processes because the pop and exit assertions only fire in a real
+\ run. Unit tests already cover the gap rule, so no case here repeats it.
+\
+\ The interpreter path arrives as the sole command-line argument via the harness @self-exe directive.
+
+use "strings" ;
+use "process" ;
+use "testing" ;
+
+(fixture-path): ( stem -- path ) [
+  "tests/integration/fixtures/profile_pairing_" swap #append ".1z" #append
+] ;
+
+(child-argv): ( mode tool path -- argv ) [
+  3 array-n
+  command-line-args 0 #nth "run" "--no-startup" "--stdlib-path=lib" "--profile-top=100000" 5 array-n
+  swap #append
+] ;
+
+\ Run the fixture and answer its stdout as text. A nonzero exit prints the child's stderr first.
+(run-child): ( stem mode tool -- text ) [
+  3 array-n
+  dup 1 #nth over 2 #nth 2 pick-n 0 #nth (fixture-path)
+  (child-argv) <stdio-opts> capture-all
+  swap " " #join
+  over exit-code>> 0 = [ ] [ over stderr>> bytes> print-line ] if
+  over exit-code>> 0 2 pick-n assert=
+  drop stdout>> bytes>
+] ;
+
+(row-tokens): ( line -- tokens ) [ " " split [ #len 0 > ] #filter #collect ] ;
+
+(row-named?): ( line name -- bool ) [
+  swap (row-tokens) dup #len 0 >
+  [ 0 #nth = ]
+  [ 2drop f ]
+  if
+] ;
+
+\ The call count column of the named row as a string, or "-" when the table has no such row.
+(calls-of): ( text name -- calls ) [
+  [ (row-named?) ] curry
+  swap "\n" split swap #filter #collect
+  dup #len 0 =
+  [ drop "-" ]
+  [ 0 #nth (row-tokens) 1 #nth ]
+  if
+] ;
+
+\ A curried value lands above the element, so the pair arrives under the text.
+(check-row): ( pair text -- ) [
+  swap
+  dup 0 #nth swap 1 #nth
+  2 pick-n 2 pick-n
+  (calls-of) swap
+  2 pick-n "calls of " swap #append
+  assert=
+  2drop
+] ;
+
+(check-rows): ( text rows -- ) [
+  swap [ (check-row) ] curry #each
+] ;
+
+(profile-case): ( stem mode rows -- ) [
+  [ "--profile" (run-child) ] dip
+  (check-rows)
+] ;
+
+(benchmark-case): ( stem mode -- ) [ "--benchmark" (run-child) drop ] ;
+
+"qualified calls pair, including one whose callee raises" test-section
+
+"qualified" "--compile=off" { { "ppq-sine" "4" } { "math.sin" "5" } } (profile-case)
+"qualified" "--compile=hybrid" { { "ppq-sine" "4" } } (profile-case)
+"qualified" "--compile=eager" { { "ppq-sine" "4" } } (profile-case)
+"qualified" "--compile=off" (benchmark-case)
+"qualified" "--compile=eager" (benchmark-case)
+
+"an unresolved word under recover pairs" test-section
+
+"unknown_word" "--compile=off" { { "ppq-guard" "2" } { "ppq-no-such-word" "2" } } (profile-case)
+"unknown_word" "--compile=hybrid" { { "ppq-guard" "2" } } (profile-case)
+"unknown_word" "--compile=eager" { { "ppq-guard" "2" } } (profile-case)
+"unknown_word" "--compile=off" (benchmark-case)
+"unknown_word" "--compile=eager" (benchmark-case)
+
+"tail calls pair once, whether they succeed or raise" test-section
+
+"tail" "--compile=off" {
+  { "ppq-top" "3" } { "ppq-mid" "3" } { "ppq-leaf" "3" } { "ppq-fail-top" "2" } { "ppq-fail" "2" }
+} (profile-case)
+"tail" "--compile=hybrid" { { "ppq-top" "3" } { "ppq-fail-top" "2" } } (profile-case)
+"tail" "--compile=eager" { { "ppq-top" "3" } { "ppq-fail-top" "2" } } (profile-case)
+"tail" "--compile=off" (benchmark-case)
+"tail" "--compile=eager" (benchmark-case)
+
+"a signal handler's raise ends no sample the call never started" test-section
+
+"signal" "--compile=off" { { "ppq-signal" "1" } { "ppq-after" "-" } } (profile-case)
+"signal" "--compile=hybrid" { { "ppq-signal" "1" } { "ppq-after" "-" } } (profile-case)
+"signal" "--compile=eager" { { "ppq-signal" "1" } { "ppq-after" "-" } } (profile-case)
+"signal" "--compile=off" (benchmark-case)
+"signal" "--compile=eager" (benchmark-case)
+
+"compiled words that call back into natives pair" test-section
+
+"callbacks" "--compile=off" { { "ppq-caller" "3" } } (profile-case)
+"callbacks" "--compile=hybrid" { { "ppq-caller" "3" } } (profile-case)
+"callbacks" "--compile=eager" { { "ppq-caller" "3" } } (profile-case)
+"callbacks" "--compile=off" (benchmark-case)
+"callbacks" "--compile=eager" (benchmark-case)
+
+"a failed compiled entry check runs the interpreted body in place" test-section
+
+"in_place" "--compile=off" { { "ppq-greet" "5" } } (profile-case)
+"in_place" "--compile=eager" { { "ppq-greet" "5" } } (profile-case)
+"in_place" "--compile=eager" (benchmark-case)
+
+"a compiled tail call that declines its code is validated without ending its sample again" test-section
+
+"tail_validate" "--compile=off" { { "ppq-inc" "3" } } (profile-case)
+"tail_validate" "--compile=eager" { { "ppq-inc" "3" } } (profile-case)
+"tail_validate" "--compile=eager" (benchmark-case)

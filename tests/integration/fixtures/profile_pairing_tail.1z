@@ -1,0 +1,15 @@
+\ Tail calls through a chain of words, and a tail callee that raises.
+
+ppq-leaf: ( n -- n ) [ 1 + ] ;
+ppq-mid:  ( n -- n ) [ dup drop ppq-leaf ] ;
+ppq-top:  ( n -- n ) [ ppq-mid ] ;
+
+ppq-fail: ( n -- n ) [ drop f "boom" EUserThrown make-error throw ] ;
+ppq-fail-top: ( n -- n ) [ ppq-fail ] ;
+
+1 ppq-top drop
+1 ppq-top drop
+1 ppq-top drop
+
+[ 1 ppq-fail-top ] [ drop ] recover
+[ 1 ppq-fail-top ] [ drop ] recover

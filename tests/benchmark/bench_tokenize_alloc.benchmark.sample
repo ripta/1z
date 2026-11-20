@@ -1,53 +1,53 @@
 === tokenizer per-token marginal cost (1x vs 8x chunk) ===
 tokens: small=58  large=464  delta=406
 
-total_instructions  small=40128  large=320317  per-token=690
-call_word  small=26642  large=212688  per-token=458
-push_literal  small=13486  large=107629  per-token=231
-total_allocations  small=25484  large=203389  per-token=438
-total_bytes  small=82694408  large=657493024  per-token=1415760
+total_instructions  small=41580  large=331919  per-token=715
+call_word  small=27656  large=220786  per-token=475
+push_literal  small=13924  large=111133  per-token=239
+total_allocations  small=5746  large=45699  per-token=98
+total_bytes  small=46427000  large=369707640  per-token=796257
 
 === Benchmark Results ===
 Timing:
-  Prelude load:    5.681 ms
-    Parse:         4.929 ms
-    Execute:       489.000 us
-  User code:       1370.353 ms
-  Total:           1376.034 ms
+  Prelude load:    7.413 ms
+    Parse:         6.591 ms
+    Execute:       522.000 us
+  User code:       495.907 ms
+  Total:           503.320 ms
 
 Prelude Inventory:
-  Dictionary:      434
-  Dispatch (user): 297
-  Dispatch (native): 207
-  Type values:     34
+  Dictionary:      507
+  Dispatch (user): 337
+  Dispatch (native): 237
+  Type values:     36
   Enum entries:    4
-  Pragma entries:  8
-  Virtual types:   11
+  Pragma entries:  12
+  Virtual types:   12
   Struct types:    12
 
 Instructions:
-  push_literal:    962,755
-  call_word:       1,899,222
-  Total:           2,861,977
+  push_literal:    998,162
+  call_word:       1,981,775
+  Total:           2,979,937
 
 Stack:
   Peak depth:      19
   Task stack peak: 0 B
 
 Memory:
-  Allocations:     2,961,725
-  Total bytes:     9149.07 MB
-  Peak live:       15.58 MB
-  Live backings:   78 (peak 78)
+  Allocations:     670,122
+  Total bytes:     5139.91 MB
+  Peak live:       5.15 MB
+  Live backings:   292 (peak 766)
 
 Allocation Profile (top 10 by net bytes):
-  dip                  +984.64 MB  (50,422 calls)
-  if                   +879.49 MB  (166,464 calls)
-  keep                 +416.74 MB  (6,816 calls)
-  do                   +381.72 MB  (3,124 calls)
-  at-end?              +358.60 MB  (33,882 calls)
-  while                +355.41 MB  (3,124 calls)
-  >char                +355.19 MB  (7,171 calls)
-  2dup                 +352.34 MB  (50,577 calls)
-  (tab)                +319.54 MB  (5,183 calls)
-  call                 -217.02 MB  (32,320 calls)
+  dip                  +6.38 MB  (52,469 calls)
+  call                 +5.35 MB  (25,508 calls)
+  drop                 -3.13 MB  (83,581 calls)
+  compose              +2.95 MB  (3,128 calls)
+  native.make-struct-instance +2.86 MB  (13,435 calls)
+  load-file            +2.19 MB  (7 calls)
+  (try-rules)          +2.19 MB  (4,118 calls)
+  native.local-scope   +1.23 MB  (4 calls)
+  curry                +1.15 MB  (3,229 calls)
+  #collect             +1.15 MB  (34 calls)

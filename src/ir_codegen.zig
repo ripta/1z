@@ -17985,8 +17985,9 @@ export fn jitRunInPlaceUnchecked(ctx_raw: usize, word_id_raw: usize) callconv(.c
     };
     const display_name = entry.displayName();
 
+    // No profile sample ends here. The word's sample belongs to whoever entered its compiled code,
+    // and that caller ends it when the body this hands back has run.
     ctx.pushCallFrame(display_name, ctx.current_source, 0, 0, word.stack_effect);
-    endTailCallProfile(ctx, display_name);
     ctx.tail_call_instructions = body;
     ctx.tail_call_module = word.source_module;
     ctx.tail_call_source = word.source_file;
@@ -18021,6 +18022,7 @@ export fn aotRunInPlaceUnchecked(ctx_raw: usize, word_id_raw: usize, src_ptr_raw
     defer ctx.current_source = saved_source;
     ctx.current_source = word.source_file orelse ctx.traceFrameSource(src_ptr_raw, src_len_raw);
 
+    ctx.startWordProfile(display_name);
     ctx.pushCallFrame(display_name, ctx.current_source, 0, 0, word.stack_effect);
     const held = Context.heldBodyOwner(&word);
     const result = if (word.source_module) |mod| blk: {
@@ -18033,6 +18035,7 @@ export fn aotRunInPlaceUnchecked(ctx_raw: usize, word_id_raw: usize, src_ptr_raw
     } else ctx.executeQuotationWithPicHeld(.{ .instructions = body }, entry.pic_snapshot, null, word.body_owner, held, word.exec_flags.may_define);
 
     result catch |err| {
+        ctx.endWordProfile(display_name);
         ctx.popCallFrame();
         return setJitError(ctx_raw, err);
     };
@@ -19420,7 +19423,8 @@ export fn jitParamTypeMismatchError(
     const expected = if (expected_tag_raw == @intFromEnum(@as(ValueLayout.TagType, .float))) "float" else "fixnum";
     helpers.setTypeMismatchError(ctx, expected, @as(*const Value, @ptrFromInt(value_ptr_raw)).*);
 
-    ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, error.TypeMismatch);
+    // The trap is reached from compiled arithmetic that started no sample, so there is none to end.
+    ctx.jit_pending_error = ctx.wordErrorCleanupUnprofiled(error.TypeMismatch);
     return 2;
 }
 
@@ -19645,7 +19649,8 @@ export fn jitDispatchMissError(ctx_raw: usize, word_id_raw: usize, src_ptr_raw: 
         helpers.setErrorContext(ctx, "no applicable method for '{s}'", .{word_name});
     }
 
-    ctx.jit_pending_error = ctx.wordErrorCleanup(display_name, error.TypeMismatch);
+    // The trap is reached from compiled arithmetic that started no sample, so there is none to end.
+    ctx.jit_pending_error = ctx.wordErrorCleanupUnprofiled(error.TypeMismatch);
     return 2;
 }
 
@@ -19806,8 +19811,7 @@ fn elideTailFrame(ctx: *Context, name: []const u8) void {
 /// Close a tail-called word's profile sample before its body runs, as the interpreter's tail arm
 /// does.
 fn endTailCallProfile(ctx: *Context, name: []const u8) void {
-    if (ctx.benchmark) |b| b.endWordProfile(ctx.allocator, name);
-    if (ctx.profile) |p| p.recordWordEnd(ctx.allocator, name);
+    ctx.endWordProfile(name);
 }
 
 /// Compiled-code entry point for native words in hosted AOT builds.
@@ -19853,6 +19857,7 @@ export fn jitNativeWordCall(ctx_raw: usize, word_id_raw: usize, src_ptr_raw: usi
         bail_stats_mod.global.recordInterpretedCall(word_id, display_name);
     }
 
+    ctx.startWordProfile(display_name);
     ctx.pushCallFrame(display_name, ctx.traceFrameSource(src_ptr_raw, src_len_raw), @intCast(line_raw), 0, if (entry.native) |leaf| leaf.stack_effect else null);
 
     if (entry.native) |leaf| {
@@ -19951,6 +19956,7 @@ export fn jitNativeWordCall(ctx_raw: usize, word_id_raw: usize, src_ptr_raw: usi
                 stderr_file.writeAll("Fatal: jitNativeWordCall invoked for non-native word '") catch {};
                 stderr_file.writeAll(display_name) catch {};
                 stderr_file.writeAll("'\n") catch {};
+                ctx.endWordProfile(display_name);
                 ctx.jit_pending_error = error.InternalError;
                 return 2;
             },
@@ -20082,6 +20088,7 @@ export fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize, src_ptr_raw: us
         bail_stats_mod.global.recordInterpretedCall(word_id, display_name);
     }
 
+    ctx.startWordProfile(display_name);
     ctx.pushCallFrame(display_name, ctx.traceFrameSource(src_ptr_raw, src_len_raw), @intCast(line_raw), 0, null);
     const looked_up_word = resolveEntryWord(ctx, entry, word_name);
     const module_hit = if (looked_up_word == null) lookupAnyModuleWord(ctx, word_name) else null;

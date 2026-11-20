@@ -1,0 +1,11 @@
+\ A pending signal whose handler raises, delivered at a call site before the call starts.
+
+use "os/signal" ;
+use "posix" ;
+
+SIGUSR1 [ drop f "handler boom" handler-error: make-error throw ] on-signal
+
+ppq-after: ( -- ) [ 1 drop ] ;
+ppq-signal: ( -- ) [ getpid SIGUSR1 unmake-signal kill drop ppq-after ] ;
+
+[ ppq-signal ] [ drop ] recover

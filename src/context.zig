@@ -11429,8 +11429,36 @@ pub const Context = struct {
     /// fold runs once at the consumption point that owns the error.
     pub fn wordErrorCleanup(self: *Context, name: []const u8, err: anyerror) anyerror {
         self.clearTailCall();
+        self.endWordProfile(name);
+        return self.unwindFailedCallFrame(err);
+    }
+
+    /// `wordErrorCleanup` for a call whose profile sample is not open.
+    ///
+    /// Use it where the call never started a sample, or where the sample already ended. Ending
+    /// again would close the sample of whatever word encloses this one.
+    pub fn wordErrorCleanupUnprofiled(self: *Context, err: anyerror) anyerror {
+        self.clearTailCall();
+        return self.unwindFailedCallFrame(err);
+    }
+
+    /// Open the `--benchmark` allocation and `--profile` samples of a word dispatch.
+    ///
+    /// Every start has exactly one end, from `endWordProfile` or from a cleanup that calls it.
+    ///
+    /// Inline so a run with both profilers off pays two null tests per dispatch and no call.
+    pub inline fn startWordProfile(self: *Context, name: []const u8) void {
+        if (self.benchmark) |b| b.beginWordProfile(name);
+        if (self.profile) |p| p.recordWordStart(self.allocator, name);
+    }
+
+    /// Close the samples `startWordProfile` opened for the same `name`.
+    pub inline fn endWordProfile(self: *Context, name: []const u8) void {
         if (self.benchmark) |b| b.endWordProfile(self.allocator, name);
         if (self.profile) |p| p.recordWordEnd(self.allocator, name);
+    }
+
+    fn unwindFailedCallFrame(self: *Context, err: anyerror) anyerror {
         if (self.call_stack.items.len > 0) {
             const frame = self.call_stack.items[self.call_stack.items.len - 1];
             self.appendPendingErrorFrame(frame);
@@ -11899,7 +11927,7 @@ pub const Context = struct {
         const name = call.word.name;
 
         self.pushCallFrame(name, call.source, call.instr.line, call.instr.column, effect);
-        self.validateCallInputs(&call.word, effect) catch |err| return self.wordErrorCleanup(name, err);
+        self.validateCallInputs(&call.word, effect) catch |err| return self.wordErrorCleanupUnprofiled(err);
         self.popCallFrame();
     }
 
@@ -11943,7 +11971,7 @@ pub const Context = struct {
 
         self.pushCallFrame(name, call.source, call.instr.line, call.instr.column, call.word.stack_effect);
         self.pending_error_message = "word has recursive-non-tco marker but lacks stack-recursive marker";
-        return self.wordErrorCleanup(name, error.NonTailRecursion);
+        return self.wordErrorCleanupUnprofiled(error.NonTailRecursion);
     }
 
     /// Trace the pop of `module`'s deps frame for an error leaving the trampoline. The frame
@@ -12370,12 +12398,11 @@ pub const Context = struct {
         const name = word.name;
         self.pushCallFrame(name, self.current_source, instr.line, instr.column, word.stack_effect);
 
-        if (self.benchmark) |b| b.endWordProfile(self.allocator, name);
-        if (self.profile) |p| p.recordWordEnd(self.allocator, name);
+        self.endWordProfile(name);
 
         const slot = self.tail_compiled_slot orelse blk: {
             const created = self.allocator.create(TailCompiledCall) catch |err|
-                return self.wordErrorCleanup(name, err);
+                return self.wordErrorCleanupUnprofiled(err);
             self.tail_compiled_slot = created;
             break :blk created;
         };
@@ -12638,16 +12665,14 @@ pub const Context = struct {
                     }
                 },
                 .call_word => |name| {
+                    // A signal runs before the call starts its sample, so there is none to end.
                     signal.checkPendingSignals(self) catch |err| {
                         self.pushCallFrame(name, self.current_source, instr.line, instr.column, null);
-                        return self.wordErrorCleanup(name, err);
+                        return self.wordErrorCleanupUnprofiled(err);
                     };
 
-                    if (self.benchmark) |b| {
-                        b.recordCallWord();
-                        b.beginWordProfile();
-                    }
-                    if (self.profile) |p| p.recordWordStart(self.allocator);
+                    if (self.benchmark) |b| b.recordCallWord();
+                    self.startWordProfile(name);
 
                     if (captured_scope) |scope| {
                         if (lookupInCapturedScope(scope, name)) |word| {
@@ -12673,6 +12698,8 @@ pub const Context = struct {
                         // in the module. A raise past resolution pends the qualified row itself.
                         const pend_mark = self.pendingErrorFrameCount();
                         self.executeQualifiedName(name, instr.line, instr.column) catch |err| {
+                            self.endWordProfile(name);
+
                             if (self.pendingErrorFrameCount() == pend_mark) {
                                 self.appendPendingErrorFrame(.{
                                     .word_name = name,
@@ -12684,6 +12711,7 @@ pub const Context = struct {
                             }
                             return err;
                         };
+                        self.endWordProfile(name);
                         if (self.benchmark) |b| {
                             b.updatePeakStackDepth(self.stack.depth());
                         }
@@ -12724,14 +12752,20 @@ pub const Context = struct {
                             // Reserve up front so a `pushModuleDepsFrame` success is always paired
                             // with a tracking append that cannot then OOM, leaving no untracked live
                             // frame with a skewed counter.
-                            try lazy_pushed.ensureTotalCapacity(self.allocator, lazy_deps.len + 1);
-                            for (lazy_deps) |mod| {
-                                try self.pushModuleDepsFrame(mod);
-                                lazy_pushed.appendAssumeCapacity(mod);
-                            }
-                            if (stamp_module) |mod| {
-                                try self.pushModuleDepsFrame(mod);
-                                lazy_pushed.appendAssumeCapacity(mod);
+                            {
+                                // A failure here leaves the call's sample open. The lookup below
+                                // is outside this block, because `executeResolvedWord` ends its own.
+                                errdefer self.endWordProfile(name);
+
+                                try lazy_pushed.ensureTotalCapacity(self.allocator, lazy_deps.len + 1);
+                                for (lazy_deps) |mod| {
+                                    try self.pushModuleDepsFrame(mod);
+                                    lazy_pushed.appendAssumeCapacity(mod);
+                                }
+                                if (stamp_module) |mod| {
+                                    try self.pushModuleDepsFrame(mod);
+                                    lazy_pushed.appendAssumeCapacity(mod);
+                                }
                             }
 
                             if (lazy_pushed.items.len > 0) {
@@ -12768,6 +12802,7 @@ pub const Context = struct {
                             .column = instr.column,
                             .stack_effect = null,
                         });
+                        self.endWordProfile(name);
                         return ExecutionError.UnknownWord;
                     }
                 },
@@ -12775,14 +12810,11 @@ pub const Context = struct {
                     const name = slot.name;
                     signal.checkPendingSignals(self) catch |err| {
                         self.pushCallFrame(name, self.current_source, instr.line, instr.column, dict_mod.loadSlot(slot).stack_effect);
-                        return self.wordErrorCleanup(name, err);
+                        return self.wordErrorCleanupUnprofiled(err);
                     };
 
-                    if (self.benchmark) |b| {
-                        b.recordCallWord();
-                        b.beginWordProfile();
-                    }
-                    if (self.profile) |p| p.recordWordStart(self.allocator);
+                    if (self.benchmark) |b| b.recordCallWord();
+                    self.startWordProfile(name);
 
                     const word = dict_mod.loadSlot(slot).*;
                     if (comptime builtin.mode == .Debug) assertResolvedName(word, name);
@@ -12795,14 +12827,11 @@ pub const Context = struct {
                     const name = slot.name;
                     signal.checkPendingSignals(self) catch |err| {
                         self.pushCallFrame(name, self.current_source, instr.line, instr.column, dict_mod.loadSlot(slot).stack_effect);
-                        return self.wordErrorCleanup(name, err);
+                        return self.wordErrorCleanupUnprofiled(err);
                     };
 
-                    if (self.benchmark) |b| {
-                        b.recordCallWord();
-                        b.beginWordProfile();
-                    }
-                    if (self.profile) |p| p.recordWordStart(self.allocator);
+                    if (self.benchmark) |b| b.recordCallWord();
+                    self.startWordProfile(name);
 
                     // The build-time resolution stands in for rung 2 of the ladder and everything
                     // below it, but rung 1 is still live: a lexical binding closed over at this
@@ -18932,7 +18961,7 @@ test "initForTask: gives each task its own profile buffer when profiling is enab
     try std.testing.expect(task_profile != &parent_stats);
 
     // Task-body dispatches land in the task's own buffer, where today they drop.
-    task_profile.recordWordStart(std.testing.allocator);
+    task_profile.recordWordStart(std.testing.allocator, "+");
     task_profile.recordWordEnd(std.testing.allocator, "+");
     try std.testing.expectEqual(@as(usize, 1), task_profile.samples.items.len);
     try std.testing.expectEqual(@as(usize, 0), parent_stats.samples.items.len);

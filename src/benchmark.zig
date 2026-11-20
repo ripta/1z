@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const value_mod = @import("value.zig");
 const Value = value_mod.Value;
 const dispatch = @import("dispatch.zig");
@@ -17,6 +18,12 @@ pub const WordAllocProfile = struct {
     calls: u64 = 0,
     net_bytes: i64 = 0,
 };
+
+/// How many nested word begins the allocation profile stores. A deeper begin is dropped along
+/// with its end.
+const alloc_profile_capacity = 1024;
+
+const AllocProfileNames = if (builtin.mode == .Debug) [alloc_profile_capacity][]const u8 else void;
 
 /// Entry for sorting allocation profile results
 const AllocProfileEntry = struct {
@@ -92,8 +99,15 @@ pub const BenchmarkStats = struct {
 
     // Per-word allocation profiling
     word_alloc_profiles: std.StringHashMapUnmanaged(WordAllocProfile) = .{},
-    alloc_profile_stack: [1024]usize = [_]usize{0} ** 1024,
+    alloc_profile_stack: [alloc_profile_capacity]usize = [_]usize{0} ** alloc_profile_capacity,
+    /// Debug builds keep the word name with each stored snapshot, so the pop can check that its
+    /// end belongs to the same word.
+    alloc_profile_names: AllocProfileNames = if (builtin.mode == .Debug) [_][]const u8{""} ** alloc_profile_capacity else {},
+    /// Snapshots stored in `alloc_profile_stack`.
     alloc_profile_depth: usize = 0,
+    /// Begins not yet ended, whether or not each was stored. The stored depth equals this until a
+    /// begin passes the capacity, and trails it from then until that begin's end.
+    alloc_profile_logical_depth: usize = 0,
 
     // Value variant histogram collected from a live snapshot at program exit.
     variant_counts: []u64 = &.{},
@@ -159,17 +173,40 @@ pub const BenchmarkStats = struct {
     }
 
     /// Push current_live_bytes snapshot for per-word allocation profiling
-    pub fn beginWordProfile(self: *BenchmarkStats) void {
-        if (self.alloc_profile_depth < self.alloc_profile_stack.len) {
-            self.alloc_profile_stack[self.alloc_profile_depth] = self.current_live_bytes;
-            self.alloc_profile_depth += 1;
-        }
+    ///
+    /// The logical depth moves on every begin. A snapshot is stored only when every shallower one
+    /// was stored and the stack has room, so the stored depth stays a prefix of the logical stack.
+    pub fn beginWordProfile(self: *BenchmarkStats, name: []const u8) void {
+        self.alloc_profile_logical_depth += 1;
+        if (self.alloc_profile_depth + 1 != self.alloc_profile_logical_depth) return;
+        if (self.alloc_profile_depth >= self.alloc_profile_stack.len) return;
+
+        self.alloc_profile_stack[self.alloc_profile_depth] = self.current_live_bytes;
+        if (builtin.mode == .Debug) self.alloc_profile_names[self.alloc_profile_depth] = name;
+        self.alloc_profile_depth += 1;
     }
 
     /// Pop snapshot and accumulate delta into per-word profile
+    ///
+    /// An end pops only when its own begin was stored. Every end has a begin, so an end at depth
+    /// zero is a pairing bug and trips a Debug assertion.
     pub fn endWordProfile(self: *BenchmarkStats, alloc: std.mem.Allocator, name: []const u8) void {
-        if (self.alloc_profile_depth == 0) return;
+        if (self.alloc_profile_logical_depth == 0) {
+            if (builtin.mode == .Debug) std.debug.panic("allocation profile end for '{s}' has no begin", .{name});
+            return;
+        }
+
+        const own_depth = self.alloc_profile_logical_depth;
+        self.alloc_profile_logical_depth -= 1;
+        if (self.alloc_profile_depth != own_depth) return;
+
         self.alloc_profile_depth -= 1;
+        if (builtin.mode == .Debug) {
+            const begun = self.alloc_profile_names[self.alloc_profile_depth];
+            if (!std.mem.eql(u8, begun, name)) {
+                std.debug.panic("allocation profile end for '{s}' popped the begin of '{s}'", .{ name, begun });
+            }
+        }
         const snapshot = self.alloc_profile_stack[self.alloc_profile_depth];
         const current: i64 = @intCast(self.current_live_bytes);
         const prev: i64 = @intCast(snapshot);
@@ -181,6 +218,14 @@ pub const BenchmarkStats = struct {
         }
         gop.value_ptr.calls += 1;
         gop.value_ptr.net_bytes += delta;
+    }
+
+    /// Debug-only check that no begin is left pending. Run when top-level execution exits.
+    pub fn assertProfileBalanced(self: *const BenchmarkStats) void {
+        if (builtin.mode != .Debug) return;
+        if (self.alloc_profile_logical_depth == 0) return;
+
+        std.debug.panic("allocation profile has {d} unended begin(s) at exit", .{self.alloc_profile_logical_depth});
     }
 
     /// Free per-word allocation profile hash map
@@ -959,14 +1004,14 @@ test "WordAllocProfile accumulates per-word stats" {
     // Simulate: foo calls bar, each allocating some memory
     // foo begins (live=0)
     stats.current_live_bytes = 0;
-    stats.beginWordProfile();
+    stats.beginWordProfile("foo");
     try std.testing.expectEqual(@as(usize, 1), stats.alloc_profile_depth);
 
     // foo allocates 100 bytes
     stats.current_live_bytes = 100;
 
     // bar begins (live=100)
-    stats.beginWordProfile();
+    stats.beginWordProfile("bar");
     try std.testing.expectEqual(@as(usize, 2), stats.alloc_profile_depth);
 
     // bar allocates 50 bytes
@@ -993,13 +1038,49 @@ test "WordAllocProfile accumulates per-word stats" {
 
     // Call bar again to test accumulation
     stats.current_live_bytes = 200;
-    stats.beginWordProfile();
+    stats.beginWordProfile("bar");
     stats.current_live_bytes = 180; // bar frees 20 bytes this time
     stats.endWordProfile(alloc, "bar");
 
     const bar_profile2 = stats.word_alloc_profiles.get("bar").?;
     try std.testing.expectEqual(@as(u64, 2), bar_profile2.calls);
     try std.testing.expectEqual(@as(i64, 30), bar_profile2.net_bytes); // 50 + (-20)
+    try std.testing.expectEqual(@as(usize, 0), stats.alloc_profile_logical_depth);
+    stats.assertProfileBalanced();
+}
+
+test "begins past the capacity are dropped with their ends" {
+    const alloc = std.testing.allocator;
+    var stats = BenchmarkStats{};
+    defer stats.deinit(alloc);
+
+    var i: usize = 0;
+    while (i < alloc_profile_capacity) : (i += 1) {
+        stats.current_live_bytes = i;
+        stats.beginWordProfile("deep");
+    }
+    try std.testing.expectEqual(@as(usize, alloc_profile_capacity), stats.alloc_profile_depth);
+
+    // Two more begins pass the cap. Their ends must not pop the stored snapshots below them.
+    stats.current_live_bytes = 99_999;
+    stats.beginWordProfile("over");
+    stats.beginWordProfile("over");
+    try std.testing.expectEqual(@as(usize, alloc_profile_capacity + 2), stats.alloc_profile_logical_depth);
+    try std.testing.expectEqual(@as(usize, alloc_profile_capacity), stats.alloc_profile_depth);
+
+    stats.endWordProfile(alloc, "over");
+    stats.endWordProfile(alloc, "over");
+    try std.testing.expectEqual(@as(usize, alloc_profile_capacity), stats.alloc_profile_depth);
+    try std.testing.expect(stats.word_alloc_profiles.get("over") == null);
+
+    // The deepest stored snapshot closes with its own baseline, not the dropped begin's.
+    stats.endWordProfile(alloc, "deep");
+    const deep = stats.word_alloc_profiles.get("deep").?;
+    try std.testing.expectEqual(@as(i64, 99_999 - (alloc_profile_capacity - 1)), deep.net_bytes);
+
+    while (stats.alloc_profile_logical_depth > 0) stats.endWordProfile(alloc, "deep");
+    try std.testing.expectEqual(@as(usize, 0), stats.alloc_profile_depth);
+    stats.assertProfileBalanced();
 }
 
 test "formatSignedBytes" {

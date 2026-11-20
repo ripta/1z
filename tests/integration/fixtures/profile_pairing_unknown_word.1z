@@ -1,0 +1,6 @@
+\ A call to a word that resolves nowhere, caught by recover.
+
+ppq-guard: ( -- ) [ [ ppq-no-such-word ] [ drop ] recover ] ;
+
+ppq-guard
+ppq-guard

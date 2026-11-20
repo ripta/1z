@@ -1,27 +1,27 @@
 --- timing: while variant on toy.h (translate-c output ~6000 lines) ---
-Name                   Iters        Elapsed   Elapsed/iter   Instrs/iter   Peak Stack
---------------------   -----   ------------   ------------   -----------   ----------
-native-while (toy.h)       1   78410.913 ms   78410.913 ms       729,765           19
+Name                   Iters      Elapsed   Elapsed/iter   Instrs/iter   Peak Stack
+--------------------   -----   ----------   ------------   -----------   ----------
+native-while (toy.h)       1   633.261 ms     633.261 ms       918,160           24
 
 === Word Profile (top 20 by total time) ===
   Word                   Calls    Total time     Self time   Time/call
-  split                  78         69975.770 ms     23.965 ms  897.125 ms
-  #index-of-from         6,403      57261.759 ms  57261.759 ms    8.942 ms
-  if                     55,520     26341.205 ms   5925.661 ms  474.445 us
-  call                   12,188     11384.886 ms    341.771 ms  934.106 us
-  #slice                 6,890      11364.130 ms  11364.130 ms    1.649 ms
-  dip                    13,482      6556.960 ms    460.303 ms  486.349 us
-  keep                   6,113       6406.181 ms    211.462 ms    1.047 ms
-  native-filter-step     5,997       5010.493 ms   1320.704 ms  835.499 us
-  native-block-start?    5,920       2131.692 ms     14.336 ms  360.083 us
-  trim                   274          474.554 ms     40.065 ms    1.731 ms
-  native-line-contains?  6,859        364.638 ms     10.964 ms   53.161 us
-  ltrim                  512          290.950 ms     25.580 ms  568.261 us
-  zig>ffi-type           125          253.606 ms     31.680 ms    2.028 ms
-  whitespace?            782          228.615 ms     56.237 ms  292.346 us
-  (dispatch-line)        52           167.829 ms      2.517 ms    3.227 ms
-  loop                   6,074        153.572 ms    153.572 ms   25.283 us
-  #collect               114          152.052 ms      6.381 ms    1.333 ms
-  (read-all-and-close)   2            145.730 ms    332.000 us   72.865 ms
-  stream-read-all        2            145.197 ms    145.197 ms   72.598 ms
-  or                     2,346        100.336 ms      4.036 ms   42.768 us
+  call                   6,186        650.641 ms     16.939 ms  105.179 us
+  (bench-auto-loop)      1            633.321 ms     11.000 us  633.321 ms
+  (benchmark-n)          1            633.281 ms     23.000 us  633.281 ms
+  decls-native-while     1            632.955 ms     37.000 us  632.955 ms
+  dip                    25,828       632.203 ms     35.862 ms   24.477 us
+  while                  14           552.291 ms      6.844 ms   39.449 ms
+  translate-c-filtered-while 1            500.230 ms     33.000 us  500.230 ms
+  native-filter-step     6,045        259.416 ms     22.452 ms   42.914 us
+  native-block-start?    5,962        137.543 ms     17.523 ms   23.069 us
+  (dispatch-line)        58           130.317 ms      1.173 ms    2.246 ms
+  #starts-with?          12,614       128.737 ms     31.436 ms   10.205 us
+  (parse-fn-decl)        44            88.239 ms    880.000 us    2.005 ms
+  split                  90            79.042 ms     18.557 ms  878.244 us
+  #collect               146           53.933 ms      2.795 ms  369.404 us
+  split-once?            188           53.162 ms      2.845 ms  282.776 us
+  (parse-params)         44            52.465 ms    833.000 us    1.192 ms
+  loop                   6,128         44.157 ms     44.157 ms    7.205 us
+  load-file              6             43.033 ms     10.661 ms    7.172 ms
+  trim                   314           41.001 ms      6.420 ms  130.576 us
+  #len                   44,879        39.794 ms     39.794 ms      886 ns

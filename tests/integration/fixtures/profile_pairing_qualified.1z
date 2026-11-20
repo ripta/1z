@@ -1,0 +1,11 @@
+\ Qualified calls through a module binding, including one whose callee raises.
+
+math: "math" load ;
+
+ppq-sine: ( -- ) [ 0.5 math.sin drop ] ;
+
+ppq-sine
+ppq-sine
+ppq-sine
+[ "x" math.sin drop ] [ drop ] recover
+ppq-sine
