@@ -22,3 +22,6 @@ PASS: the word entered from the interpreter
 PASS: child exit code
 PASS: child exit code
 PASS: stdout with counting on matches counting off
+PASS: child exit code
+PASS: child exit code
+PASS: stdout with counting on matches counting off for quotation runs
