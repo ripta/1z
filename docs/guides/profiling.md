@@ -106,8 +106,16 @@ zero-valued numeric label as unset, so the main context's `task=0` and
 Under `--compile=hybrid` or `--compile=eager`, `--profile` gives a row to every
 word the interpreter runs. It also gives a row to every word that compiled code
 calls back into the interpreter for, and to every native that compiled code
-calls. It does not see a compiled word calling another compiled word. That time
-folds into the nearest timed ancestor.
+calls through a helper. Two kinds of call have no row. One is a compiled word
+calling another compiled word. The other is a primitive that codegen emits
+inline, which makes no call. Inlined primitives include the stack words (`dup`,
+`drop`, `swap`, `over`), arithmetic, comparisons such as `=`, `if`, and the
+iterator operations such as `#each`. Their time folds into the nearest timed
+ancestor.
+
+So the call count of `=`, `if`, or `dup` under `--compile=eager` can be lower
+than under `--compile=off`. The difference is the calls that compiled code
+inlined.
 
 The table ends with a note that says so, and it prints only when compiled code
 ran. An interpreter-only run prints no note. The pprof file carries no note.
@@ -137,7 +145,9 @@ interpreter fallback calls, native calls, quotation runs (compiled and
 interpreted), word bails, and quotation bails. The call and run sections list the
 callees or origins with their counts, the callers with their counts, and the top
 20 caller-to-callee pairs. Words are named `module/word`, or by the bare name for
-a word with no module. Rows sort by count, then by name. Each section says which
+a word with no module. Rows sort by count, then by name. A `--profile` row uses the display name, such as
+`ltrim`, so strip the module from a bail-stats name such as `strings/ltrim` to
+match the two. Each section says which
 tiers it covers, so a zero means none were made. A callback made by an inlined
 body is charged to the word it was inlined into.
 
@@ -176,9 +186,9 @@ What the sections cannot see:
 - A bail inside a direct chain of compiled words is charged to the word the
   interpreter or the program's entry called.
 
-Code compiled while bail stats were on routes its native calls, quotation calls,
-and iterator operations through counting helpers. Code compiled with them off is
-unchanged.
+Code compiled while bail stats or `--profile` were on routes its native calls,
+quotation calls, and iterator operations through counting helpers. Code compiled
+with both off is unchanged.
 
 A spawned task counts into its own counters, and they are merged into the report
 when the task is reaped. A program that ends with `sys-exit` reports too.

@@ -10,7 +10,9 @@
 \ - A bail is counted under the word whose compiled code was entered. The unit tests cover the bail
 \   sites that no source program reaches.
 \ - A run with counting on prints what a run with counting off prints. The instrumented native
-\   helper wraps the same call, so any difference is a behavior change.
+\   helper wraps the same call, so any difference is a behavior change. The same holds for the
+\   quotation fixture, which runs the quotation and iterator helpers. This file owns that check for
+\   both kinds of helper.
 \
 \ The interpreter path arrives as the sole command-line argument via the harness @self-exe directive.
 
@@ -74,3 +76,9 @@ dup "--- Word bails: 1 ---" (has-line?) "one word bail" assert-true
 "output" "--bail-stats=false" (run-child) stdout>>
 "output" "--bail-stats" (run-child) stdout>>
 "stdout with counting on matches counting off" assert=
+
+\ The quotation and iterator helpers are separate from the native helper, and this fixture runs
+\ through them.
+"quotations" "--bail-stats=false" (run-child) stdout>>
+"quotations" "--bail-stats" (run-child) stdout>>
+"stdout with counting on matches counting off for quotation runs" assert=

@@ -14,13 +14,16 @@ pub const ProfileConfig = struct {
 };
 
 /// Printed under the table when compiled code ran. The profile times words the interpreter runs, the
-/// callbacks compiled code makes into the interpreter, and the natives compiled code calls. It does
-/// not time a call from one compiled word to another.
+/// callbacks compiled code makes into the interpreter, and the natives compiled code calls through a
+/// helper. It does not time a call from one compiled word to another. It does not time a primitive
+/// that codegen emits inline, which makes no call.
 pub const compiled_code_footer =
     \\
     \\Note: compiled code ran during this profile.
     \\Words the interpreter runs, callbacks from compiled code, and natives called from compiled code have their own rows.
-    \\A call from one compiled word to another has no row. Its time folds into the nearest timed ancestor.
+    \\A call from one compiled word to another has no row, and neither has a primitive that compiled code inlines.
+    \\Inlined primitives include stack words, arithmetic, comparisons, `if`, and iterator operations.
+    \\Their time folds into the nearest timed ancestor.
     \\
 ;
 

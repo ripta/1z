@@ -13,7 +13,6 @@
 \   written outside any word is named by its file.
 \ - The unknown-origin row appears only for a body nothing named. None of these programs builds one.
 \ - Under `--compile=off` no run starts from compiled code, so nothing counts.
-\ - A run with counting on prints what a run with counting off prints.
 \
 \ The interpreter path arrives as the sole command-line argument via the harness @self-exe directive.
 
@@ -84,9 +83,3 @@ dup "  qo-call-stored -> <top-level:bail_stats_quotations.1z>/quot@" (has-line?)
 
 "--compile=off" "--bail-stats" (run-child) stderr>> bytes>
 "--- Quotation runs, interpreted: 0 ---" (has-line?) "nothing counts" assert-true
-
-"counting does not change what a program prints" test-section
-
-"--compile=eager" "--bail-stats=false" (run-child) stdout>>
-"--compile=eager" "--bail-stats" (run-child) stdout>>
-"stdout with counting on matches counting off" assert=

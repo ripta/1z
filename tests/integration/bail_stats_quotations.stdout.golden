@@ -14,7 +14,3 @@ PASS: no unknown-origin row
 === no run started from compiled code counts under the interpreter alone ===
 PASS: child exit code
 PASS: nothing counts
-=== counting does not change what a program prints ===
-PASS: child exit code
-PASS: child exit code
-PASS: stdout with counting on matches counting off
