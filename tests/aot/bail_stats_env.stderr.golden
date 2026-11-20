@@ -1,6 +1,16 @@
 
 === BAIL STATS ===
-Total interpreter fallback calls: 0
-Total quotation bails: 0
-Total word bails: 0
+Callbacks and bails from compiled code, counted by word. A callback made by an inlined body is charged to the word it was inlined into.
+
+--- Interpreter fallback calls: 0 ---
+Covers: JIT (hybrid and eager) and AOT calls from compiled code into words that run in the interpreter. Zero means none were made.
+
+--- Native calls: 0 ---
+Covers: JIT (hybrid and eager) native calls, and AOT calls to generic natives. AOT direct native wrappers are not callbacks and are not counted. The iterator operations are not counted yet. Zero means none were made.
+
+--- Word bails: 0 ---
+Covers: compiled word bodies in JIT (hybrid and eager) and AOT that gave up. The word named is the one whose compiled code was entered from the interpreter or from the program's entry. Zero means none bailed.
+
+--- Quotation bails: 0 ---
+Covers: compiled quotation bodies in JIT (hybrid and eager) and AOT that gave up and reran in the interpreter. Not keyed by word.
 === END BAIL STATS ===

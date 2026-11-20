@@ -48,6 +48,7 @@ const JitDispatchTable = @import("jit_dispatch.zig").JitDispatchTable;
 const JitEntry = @import("jit_dispatch.zig").JitEntry;
 const JitBodyEntry = @import("jit_dispatch.zig").BodyEntry;
 const JitBakedCallee = @import("jit_dispatch.zig").BakedCallee;
+const JitIdentityCell = @import("jit_dispatch.zig").IdentityCell;
 const InlineExpansionEntry = @import("inline_expansion_cache.zig").Entry;
 const StackSnapshot = @import("stack_snapshot.zig").StackSnapshot;
 const CatchSnapshots = @import("stack_snapshot.zig").CatchSnapshots;
@@ -6641,6 +6642,10 @@ pub const Context = struct {
         /// until installed.
         baked: []const JitBakedCallee = &.{},
 
+        /// The cell the code reads its caller identity through, owned by the compiling table. Null
+        /// when the code was compiled with counting off.
+        identity_cell: ?*JitIdentityCell = null,
+
         fn discard(self: CompiledBody, ctx: *Context) void {
             ctx.allocator.free(self.baked);
             self.word.jit_buf.deinit();
@@ -6693,8 +6698,15 @@ pub const Context = struct {
         // freed with its frame.
         if (def.frame_owned) return null;
 
+        // Counting is decided when the code is compiled, so an ordinary run emits the same helpers
+        // it always did. The module is the one the definition already names, as the entry's is.
+        const caller_identity: ?*JitIdentityCell = if (self.bail_stats != null or self.profile != null) blk: {
+            const module_name: ?[]const u8 = if (def.source_module != null and !isSyntheticScopeModule(def.source_module)) def.source_module.?.name else null;
+            break :blk self.jit_dispatch.newIdentityCell(module_name, name) catch null;
+        } else null;
+
         const pic_snapshot = self.clonePicSnapshotForInstructions(instrs);
-        const word = ir_codegen.compileWordWithPicSnapshot(instrs, input_count, output_count, resolver, name, pic_snapshot, self, mutual_group, effect, def.source_file, def.body_owner) catch {
+        const word = ir_codegen.compileWordWithPicSnapshot(instrs, input_count, output_count, resolver, name, pic_snapshot, self, mutual_group, effect, def.source_file, def.body_owner, caller_identity) catch {
             if (pic_snapshot) |ps| {
                 ps.deinit();
                 self.allocator.destroy(ps);
@@ -6715,7 +6727,7 @@ pub const Context = struct {
             dropped.discard(self);
             return null;
         };
-        return .{ .word = word, .pic_snapshot = pic_snapshot, .baked = owned };
+        return .{ .word = word, .pic_snapshot = pic_snapshot, .baked = owned, .identity_cell = caller_identity };
     }
 
     /// Install compiled code under the word's id, minting one when it has none.
@@ -6747,6 +6759,16 @@ pub const Context = struct {
         };
 
         self.rememberBodyId(def, final_id);
+
+        if (body.identity_cell) |cell| {
+            self.jit_dispatch.bindIdentityCell(final_id, cell);
+
+            // The module may already be final, as when a word is compiled after its module loads.
+            if (self.jit_dispatch.get(final_id)) |em| {
+                const m = em.defining_module;
+                if (m != null and !isSyntheticScopeModule(m)) self.jit_dispatch.restampIdentity(final_id, m.?.name);
+            }
+        }
 
         // The record must be kept, since it is what revokes the code when a definition shadows a
         // callee it baked in.
@@ -7515,6 +7537,11 @@ pub const Context = struct {
                 const wid = entry.value_ptr.word_id orelse continue;
                 const em = self.jit_dispatch.getMut(wid) orelse continue;
                 em.defining_module = entry.value_ptr.source_module orelse module;
+
+                const stamped = em.defining_module;
+                if (stamped != null and !isSyntheticScopeModule(stamped)) {
+                    self.jit_dispatch.restampIdentity(wid, stamped.?.name);
+                }
             }
         }
     }
@@ -19051,8 +19078,8 @@ test "initForTask: gives a task its own bail counters and the parent's sink" {
     try std.testing.expectEqual(parent.bail_stats_sink, task_ctx.bail_stats_sink);
     try std.testing.expect(!task_ctx.bail_stats_sink_owned);
 
-    counters.recordInterpretedCall();
-    try std.testing.expectEqual(@as(u64, 0), parent.bail_stats.?.interpreted_calls);
+    counters.recordCall(.interpreter_fallback, .{ .name = "a" }, .{ .name = "b" });
+    try std.testing.expectEqual(@as(u64, 0), parent.bail_stats.?.totalCalls(.interpreter_fallback));
 }
 
 test "initForTask: leaves task bail counters null when bail stats are off" {

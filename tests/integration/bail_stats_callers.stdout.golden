@@ -1,0 +1,24 @@
+=== fallback and native calls name caller and callee ===
+PASS: child exit code
+PASS: fallback section
+PASS: native section
+PASS: callee rollup names the callee
+PASS: caller rollup names the caller
+PASS: pair row names both
+PASS: native callee rollup
+PASS: native pair row
+PASS: second native pair row
+=== a library module's word is named with its module in every row ===
+PASS: child exit code
+PASS: the caller row is qualified
+PASS: no bare row for the same word
+PASS: the pair row is qualified
+PASS: no bare pair row
+=== a bail is counted under the entered word ===
+PASS: child exit code
+PASS: one word bail
+PASS: the word entered from the interpreter
+=== counting does not change what a program prints ===
+PASS: child exit code
+PASS: child exit code
+PASS: stdout with counting on matches counting off

@@ -1,0 +1,18 @@
+\ An AOT binary counts its native callbacks under the compiled word that makes them and the native
+\ it calls. A literal-count `array-n` and `inspect` reach `jitNativeWordCall`, the one callback
+\ helper this program uses. The caller is the word's identity from the image, so no number
+\ appears in the report. `trim` brings in callers of a library module, which the report names as
+\ `strings/ltrim`.
+\
+\ The native-call section counts only callbacks. Direct native wrappers are not callbacks, so
+\ the rows here are the ones that go through the runtime lookup.
+
+use "strings" ;
+
+bc-pack: ( -- ) [
+  1 2 3 3 array-n inspect print-line
+  0 array-n #len .
+  "  x " trim print-line
+] ;
+
+bc-pack

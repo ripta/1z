@@ -1,0 +1,8 @@
+\ A compiled word that calls a library module's words, which call back into natives.
+
+use "strings" ;
+
+bm-clean: ( s: string -- s: string ) [ trim ] ;
+bm-run-all: ( -- ) [ 0 3 [ "  x " bm-clean drop 1 + ] times drop ] ;
+
+bm-run-all

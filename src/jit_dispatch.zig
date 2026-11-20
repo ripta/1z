@@ -24,6 +24,12 @@ pub const NativeLeafData = struct {
     source_file: ?[]const u8,
 };
 
+/// The identity of a compiled word's code, held where the code can read it after the identity
+/// changes. `text` is the address of a NUL-terminated string that the owning table keeps alive.
+pub const IdentityCell = struct {
+    text: std.atomic.Value(usize),
+};
+
 pub const JitEntry = struct {
     code_ptr: ?*const anyopaque,
     jit_buf: ?JitBuffer,
@@ -161,11 +167,74 @@ pub const JitDispatchTable = struct {
     /// into one, so they are freed with the table.
     retired: std.ArrayListUnmanaged(JitBuffer) = .{},
 
+    /// The identity strings that compiled code bakes in for bail stats. Compiled code holds a
+    /// pointer into one for as long as it can run, so each lives as long as the table that owns the
+    /// code. A task reads a parent's code, and a parent's table outlives its tasks.
+    identities: std.ArrayListUnmanaged([:0]u8) = .{},
+
+    /// The cells compiled code reads its caller identity through, and the cell of the code installed
+    /// under each word id. A word's module is only known when its module is final, so finalization
+    /// re-points the cell at a qualified string. Every cell lives until the table is freed.
+    identity_cells: std.ArrayListUnmanaged(*IdentityCell) = .{},
+    identity_by_word: std.AutoHashMapUnmanaged(u32, *IdentityCell) = .{},
+
     pub fn init(allocator: Allocator) JitDispatchTable {
         return .{
             .entries = .{},
             .allocator = allocator,
         };
+    }
+
+    /// A NUL-terminated `<module>/<word>` string, or the bare word, that stays valid until the table
+    /// is freed.
+    pub fn ownIdentity(self: *JitDispatchTable, module: ?[]const u8, word: []const u8) Allocator.Error![:0]const u8 {
+        const module_len = if (module) |m| m.len + 1 else 0;
+        const text = try self.allocator.allocSentinel(u8, module_len + word.len, 0);
+        errdefer self.allocator.free(text);
+
+        if (module) |m| {
+            @memcpy(text[0..m.len], m);
+            text[m.len] = '/';
+        }
+        @memcpy(text[module_len..][0..word.len], word);
+
+        try self.identities.append(self.allocator, text);
+        return text;
+    }
+
+    /// A cell naming `word` under `module`, for compiled code to bake the address of.
+    pub fn newIdentityCell(self: *JitDispatchTable, module: ?[]const u8, word: []const u8) Allocator.Error!*IdentityCell {
+        const text = try self.ownIdentity(module, word);
+
+        const cell = try self.allocator.create(IdentityCell);
+        errdefer self.allocator.destroy(cell);
+        cell.* = .{ .text = std.atomic.Value(usize).init(@intFromPtr(text.ptr)) };
+
+        try self.identity_cells.append(self.allocator, cell);
+        return cell;
+    }
+
+    /// Record that the code reading `cell` is installed under `word_id`.
+    pub fn bindIdentityCell(self: *JitDispatchTable, word_id: u32, cell: *IdentityCell) void {
+        self.identity_by_word.put(self.allocator, word_id, cell) catch {};
+    }
+
+    /// Re-point the cell of `word_id`'s code at `<module>/<word>`. A word with no cell, or one that
+    /// already carries the name, is left alone. The old string stays valid until the table is freed,
+    /// since a reader may hold it.
+    pub fn restampIdentity(self: *JitDispatchTable, word_id: u32, module: []const u8) void {
+        const cell = self.identity_by_word.get(word_id) orelse return;
+        const entry = self.get(word_id) orelse return;
+
+        const current: [*:0]const u8 = @ptrFromInt(cell.text.load(.acquire));
+        const current_text = std.mem.span(current);
+        if (current_text.len == module.len + 1 + entry.word_name.len and
+            std.mem.startsWith(u8, current_text, module) and
+            current_text[module.len] == '/' and
+            std.mem.endsWith(u8, current_text, entry.word_name)) return;
+
+        const text = self.ownIdentity(module, entry.word_name) catch return;
+        cell.text.store(@intFromPtr(text.ptr), .release);
     }
 
     /// The entry recorded for the body at `key`, if any.
@@ -300,6 +369,12 @@ pub const JitDispatchTable = struct {
 
         for (self.retired.items) |buf| buf.deinit();
         self.retired.deinit(self.allocator);
+
+        for (self.identities.items) |text| self.allocator.free(text);
+        self.identities.deinit(self.allocator);
+        for (self.identity_cells.items) |cell| self.allocator.destroy(cell);
+        self.identity_cells.deinit(self.allocator);
+        self.identity_by_word.deinit(self.allocator);
 
         self.body_entries.deinit(self.allocator);
         self.name_entries.deinit(self.allocator);

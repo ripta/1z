@@ -122,9 +122,28 @@ off when the variable is set. The variable takes `1` or `0`.
 ONEZ_BAIL_STATS=1 ./program
 ```
 
-The report goes to stderr when the program ends. It gives the total callbacks
-and bails, plus a count per word for compiled word bodies that bailed. A
-spawned task counts into its own counters, and they are merged into the report
+The report goes to stderr when the program ends. It has one section per kind:
+interpreter fallback calls, native calls, word bails, and quotation bails. The
+two call sections list the callees with their counts, the callers with their
+counts, and the top 20 caller-to-callee pairs. Words are named `module/word`, or
+by the bare name for a word with no module. Rows sort by count, then by name.
+Each section says which tiers it covers, so a zero means none were made. A
+callback made by an inlined body is charged to the word it was inlined into.
+
+What the sections cannot see:
+
+- The iterator operations such as `each` and `map` are not counted as native
+  calls yet.
+- The protocol-bounded dispatch helpers are not counted.
+- An AOT binary counts only its generic natives and its interpreter fallbacks.
+  A call to a direct native wrapper is not a callback.
+- A bail inside a direct chain of compiled words is charged to the word the
+  interpreter or the program's entry called.
+
+Code compiled while bail stats were on routes its native calls through a
+counting helper. Code compiled with them off is unchanged.
+
+A spawned task counts into its own counters, and they are merged into the report
 when the task is reaped. A program that ends with `sys-exit` reports too.
 When `sys-exit` runs inside a task, the report covers the tasks that the calling
 worker still tracks. Tasks running on other workers are left out, because their

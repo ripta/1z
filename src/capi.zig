@@ -2694,6 +2694,12 @@ export fn onez_replay_method_dispatch(ptr: ?*anyopaque) c_int {
     return ONEZ_OK;
 }
 
+/// Count a bail of the program's entry chain and return the run's failure status.
+fn recordEntryBail(ctx: *Context, entry: jit_dispatch_mod.JitEntry) i32 {
+    if (ctx.bail_stats) |b| b.recordBail(ir_codegen.entryIdentity(entry));
+    return 1;
+}
+
 export fn onez_runtime_run(ptr: ?*anyopaque, entry_word_id: u32) i32 {
     const handle = castHandle(ptr) orelse return 1;
     const ctx = handle.ctx;
@@ -2749,13 +2755,17 @@ export fn onez_runtime_run(ptr: ?*anyopaque, entry_word_id: u32) i32 {
     // Trampoline loop for tail calls (status 3).
     while (status == 3) {
         const target_id = jit_ctx.trampoline_target;
-        const target_entry = ctx.jit_dispatch.get(target_id) orelse return 1;
-        code_ptr = target_entry.code_ptr orelse return 1;
+        const target_entry = ctx.jit_dispatch.get(target_id) orelse return recordEntryBail(ctx, entry);
+        code_ptr = target_entry.code_ptr orelse return recordEntryBail(ctx, entry);
         jit_ctx.items_ptr = ctx.stack.items.items.ptr;
         jit_ctx.capacity = ctx.stack.items.capacity;
         func = @ptrCast(@alignCast(code_ptr));
         status = func(&jit_ctx);
     }
+
+    // The entry word is charged with a bail the way `executeCompiled` charges the word it enters,
+    // because a callee's bail comes back as the status of the whole chain.
+    if (status != 0 and status != 2) _ = recordEntryBail(ctx, entry);
 
     // A propagated error (status 2) arrives here with its details uncaptured. Fold the pending
     // frames into error_details so onez_print_error renders the message and chain instead of the
