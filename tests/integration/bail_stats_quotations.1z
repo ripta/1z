@@ -1,0 +1,92 @@
+\ Bail stats name the quotations that compiled code starts, by the compiled word that started them and
+\ by the quotation's origin: the word it was written in and the position of its `[`.
+\
+\ A child run is the only way to see the compiled tiers and the exit-time report work together. Each
+\ case checks that a rollup row and a pair row carry the names. Counts are never compared with a
+\ literal, because they move with the compiler's inlining, and positions are matched by prefix, so
+\ an edit to the fixture does not break the test.
+\
+\ - An iterator operation runs a literal, a curried quotation, and a composition. A curry product
+\   builds a new body with no position of its own, so its row must name the literal it came from.
+\   A composition names each half, in order.
+\ - A stored quotation `call`ed from compiled code counts under the word that called it. A literal
+\   written outside any word is named by its file.
+\ - The unknown-origin row appears only for a body nothing named. None of these programs builds one.
+\ - Under `--compile=off` no run starts from compiled code, so nothing counts.
+\ - A run with counting on prints what a run with counting off prints.
+\
+\ The interpreter path arrives as the sole command-line argument via the harness @self-exe directive.
+
+use "strings" ;
+use "process" ;
+use "testing" ;
+
+(child-argv): ( compile flag -- argv ) [
+  "tests/integration/fixtures/bail_stats_quotations.1z" 3 array-n
+  command-line-args 0 #nth "run" "--no-startup" "--stdlib-path=lib" 4 array-n
+  swap #append
+] ;
+
+(run-child): ( compile flag -- result ) [
+  (child-argv) <stdio-opts> capture-all
+  dup exit-code>> 0 "child exit code" assert=
+] ;
+
+(lines-starting): ( text prefix -- lines ) [
+  [ #starts-with? ] curry
+  swap "\n" split swap #filter #collect
+] ;
+
+(count-lines): ( text prefix -- n ) [ (lines-starting) #len ] ;
+
+(has-line?): ( text prefix -- bool ) [ (count-lines) 0 > ] ;
+
+\ Whether a line, split at the ` + ` that joins a composition's halves, has a second half that
+\ starts with the second prefix.
+(second-half?): ( line second -- bool ) [
+  swap " + " split dup #len 2 =
+  [ 1 #nth swap #starts-with? ] [ drop drop f ] if
+] ;
+
+\ Whether a line starts with the first prefix and its second half starts with the second prefix.
+(has-halves?): ( text first second -- bool ) [
+  [ (second-half?) ] curry
+  [ (lines-starting) ] dip
+  #filter #collect #len 0 >
+] ;
+
+"quotation runs name the caller and the origin" test-section
+
+"--compile=eager" "--bail-stats" (run-child) stderr>> bytes>
+dup "--- Quotation runs, interpreted: " (has-line?) "interpreted section" assert-true
+dup "--- Quotation runs, compiled: " (has-line?) "compiled section" assert-true
+
+\ A literal run by an iterator operation, under the word that wrote the call.
+dup "  qo-each-literal/quot@" (has-line?) "origin rollup names the literal" assert-true
+dup "  qo-each-literal -> qo-each-literal/quot@" (has-line?) "pair row names caller and literal" assert-true
+
+\ A curried quotation keeps the origin of the literal it was built from.
+dup "  qo-each-curried/quot@" (has-line?) "origin rollup names the curried literal" assert-true
+dup "  qo-each-curried -> qo-each-curried/quot@" (has-line?) "pair row names the curried literal" assert-true
+
+\ A composition names both halves, in order.
+dup "  qo-half-a/quot@" "qo-half-b/quot@" (has-halves?) "origin rollup names both halves in order" assert-true
+dup "  qo-half-b/quot@" "qo-half-a/quot@" (has-halves?) "the halves do not appear in the reverse order" assert-false
+dup "  qo-each-composed -> qo-half-a/quot@" "qo-half-b/quot@" (has-halves?) "pair row names both halves in order" assert-true
+
+\ A stored quotation, called from a compiled word, is charged to that word.
+dup "  qo-call-stored -> <top-level:bail_stats_quotations.1z>/quot@" (has-line?) "stored literal at the top level" assert-true
+
+\ Nothing here is origin-less.
+"  <unknown origin>: " (has-line?) "no unknown-origin row" assert-false
+
+"no run started from compiled code counts under the interpreter alone" test-section
+
+"--compile=off" "--bail-stats" (run-child) stderr>> bytes>
+"--- Quotation runs, interpreted: 0 ---" (has-line?) "nothing counts" assert-true
+
+"counting does not change what a program prints" test-section
+
+"--compile=eager" "--bail-stats=false" (run-child) stdout>>
+"--compile=eager" "--bail-stats" (run-child) stdout>>
+"stdout with counting on matches counting off" assert=

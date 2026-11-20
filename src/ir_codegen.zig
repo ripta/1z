@@ -2983,9 +2983,10 @@ const CompileState = struct {
     aot_callee_resolution: CalleeResolution = .{},
     /// Prototype ref for 1-arg callbacks in AOT mode: (uintptr_t) -> int32_t.
     aot_proto_1arg: c.ir_ref = c.IR_UNUSED,
-    /// Prototype ref for 4-arg callbacks in AOT mode, used by the direct native wrappers,
-    /// whose calls carry the baked source pair between the context and the line.
-    aot_proto_4arg: c.ir_ref = c.IR_UNUSED,
+    /// Prototype ref for 5-arg callbacks in AOT mode, used by the direct native wrappers, whose
+    /// calls carry the baked source pair between the context and the line, and the caller's
+    /// identity after it.
+    aot_proto_5arg: c.ir_ref = c.IR_UNUSED,
     /// jitCallQuotation callback ref (used inline, not stored in CompileState for JIT).
     call_quotation_fn: c.ir_ref = c.IR_UNUSED,
     /// jitCallQuotationValue callback ref: interpreter fallback for a callable
@@ -5348,6 +5349,43 @@ fn callerIdentityArg(state: *CompileState) c.ir_ref {
     return emitLiteralSymbolRef(state, lit_id);
 }
 
+/// Emit the interpreter fallback that pops and runs the callable at the stack top.
+///
+/// JIT code compiled with counting on goes through a helper that names the compiled word making
+/// the call, so a quotation run it starts counts under that word. Any other code gets the plain
+/// helper.
+fn emitCallQuotation(state: *CompileState, ctx_val: c.ir_ref) c.ir_ref {
+    const ictx = state.ctx;
+
+    if (!state.aot_mode and state.jit_caller_identity != null) {
+        const helper = c.ir_const_addr(ictx, @intFromPtr(&jitCountedCallQuotation));
+        return c._ir_CALL_2(ictx, c.IR_I32, helper, ctx_val, callerIdentityArg(state));
+    }
+
+    if (state.aot_mode) {
+        return c._ir_CALL_2(ictx, c.IR_I32, state.call_quotation_fn, ctx_val, callerIdentityArg(state));
+    }
+
+    return c._ir_CALL_1(ictx, c.IR_I32, c.ir_const_addr(ictx, @intFromPtr(&callQuotation)), ctx_val);
+}
+
+/// `emitCallQuotation` for a callable that sits at `value_addr`, which may be above the exposed
+/// stack top.
+fn emitCallQuotationValue(state: *CompileState, ctx_val: c.ir_ref, value_addr: c.ir_ref) c.ir_ref {
+    const ictx = state.ctx;
+
+    if (!state.aot_mode and state.jit_caller_identity != null) {
+        const helper = c.ir_const_addr(ictx, @intFromPtr(&jitCountedCallQuotationValue));
+        return c._ir_CALL_3(ictx, c.IR_I32, helper, ctx_val, value_addr, callerIdentityArg(state));
+    }
+
+    if (state.aot_mode) {
+        return c._ir_CALL_3(ictx, c.IR_I32, state.call_quotation_value_fn, ctx_val, value_addr, callerIdentityArg(state));
+    }
+
+    return c._ir_CALL_2(ictx, c.IR_I32, c.ir_const_addr(ictx, @intFromPtr(&callQuotationValue)), ctx_val, value_addr);
+}
+
 /// Emit a call to a native through its baked function pointer, in JIT code.
 ///
 /// Code compiled with counting on goes through `jitCountedNativeCall`, which names both ends of the
@@ -5733,7 +5771,7 @@ fn emitValueQuotCall(
         const call_result = if (state.aot_mode)
             // AOT: dispatch via callback because ir_emit_c types loaded
             // addresses as uintptr_t which cannot be called directly.
-            c._ir_CALL_2(ctx, c.IR_I32, state.call_code_ptr_fn, state.jit_ctx_ptr, code_ptr_val)
+            c._ir_CALL_3(ctx, c.IR_I32, state.call_code_ptr_fn, state.jit_ctx_ptr, code_ptr_val, callerIdentityArg(state))
         else
             c._ir_CALL_1(ctx, c.IR_I32, code_ptr_val, state.jit_ctx_ptr);
         emitCallbackPostCheck(state, call_result, call_result, null, trace);
@@ -5745,12 +5783,8 @@ fn emitValueQuotCall(
     c._ir_IF_FALSE_cold(ctx, if_compiled);
     {
         const ctx_val = emitCallbackPreamble(state, sp.*);
-        const call_quot_fn = if (state.aot_mode)
-            state.call_quotation_value_fn
-        else
-            c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotationValue));
         state.noteAotFallbackEmission(.quotation, "<quotation>", 0, line);
-        const fb_result = c._ir_CALL_2(ctx, c.IR_I32, call_quot_fn, ctx_val, value_addr);
+        const fb_result = emitCallQuotationValue(state, ctx_val, value_addr);
         emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, trace);
     }
     const end_fallback = c._ir_END(ctx);
@@ -6600,7 +6634,7 @@ fn emitChooseSelectorCall(state: *CompileState, held_slot: usize, fallback_name:
         c._ir_STORE(ctx, state.sp_ptr, sp_val);
 
         const call_result = if (state.aot_mode)
-            c._ir_CALL_2(ctx, c.IR_I32, state.call_code_ptr_fn, state.jit_ctx_ptr, code_ptr_val)
+            c._ir_CALL_3(ctx, c.IR_I32, state.call_code_ptr_fn, state.jit_ctx_ptr, code_ptr_val, callerIdentityArg(state))
         else
             c._ir_CALL_1(ctx, c.IR_I32, code_ptr_val, state.jit_ctx_ptr);
         emitCallbackPostCheck(state, call_result, call_result, null, frame);
@@ -6617,16 +6651,11 @@ fn emitChooseSelectorCall(state: *CompileState, held_slot: usize, fallback_name:
 /// The interpreter fallback for a `choose` selector: expose it as the stack top and let
 /// `jitCallQuotation` pop and run it.
 fn emitChooseSelectorPopCall(state: *CompileState, held_slot: usize, fallback_name: []const u8, line: usize, frame: CurrentTraceFrame) void {
-    const ctx = state.ctx;
     const ctx_val = emitCallbackPreamble(state, held_slot + 1);
 
-    const call_quot_fn = if (state.aot_mode)
-        state.call_quotation_fn
-    else
-        c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
     state.noteAotFallbackEmission(.quotation, fallback_name, 0, line);
 
-    const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
+    const fb_result = emitCallQuotation(state, ctx_val);
     emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, frame);
 }
 
@@ -7366,12 +7395,8 @@ fn emitIntrinsicCall(ec: EmitCtx) IrCodegenError!ControlFlow {
                     flushToPhysicalStack(state, stack, sp.*);
                     const ctx_val = emitCallbackPreamble(state, sp.*);
                     sp.* -= 1;
-                    const call_quot_fn = if (state.aot_mode)
-                        state.call_quotation_fn
-                    else
-                        c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
                     state.noteAotFallbackEmission(.quotation, "<quotation>", 0, ec.line);
-                    const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
+                    const fb_result = emitCallQuotation(state, ctx_val);
                     emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, call_frame);
                 }
                 const end_fallback = c._ir_END(ctx);
@@ -7390,7 +7415,7 @@ fn emitIntrinsicCall(ec: EmitCtx) IrCodegenError!ControlFlow {
                     c._ir_STORE(ctx, state.sp_ptr, new_sp);
 
                     const call_result = if (state.aot_mode)
-                        c._ir_CALL_2(ctx, c.IR_I32, state.call_code_ptr_fn, state.jit_ctx_ptr, code_ptr_val)
+                        c._ir_CALL_3(ctx, c.IR_I32, state.call_code_ptr_fn, state.jit_ctx_ptr, code_ptr_val, callerIdentityArg(state))
                     else
                         c._ir_CALL_1(ctx, c.IR_I32, code_ptr_val, state.jit_ctx_ptr);
                     emitCallbackPostCheck(state, call_result, call_result, null, call_frame);
@@ -7464,12 +7489,8 @@ fn emitIntrinsicCall(ec: EmitCtx) IrCodegenError!ControlFlow {
             flushToPhysicalStack(state, stack, sp.*);
             const ctx_val = emitCallbackPreamble(state, sp.*);
             sp.* -= 1;
-            const call_quot_fn = if (state.aot_mode)
-                state.call_quotation_fn
-            else
-                c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
             state.noteAotFallbackEmission(.quotation, "<quotation>", 0, ec.line);
-            const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
+            const fb_result = emitCallQuotation(state, ctx_val);
             emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, call_frame);
             reloadBaseAfterDynamicCall(state);
             sp.* = 1;
@@ -9977,7 +9998,19 @@ fn emitIteratorOp(ec: EmitCtx, opcode: IteratorOpcode) IrCodegenError!ControlFlo
     }
 
     const opcode_const = c.ir_const_addr(ctx, @intFromEnum(opcode));
-    const call_result = c._ir_CALL_2(ctx, c.IR_I32, state.iterator_fn, ctx_val, opcode_const);
+    const call_result = if (state.aot_mode)
+        c._ir_CALL_3(ctx, c.IR_I32, state.iterator_fn, ctx_val, opcode_const, callerIdentityArg(state))
+    else if (state.jit_caller_identity != null)
+        c._ir_CALL_3(
+            ctx,
+            c.IR_I32,
+            c.ir_const_addr(ctx, @intFromPtr(&jitCountedIteratorOp)),
+            ctx_val,
+            opcode_const,
+            callerIdentityArg(state),
+        )
+    else
+        c._ir_CALL_2(ctx, c.IR_I32, state.iterator_fn, ctx_val, opcode_const);
     emitCallbackPostCheck(state, call_result, call_result, null, .{ .named = .{ .name = ec.name, .line = ec.line } });
 
     settleRowAwareStack(state, stack, sp, effects.inputs, effects.outputs);
@@ -11207,7 +11240,7 @@ fn compileWordPass(
     const pop_lexical_frame_fn = c.ir_const_addr(&ctx, @intFromPtr(&jitPopLexicalFrame));
 
     const iterator_fn = if (scan_flags.needs_iterators)
-        c.ir_const_addr(&ctx, @intFromPtr(&jitIteratorOp))
+        c.ir_const_addr(&ctx, @intFromPtr(&iteratorOp))
     else
         c.IR_UNUSED;
 
@@ -11871,7 +11904,7 @@ fn emitWordCAotPass(
     const pop_lexical_frame_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitPopLexicalFrame"), proto_1arg);
 
     const iterator_fn = if (scan_flags.needs_iterators)
-        c.ir_const_func(&ctx, c.ir_str(&ctx, "jitIteratorOp"), proto_2arg)
+        c.ir_const_func(&ctx, c.ir_str(&ctx, "jitIteratorOp"), proto_3arg)
     else
         c.IR_UNUSED;
 
@@ -11948,9 +11981,9 @@ fn emitWordCAotPass(
     else
         c.IR_UNUSED;
 
-    const call_quotation_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitCallQuotation"), proto_1arg);
-    const call_quotation_value_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitCallQuotationValue"), proto_2arg);
-    const call_code_ptr_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitCallCodePtr"), proto_2arg);
+    const call_quotation_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitCallQuotation"), proto_2arg);
+    const call_quotation_value_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitCallQuotationValue"), proto_3arg);
+    const call_code_ptr_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitCallCodePtr"), proto_3arg);
     const call_value_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitCallValue"), proto_2arg);
 
     // Error-reporting callbacks: set jit_pending_error and return 2.
@@ -12168,7 +12201,7 @@ fn emitWordCAotPass(
         .aot_compiled_names = aot_compiled_names,
         .aot_callee_resolution = callee_resolution,
         .aot_proto_1arg = proto_1arg,
-        .aot_proto_4arg = proto_4arg,
+        .aot_proto_5arg = proto_5arg,
         .call_quotation_fn = call_quotation_fn,
         .call_quotation_value_fn = call_quotation_value_fn,
         .call_code_ptr_fn = call_code_ptr_fn,
@@ -13944,7 +13977,7 @@ pub fn emitProgramC(
     try out.appendSlice(allocator, "static int32_t onez_push_lexical_frame(uintptr_t ctx, uintptr_t site) { return jitPushLexicalFrame(ctx, onez_lexical_site_tag(site)); }\n");
     try out.appendSlice(allocator, "extern int32_t jitPopLexicalFrame(uintptr_t ctx);\n");
     try out.appendSlice(allocator, "extern int32_t jitWithParameter(uintptr_t ctx);\n");
-    try out.appendSlice(allocator, "extern int32_t jitIteratorOp(uintptr_t ctx, uintptr_t opcode);\n");
+    try out.appendSlice(allocator, "extern int32_t jitIteratorOp(uintptr_t ctx, uintptr_t opcode, const char *caller);\n");
     try out.appendSlice(allocator, "extern int32_t jitNativeCall(uintptr_t ctx, uintptr_t fn_ptr);\n");
     try out.appendSlice(allocator, "extern int32_t jitPicTopTagsMatch(uintptr_t ctx, uintptr_t tag_a, uintptr_t tag_b);\n");
     try out.appendSlice(allocator, "extern int32_t jitPicDispatch(uintptr_t ctx, uintptr_t word_id, uintptr_t tag_a, uintptr_t tag_b);\n");
@@ -13958,9 +13991,9 @@ pub fn emitProgramC(
     try out.appendSlice(allocator, "extern int32_t jitUnwrapTaggedSlot(uintptr_t value_ptr);\n");
     try out.appendSlice(allocator, "extern int32_t jitEntryCheck(uintptr_t jit_ctx, uintptr_t needed);\n");
     try out.appendSlice(allocator, "extern int32_t jitValidateParamEffects(uintptr_t ctx, uintptr_t effect_ptr);\n");
-    try out.appendSlice(allocator, "extern int32_t jitCallQuotation(uintptr_t ctx);\n");
-    try out.appendSlice(allocator, "extern int32_t jitCallQuotationValue(uintptr_t ctx, uintptr_t value_ptr);\n");
-    try out.appendSlice(allocator, "extern int32_t jitCallCodePtr(uintptr_t jit_ctx, uintptr_t code_ptr);\n");
+    try out.appendSlice(allocator, "extern int32_t jitCallQuotation(uintptr_t ctx, const char *caller);\n");
+    try out.appendSlice(allocator, "extern int32_t jitCallQuotationValue(uintptr_t ctx, uintptr_t value_ptr, const char *caller);\n");
+    try out.appendSlice(allocator, "extern int32_t jitCallCodePtr(uintptr_t jit_ctx, uintptr_t code_ptr, const char *caller);\n");
     try out.appendSlice(allocator, "extern int32_t jitCallValue(uintptr_t jit_ctx, uintptr_t value_ptr);\n");
     try out.appendSlice(allocator, "extern int32_t jitTimesTest(uintptr_t ctx, uintptr_t count_ptr, uintptr_t quot_ptr, uintptr_t run_out);\n");
     try out.appendSlice(allocator, "extern int32_t jitTimesDecrement(uintptr_t ctx, uintptr_t count_ptr, uintptr_t quot_ptr);\n");
@@ -14444,6 +14477,34 @@ pub fn emitProgramC(
             try reified_rows.append(allocator, .{ .lit_idx = lit_idx, .module_name = mn });
         }
 
+        // Every quotation function with a known enclosing word gets a row, named the way the
+        // interpreter names the same literal. A literal written outside any word is named by its
+        // file, and a body with no position of its own keeps line and column zero.
+        var origin_rows: std.ArrayListUnmanaged(aot_image_emit_mod.QuotationOriginInput) = .{};
+        defer origin_rows.deinit(allocator);
+        var origin_words: std.ArrayListUnmanaged([]u8) = .{};
+        defer {
+            for (origin_words.items) |text| allocator.free(text);
+            origin_words.deinit(allocator);
+        }
+        for (quotations) |q| {
+            const defining = q.defining_word orelse continue;
+
+            const word: []const u8 = if (std.mem.eql(u8, defining, "__entry__")) blk: {
+                const file = q.source_file orelse break :blk "<top-level>";
+                const text = try std.fmt.allocPrint(allocator, "<top-level:{s}>", .{std.fs.path.basename(file)});
+                try origin_words.append(allocator, text);
+                break :blk text;
+            } else runtime_identity_of.get(defining) orelse defining;
+
+            try origin_rows.append(allocator, .{
+                .quotation_id = q.quotation_id,
+                .word = word,
+                .line = @intCast(q.source_line),
+                .column = @intCast(q.source_column),
+            });
+        }
+
         // Entry-import rows serve interpreted resolution against real word bodies, so only a full
         // runtime image with a linked interpreter carries them. An interpreter-free binary boots
         // with no durable frame and the loader would discard every row; a metadata-only image
@@ -14464,6 +14525,7 @@ pub fn emitProgramC(
             &interpreter_run_bodies,
             reified_rows.items,
             image_entry_imports,
+            origin_rows.items,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // The freeze classifier already concluded each
@@ -14629,6 +14691,30 @@ pub fn emitProgramC(
         "    void *rt = onez_init_no_prelude();\n"
     else
         "    void *rt = onez_init();\n");
+
+    // The runtime reads no environment, so this variable is an AOT binary's only bail-stats
+    // switch.
+    //
+    // It is read before the image loads, because the loader names each quotation's origin only
+    // while counters are on. A value other than 1 or 0 fails the run, so a typo never leaves the
+    // counters off.
+    if (!meta.freestanding) {
+        try out.appendSlice(allocator,
+            \\    {
+            \\        const char *bail_env = getenv("ONEZ_BAIL_STATS");
+            \\        if (bail_env && bail_env[0] != '\0') {
+            \\            if (strcmp(bail_env, "1") == 0) {
+            \\                onez_set_bail_stats(rt, 1);
+            \\            } else if (strcmp(bail_env, "0") != 0) {
+            \\                fprintf(stderr, "Error: invalid value for ONEZ_BAIL_STATS: '%s' (expected 1 or 0)\n", bail_env);
+            \\                onez_deinit(rt);
+            \\                return 1;
+            \\            }
+            \\        }
+            \\    }
+            \\
+        );
+    }
 
     // The entry file's durable frame, pushed unconditionally on every tier: a definition made at
     // binary runtime must land where an interpreter driver puts it, or it falls into the prelude
@@ -14986,26 +15072,6 @@ pub fn emitProgramC(
             \\    {
             \\        const char *trace_env = getenv("ONEZ_TRACE_WORDS");
             \\        if (trace_env) onez_set_trace_words(rt, trace_env);
-            \\    }
-            \\
-        );
-
-        // The runtime reads no environment, so this variable is an AOT binary's only bail-stats
-        // switch.
-        //
-        // A value other than 1 or 0 fails the run, so a typo never leaves the counters off.
-        try out.appendSlice(allocator,
-            \\    {
-            \\        const char *bail_env = getenv("ONEZ_BAIL_STATS");
-            \\        if (bail_env && bail_env[0] != '\0') {
-            \\            if (strcmp(bail_env, "1") == 0) {
-            \\                onez_set_bail_stats(rt, 1);
-            \\            } else if (strcmp(bail_env, "0") != 0) {
-            \\                fprintf(stderr, "Error: invalid value for ONEZ_BAIL_STATS: '%s' (expected 1 or 0)\n", bail_env);
-            \\                onez_deinit(rt);
-            \\                return 1;
-            \\            }
-            \\        }
             \\    }
             \\
         );
@@ -17645,10 +17711,10 @@ fn emitNativeWordCall(state: *CompileState, ctx_val: c.ir_ref, name: []const u8,
         // and errors on the rest.
         if (!state.freestanding) {
             if (aot_wrappers.registryWrapperSymbol(name)) |symbol| {
-                const callee_fn = c.ir_const_func(ictx, c.ir_str(ictx, symbol.ptr), state.aot_proto_4arg);
+                const callee_fn = c.ir_const_func(ictx, c.ir_str(ictx, symbol.ptr), state.aot_proto_5arg);
                 const src = emitTraceSourceArgs(state);
                 const line_arg = c.ir_const_addr(ictx, line);
-                const call_result = c._ir_CALL_4(ictx, c.IR_I32, callee_fn, ctx_val, src.ptr, src.len, line_arg);
+                const call_result = c._ir_CALL_5(ictx, c.IR_I32, callee_fn, ctx_val, src.ptr, src.len, line_arg, callerIdentityArg(state));
                 emitCallbackPostCheck(state, call_result, state.error_propagate_status, if (resolved.never_returns) state.error_propagate_status else null, .none);
                 return;
             }
@@ -18468,7 +18534,20 @@ export fn aotSatisfiesAndDispatchCombinator(
     return 0;
 }
 
-export fn jitIteratorOp(ctx_raw: usize, opcode_raw: usize) callconv(.c) i32 {
+/// The iterator operation helper AOT code calls. `caller_raw` is the identity bail stats charge a
+/// quotation the operation runs to. See `Caller`.
+export fn jitIteratorOp(ctx_raw: usize, opcode_raw: usize, caller_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+
+    const saved_caller = ctx.enterCompiledCaller(.{ .baked = caller_raw });
+    defer ctx.leaveCompiledCaller(saved_caller);
+
+    return iteratorOp(ctx_raw, opcode_raw);
+}
+
+/// The iterator operation helper JIT code calls when it was compiled with counting off.
+fn iteratorOp(ctx_raw: usize, opcode_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
     const opcode = std.meta.intToEnum(IteratorOpcode, opcode_raw) catch return 1;
@@ -18489,6 +18568,18 @@ export fn jitIteratorOp(ctx_raw: usize, opcode_raw: usize) callconv(.c) i32 {
         return 2;
     };
     return 0;
+}
+
+/// `jitIteratorOp` for JIT code compiled while bail stats were on. `caller_raw` is the address of
+/// the compiled word's identity cell. A quotation the operation runs counts under that word.
+fn jitCountedIteratorOp(ctx_raw: usize, opcode_raw: usize, caller_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+
+    const saved_caller = ctx.enterCompiledCaller(.{ .cell = caller_raw });
+    defer ctx.leaveCompiledCaller(saved_caller);
+
+    return iteratorOp(ctx_raw, opcode_raw);
 }
 
 /// Lightweight dispatch for AOT inline PIC hits. The generated C code
@@ -18665,14 +18756,30 @@ export fn jitCountedNativeCall(ctx_raw: usize, fn_ptr_raw: usize, name_ptr_raw: 
             .{ .name = @as([*]const u8, @ptrFromInt(name_ptr_raw))[0..name_len_raw] }
         else
             bail_stats_mod.Identity.unknown;
-        b.recordCall(.native_call, (Caller{ .cell = caller_raw }).identity(ctx), callee);
+        b.recordCall(.native_call, callerIdentity(.{ .cell = caller_raw }, ctx), callee);
     }
+
+    const saved_caller = ctx.enterCompiledCaller(.{ .cell = caller_raw });
+    defer ctx.leaveCompiledCaller(saved_caller);
 
     if (is_pic_raw != 0) return jitPicNativeCall(ctx_raw, fn_ptr_raw, name_ptr_raw, name_len_raw);
     return jitNativeCall(ctx_raw, fn_ptr_raw);
 }
 
-export fn jitCallQuotation(ctx_raw: usize) callconv(.c) i32 {
+/// The quotation call AOT code makes. `caller_raw` is the identity bail stats charge the quotation
+/// run to. See `Caller`.
+export fn jitCallQuotation(ctx_raw: usize, caller_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+
+    const saved_caller = ctx.enterCompiledCaller(.{ .baked = caller_raw });
+    defer ctx.leaveCompiledCaller(saved_caller);
+
+    return callQuotation(ctx_raw);
+}
+
+/// The quotation call JIT code makes when it was compiled with counting off.
+fn callQuotation(ctx_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
 
@@ -18695,13 +18802,49 @@ export fn jitCallQuotation(ctx_raw: usize) callconv(.c) i32 {
     return 0;
 }
 
+/// `jitCallQuotation` for JIT code compiled while bail stats were on. `caller_raw` is the address
+/// of the compiled word's identity cell.
+fn jitCountedCallQuotation(ctx_raw: usize, caller_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+
+    const saved_caller = ctx.enterCompiledCaller(.{ .cell = caller_raw });
+    defer ctx.leaveCompiledCaller(saved_caller);
+
+    return callQuotation(ctx_raw);
+}
+
+/// `jitCallQuotationValue` for JIT code compiled while bail stats were on.
+fn jitCountedCallQuotationValue(ctx_raw: usize, value_ptr_raw: usize, caller_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+
+    const saved_caller = ctx.enterCompiledCaller(.{ .cell = caller_raw });
+    defer ctx.leaveCompiledCaller(saved_caller);
+
+    return callQuotationValue(ctx_raw, value_ptr_raw);
+}
+
 /// Interpreter fallback for a quotation call dispatched from a known stack slot or frame spill.
 /// `value_ptr_raw` addresses the Value holding the callable, which may sit above the exposed
 /// stack top, so it is read through the pointer instead of popped.
 ///
 /// Mirrors `popQuotation`'s acceptance: a closure runs with its captured scope stamped, and a
 /// non-callable raises the same type mismatch the interpreter's `call` raises.
-export fn jitCallQuotationValue(ctx_raw: usize, value_ptr_raw: usize) callconv(.c) i32 {
+///
+/// `caller_raw` is the identity bail stats charge the quotation run to. See `Caller`.
+export fn jitCallQuotationValue(ctx_raw: usize, value_ptr_raw: usize, caller_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0 or value_ptr_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+
+    const saved_caller = ctx.enterCompiledCaller(.{ .baked = caller_raw });
+    defer ctx.leaveCompiledCaller(saved_caller);
+
+    return callQuotationValue(ctx_raw, value_ptr_raw);
+}
+
+/// The value call JIT code makes when it was compiled with counting off.
+fn callQuotationValue(ctx_raw: usize, value_ptr_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0 or value_ptr_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
     if (!ctx.allow_interpreted_fallback) {
@@ -18740,8 +18883,17 @@ export fn jitCallQuotationValue(ctx_raw: usize, value_ptr_raw: usize) callconv(.
 /// the IR C backend cannot emit indirect calls through loaded addresses
 /// (they are typed as uintptr_t). This thin wrapper casts code_ptr to the
 /// proper function pointer type and dispatches.
-export fn jitCallCodePtr(jit_ctx_raw: usize, code_ptr_raw: usize) callconv(.c) i32 {
+///
+/// `caller_raw` is the identity bail stats charge the run to. See `Caller`.
+export fn jitCallCodePtr(jit_ctx_raw: usize, code_ptr_raw: usize, caller_raw: usize) callconv(.c) i32 {
     if (code_ptr_raw == 0) return 1;
+
+    if (jit_ctx_raw != 0) {
+        const jit_ctx: *JitContext = @ptrFromInt(jit_ctx_raw);
+        const ctx: *Context = @ptrCast(@alignCast(jit_ctx.ctx));
+        if (ctx.bail_stats != null) ctx.recordCodePtrRun(code_ptr_raw, .{ .baked = caller_raw });
+    }
+
     const func: *const fn (usize) callconv(.c) i32 = @ptrFromInt(code_ptr_raw);
     return func(jit_ctx_raw);
 }
@@ -19204,6 +19356,11 @@ export fn jitPushQuotation(ctx_raw: usize, data_ptr: usize, data_len: usize, des
             }
         }
 
+        ctx.stampDecodedOrigin(decoded.instructions, quotation_id) catch {
+            ctx.jit_pending_error = error.OutOfMemory;
+            return 2;
+        };
+
         // Published before the slice is, under the same mutex, so no context can push this
         // literal and find it outside the nesting.
         ctx.recordDecodedLexicalBody(decoded.instructions, site) catch {
@@ -19658,7 +19815,7 @@ fn runCompiledQuotationBody(ctx: *Context, q: value_mod.Quotation) !void {
             return err;
         },
         .bail => {
-            if (ctx.bail_stats) |b| b.recordQuotationBail();
+            ctx.recordQuotationBail(q.instructions, null);
             return error.NullCodePtr;
         },
         .tail_call, .declined => unreachable,
@@ -19988,7 +20145,10 @@ export fn jitNativeWordCall(ctx_raw: usize, word_id_raw: usize, src_ptr_raw: usi
     const word_name = entry.word_name;
     const display_name = entry.displayName();
 
-    if (ctx.bail_stats) |b| b.recordCall(.native_call, (Caller{ .baked = caller_raw }).identity(ctx), entryIdentity(entry));
+    if (ctx.bail_stats) |b| b.recordCall(.native_call, callerIdentity(.{ .baked = caller_raw }, ctx), entryIdentity(entry));
+
+    const saved_caller = ctx.enterCompiledCaller(.{ .baked = caller_raw });
+    defer ctx.leaveCompiledCaller(saved_caller);
 
     ctx.startWordProfile(display_name);
     ctx.pushCallFrame(display_name, ctx.traceFrameSource(src_ptr_raw, src_len_raw), @intCast(line_raw), 0, if (entry.native) |leaf| leaf.stack_effect else null);
@@ -20135,40 +20295,28 @@ const FallbackTail = enum(usize) {
     handoff = 2,
 };
 
-/// The compiled word a callback is made from, for bail stats.
-///
-/// A word id is no key, because ids are per context and a compiled body rarely knows its own. So
-/// compiled code bakes its caller's identity as text, and a helper reads it only when counters are
-/// on.
-const Caller = union(enum) {
-    /// A pointer to a NUL-terminated identity, or zero. AOT code refers to a string literal of its
-    /// own image.
-    baked: usize,
-    /// The address of an `IdentityCell`, or zero. JIT code reads its identity through a cell,
-    /// because the module that names the word is only known once its module is final.
-    cell: usize,
-    /// A word of the running context's table, for a call the runtime makes on the word's behalf.
-    word: u32,
+/// See `bail_stats_mod.CallerRef`.
+const Caller = bail_stats_mod.CallerRef;
 
-    fn identity(self: Caller, ctx: *Context) bail_stats_mod.Identity {
-        switch (self) {
-            .cell => |raw| {
-                if (raw == 0) return bail_stats_mod.Identity.unknown;
-                const cell: *const jit_dispatch_mod.IdentityCell = @ptrFromInt(raw);
-                return (Caller{ .baked = cell.text.load(.acquire) }).identity(ctx);
-            },
-            .baked => |raw| {
-                if (raw == 0) return bail_stats_mod.Identity.unknown;
-                const text: [*:0]const u8 = @ptrFromInt(raw);
-                return .{ .name = std.mem.span(text) };
-            },
-            .word => |id| {
-                const entry = jitWordEntryFor(ctx, id) orelse return bail_stats_mod.Identity.unknown;
-                return entryIdentity(entry);
-            },
-        }
+/// The identity bail stats charge a callback made by `caller`.
+pub fn callerIdentity(caller: Caller, ctx: *Context) bail_stats_mod.Identity {
+    switch (caller) {
+        .cell => |raw| {
+            if (raw == 0) return bail_stats_mod.Identity.unknown;
+            const cell: *const jit_dispatch_mod.IdentityCell = @ptrFromInt(raw);
+            return callerIdentity(.{ .baked = cell.text.load(.acquire) }, ctx);
+        },
+        .baked => |raw| {
+            if (raw == 0) return bail_stats_mod.Identity.unknown;
+            const text: [*:0]const u8 = @ptrFromInt(raw);
+            return .{ .name = std.mem.span(text) };
+        },
+        .word => |id| {
+            const entry = jitWordEntryFor(ctx, id) orelse return bail_stats_mod.Identity.unknown;
+            return entryIdentity(entry);
+        },
     }
-};
+}
 
 /// The identity bail stats key a dispatch entry by, as the interpreter names the word. A word whose
 /// module is not final yet, or that has none, is bare.
@@ -20275,7 +20423,10 @@ fn interpretedCall(ctx_raw: usize, word_id_raw: usize, src_ptr_raw: usize, src_l
         ctx.jit_pending_error = error.InterpreterFallbackDisabled;
         return 2;
     }
-    if (ctx.bail_stats) |b| b.recordCall(.interpreter_fallback, caller.identity(ctx), entryIdentity(entry));
+    if (ctx.bail_stats) |b| b.recordCall(.interpreter_fallback, callerIdentity(caller, ctx), entryIdentity(entry));
+
+    const saved_caller = ctx.enterCompiledCaller(caller);
+    defer ctx.leaveCompiledCaller(saved_caller);
 
     ctx.startWordProfile(display_name);
     ctx.pushCallFrame(display_name, ctx.traceFrameSource(src_ptr_raw, src_len_raw), @intCast(line_raw), 0, null);
@@ -21185,7 +21336,7 @@ test "runCompiledQuotationBody: a bail is counted as a quotation bail" {
 
     const q: value_mod.Quotation = .{ .instructions = &.{}, .code_ptr = @ptrCast(&testQuotationCodeThatBails) };
     try testing.expectError(error.NullCodePtr, runCompiledQuotationBody(&ctx, q));
-    try testing.expectEqual(@as(u64, 1), ctx.bail_stats.?.quotation_bails);
+    try testing.expectEqual(@as(u64, 1), ctx.bail_stats.?.quotation_bails.get(bail_stats_mod.unknown_origin).?);
 }
 
 /// A compiled dispatch body: consumes two operands and pushes a marker, the shape an AOT-replayed

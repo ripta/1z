@@ -382,6 +382,16 @@ typedef struct onez_image_reified_quotation_module {
     uint32_t    module_name_len;
 } onez_image_reified_quotation_module_t;
 
+/* Where one compiled quotation function was written: the enclosing   */
+/* word's identity and the position of its `[`. Rows ascend by id.    */
+typedef struct onez_image_quotation_origin {
+    uint32_t quotation_id;
+    uint32_t line;
+    uint32_t column;
+    uint32_t word_len;
+    const char *word;
+} onez_image_quotation_origin_t;
+
 /* One import edge: the owning module's deps entry for a word it      */
 /* imported from another image module. The loader resolves the source */
 /* module by name and copies its word into the owner's deps map.      */
@@ -450,6 +460,8 @@ typedef struct onez_image_header {
     const struct onez_image_entry_import *entry_imports;
     uint32_t call_target_count;
     const uint32_t *call_targets;
+    uint32_t quotation_origin_count;
+    const struct onez_image_quotation_origin *quotation_origins;
 } onez_image_header_t;
 
 static const char onez_image_mk_0_name[] = "parse-time";
@@ -1179,7 +1191,7 @@ static const onez_image_entry_import_t onez_image_entry_imports_storage[] = {
 };
 
 __attribute__((used)) const onez_image_header_t onez_image_v1 = {
-    .format_version = 25,
+    .format_version = 26,
     .module_count = 1,
     .word_count = 2,
     .marker_pool_count = 2,
@@ -1224,5 +1236,7 @@ __attribute__((used)) const onez_image_header_t onez_image_v1 = {
     .entry_imports = onez_image_entry_imports_storage,
     .call_target_count = 0,
     .call_targets = NULL,
+    .quotation_origin_count = 0,
+    .quotation_origins = NULL,
 };
 

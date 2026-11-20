@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const lock_order = @import("lock_order.zig");
+const quotation_origin = @import("quotation_origin.zig");
 const LockOrderTracker = lock_order.LockOrderTracker;
 
 const is_freestanding = builtin.os.tag == .freestanding;
@@ -19,6 +20,22 @@ pub const Identity = struct {
     pub const unknown: Identity = .{ .name = "<unknown>" };
 };
 
+/// The compiled word a callback is made from, as compiled code hands it to a helper.
+///
+/// A word id is no key, because ids are per context and a compiled body rarely knows its own. So
+/// compiled code bakes its caller's identity as text, and a helper reads it only when counters are
+/// on.
+pub const CallerRef = union(enum) {
+    /// A pointer to a NUL-terminated identity, or zero. AOT code refers to a string literal of its
+    /// own image.
+    baked: usize,
+    /// The address of an `IdentityCell`, or zero. JIT code reads its identity through a cell,
+    /// because the module that names the word is only known once its module is final.
+    cell: usize,
+    /// A word of the running context's table, for a call the runtime makes on the word's behalf.
+    word: u32,
+};
+
 /// The kinds of callback from compiled code that carry a caller and a callee.
 pub const CallKind = enum {
     /// Compiled code calls a word the interpreter runs, through `jitInterpretedCall`.
@@ -26,11 +43,19 @@ pub const CallKind = enum {
     /// Compiled code calls a native. The JIT counts these in its instrumented native helper. AOT
     /// counts the ones that reach `jitNativeWordCall`.
     native_call,
+    /// A quotation body started from compiled code runs its compiled code. The callee is the
+    /// quotation's origin.
+    quotation_compiled,
+    /// A quotation body started from compiled code runs in the interpreter, including the rerun
+    /// after its compiled code bailed.
+    quotation_interpreted,
 
     fn title(self: CallKind) []const u8 {
         return switch (self) {
             .interpreter_fallback => "Interpreter fallback calls",
             .native_call => "Native calls",
+            .quotation_compiled => "Quotation runs, compiled",
+            .quotation_interpreted => "Quotation runs, interpreted",
         };
     }
 
@@ -38,10 +63,26 @@ pub const CallKind = enum {
         return switch (self) {
             .interpreter_fallback => "JIT (hybrid and eager) and AOT calls from compiled code into words that run in the interpreter.",
             .native_call => "JIT (hybrid and eager) native calls, and AOT calls to generic natives. AOT direct native " ++
-                "wrappers are not callbacks and are not counted. The iterator operations are not counted yet.",
+                "wrappers, the protocol-bounded dispatch helpers, and the iterator operations are not counted here. A " ++
+                "quotation an iterator operation runs counts under the quotation runs.",
+            .quotation_compiled => "AOT quotation functions that ran their compiled code. The caller is the compiled word " ++
+                "that started the run, by a callback or by a direct call. A JIT quotation body carries no compiled code of " ++
+                "its own and runs in the interpreter, so it counts under the interpreted runs. A literal inlined at " ++
+                "compile time folds into its host word and has no run of its own. `jitCallValue` is not counted.",
+            .quotation_interpreted => "Quotation bodies the interpreter ran, started under a callback from compiled code by " ++
+                "any path: a call, a combinator, or an iterator operation. The caller is the compiled word whose callback " ++
+                "started the run. A body with no recorded origin is listed as <unknown origin>. A branch of `if` or a " ++
+                "`call` in tail position continues its caller's loop and is not counted.",
         };
     }
+
+    fn isQuotation(self: CallKind) bool {
+        return self == .quotation_compiled or self == .quotation_interpreted;
+    }
 };
+
+/// The origin text of a body no site names.
+pub const unknown_origin = "<unknown origin>";
 
 const call_kind_count = @typeInfo(CallKind).@"enum".fields.len;
 
@@ -61,9 +102,9 @@ const top_pairs = 20;
 pub const BailStats = struct {
     allocator: std.mem.Allocator,
     /// Calls by kind, keyed by an owned `caller NUL callee` string.
-    calls: [call_kind_count]std.StringHashMapUnmanaged(u64) = .{ .{}, .{} },
-    /// Compiled quotation bodies that bailed to the interpreter.
-    quotation_bails: u64 = 0,
+    calls: [call_kind_count]std.StringHashMapUnmanaged(u64) = [_]std.StringHashMapUnmanaged(u64){.{}} ** call_kind_count,
+    /// Compiled quotation bodies that bailed to the interpreter, keyed by an owned origin text.
+    quotation_bails: std.StringHashMapUnmanaged(u64) = .{},
     /// Compiled word bodies that bailed, keyed by an owned copy of the word's identity string.
     word_bails: std.StringHashMapUnmanaged(u64) = .{},
     /// Where a key is composed before its lookup, so a repeat count allocates nothing.
@@ -76,12 +117,14 @@ pub const BailStats = struct {
     pub fn deinit(self: *BailStats) void {
         self.freeNames();
         for (&self.calls) |*map| map.deinit(self.allocator);
+        self.quotation_bails.deinit(self.allocator);
         self.word_bails.deinit(self.allocator);
         self.scratch.deinit(self.allocator);
     }
 
     fn freeNames(self: *BailStats) void {
         for (&self.calls) |*map| freeKeys(self.allocator, map);
+        freeKeys(self.allocator, &self.quotation_bails);
         freeKeys(self.allocator, &self.word_bails);
     }
 
@@ -97,8 +140,31 @@ pub const BailStats = struct {
         self.addCount(&self.word_bails, self.scratch.items, 1);
     }
 
-    pub fn recordQuotationBail(self: *BailStats) void {
-        self.quotation_bails += 1;
+    /// Count one compiled quotation body that bailed, under its origin. A body with no origin is
+    /// counted under `unknown_origin`.
+    pub fn recordQuotationBail(self: *BailStats, origin: ?quotation_origin.Origin) void {
+        self.scratch.clearRetainingCapacity();
+        self.appendOrigin(origin) catch return;
+        self.addCount(&self.quotation_bails, self.scratch.items, 1);
+    }
+
+    /// Count one quotation body started from `caller`'s compiled code. `kind` is
+    /// `quotation_compiled` or `quotation_interpreted`.
+    pub fn recordQuotationRun(self: *BailStats, kind: CallKind, caller: Identity, origin: ?quotation_origin.Origin) void {
+        std.debug.assert(kind.isQuotation());
+
+        self.scratch.clearRetainingCapacity();
+        self.appendIdentity(caller) catch return;
+        self.scratch.append(self.allocator, 0) catch return;
+        self.appendOrigin(origin) catch return;
+        self.addCount(&self.calls[@intFromEnum(kind)], self.scratch.items, 1);
+    }
+
+    fn appendOrigin(self: *BailStats, origin: ?quotation_origin.Origin) std.mem.Allocator.Error!void {
+        const sites = origin orelse return self.scratch.appendSlice(self.allocator, unknown_origin);
+        if (sites.len == 0) return self.scratch.appendSlice(self.allocator, unknown_origin);
+
+        try quotation_origin.renderOrigin(sites, &self.scratch, self.allocator);
     }
 
     /// Count one callback from `caller`'s compiled code to `callee`.
@@ -134,7 +200,7 @@ pub const BailStats = struct {
         for (self.calls) |map| {
             if (map.count() != 0) return false;
         }
-        return self.quotation_bails == 0 and self.word_bails.count() == 0;
+        return self.quotation_bails.count() == 0 and self.word_bails.count() == 0;
     }
 
     /// Move every count into `dest` and leave `self` empty.
@@ -142,19 +208,20 @@ pub const BailStats = struct {
     /// Names are copied onto `dest`'s allocator, so `dest` outlives the context that `self` belongs
     /// to. Draining twice never counts anything twice.
     pub fn drainInto(self: *BailStats, dest: *BailStats) void {
-        dest.quotation_bails += self.quotation_bails;
-        self.quotation_bails = 0;
-
         for (&self.calls, &dest.calls) |*src_map, *dest_map| {
             var it = src_map.iterator();
             while (it.next()) |kv| dest.addCount(dest_map, kv.key_ptr.*, kv.value_ptr.*);
         }
+
+        var quotation_it = self.quotation_bails.iterator();
+        while (quotation_it.next()) |kv| dest.addCount(&dest.quotation_bails, kv.key_ptr.*, kv.value_ptr.*);
 
         var it = self.word_bails.iterator();
         while (it.next()) |kv| dest.addCount(&dest.word_bails, kv.key_ptr.*, kv.value_ptr.*);
 
         self.freeNames();
         for (&self.calls) |*map| map.clearRetainingCapacity();
+        self.quotation_bails.clearRetainingCapacity();
         self.word_bails.clearRetainingCapacity();
     }
 
@@ -164,6 +231,10 @@ pub const BailStats = struct {
 
     pub fn totalWordBails(self: *const BailStats) u64 {
         return sumValues(&self.word_bails);
+    }
+
+    pub fn totalQuotationBails(self: *const BailStats) u64 {
+        return sumValues(&self.quotation_bails);
     }
 
     fn sumValues(map: *const std.StringHashMapUnmanaged(u64)) u64 {
@@ -202,9 +273,12 @@ pub const BailStats = struct {
 
         try self.formatWordBails(allocator, writer);
 
-        try writer.print("\n--- Quotation bails: {d} ---\n", .{self.quotation_bails});
+        const quotation_bail_total = self.totalQuotationBails();
+        try writer.print("\n--- Quotation bails: {d} ---\n", .{quotation_bail_total});
         try writer.writeAll("Covers: compiled quotation bodies in JIT (hybrid and eager) and AOT that gave up and reran in the interpreter. " ++
-            "Not keyed by word.\n");
+            "Keyed by the quotation's origin. A body with no recorded origin is listed as <unknown origin>. " ++
+            "Zero means none bailed.\n");
+        if (quotation_bail_total != 0) try writeRollup(allocator, writer, "By origin:", &self.quotation_bails);
 
         try writer.writeAll("=== END BAIL STATS ===\n");
     }
@@ -236,11 +310,11 @@ pub const BailStats = struct {
             (try by_caller.getOrPutValue(allocator, caller, 0)).value_ptr.* += count;
         }
 
-        try writeRollup(allocator, writer, "By callee:", &by_callee);
+        try writeRollup(allocator, writer, if (kind.isQuotation()) "By origin:" else "By callee:", &by_callee);
         try writeRollup(allocator, writer, "By caller:", &by_caller);
 
         std.mem.sort(Row, pairs.items, {}, Row.before);
-        try writer.print("Top {d} pairs, caller to callee:\n", .{top_pairs});
+        try writer.print("Top {d} pairs, caller to {s}:\n", .{ top_pairs, if (kind.isQuotation()) "origin" else "callee" });
         for (pairs.items[0..@min(pairs.items.len, top_pairs)]) |row| {
             try writer.print("  {s} -> {s}: {d}\n", .{ row.first, row.second, row.count });
         }
@@ -375,7 +449,7 @@ test "drainInto moves counts with copied names and leaves the source empty" {
 
     src.recordCall(.interpreter_fallback, .{ .name = "x" }, .{ .name = "y" });
     src.recordCall(.native_call, .{ .name = "x" }, .{ .name = "z" });
-    src.recordQuotationBail();
+    src.recordQuotationBail(null);
     src.recordBail(.{ .name = "alpha" });
     dest.recordCall(.interpreter_fallback, .{ .name = "x" }, .{ .name = "y" });
     dest.recordBail(.{ .name = "alpha" });
@@ -386,7 +460,7 @@ test "drainInto moves counts with copied names and leaves the source empty" {
     try std.testing.expect(src.isEmpty());
     try std.testing.expectEqual(@as(u64, 2), dest.calls[@intFromEnum(CallKind.interpreter_fallback)].get("x\x00y").?);
     try std.testing.expectEqual(@as(u64, 1), dest.calls[@intFromEnum(CallKind.native_call)].get("x\x00z").?);
-    try std.testing.expectEqual(@as(u64, 1), dest.quotation_bails);
+    try std.testing.expectEqual(@as(u64, 1), dest.quotation_bails.get(unknown_origin).?);
     try std.testing.expectEqual(@as(u64, 2), dest.word_bails.get("alpha").?);
     try std.testing.expectEqual(@as(u64, 1), dest.word_bails.get("beta").?);
 
@@ -403,11 +477,24 @@ test "format sections each kind, rolls up by callee and caller, and sorts by cou
     stats.recordCall(.interpreter_fallback, .{ .name = "main" }, .{ .module = "strings", .name = "join" });
     stats.recordCall(.interpreter_fallback, .{ .name = "helper" }, .{ .module = "strings", .name = "join" });
     stats.recordCall(.interpreter_fallback, .{ .name = "helper" }, .{ .name = "zeta" });
-    stats.recordQuotationBail();
     stats.recordBail(.{ .name = "zeta" });
     stats.recordBail(.{ .name = "alpha" });
     stats.recordBail(.{ .name = "big" });
     stats.recordBail(.{ .name = "big" });
+
+    var origins = try quotation_origin.QuotationOriginStore.init(std.testing.allocator, null);
+    defer origins.deinit();
+    _ = try origins.stamp(0x1000, "each-all", 6, 37);
+    _ = try origins.stamp(0x2000, "each-all", 9, 2);
+    const first: quotation_origin.Origin = &.{origins.lookup(0x1000).?};
+    const composed: quotation_origin.Origin = &.{ origins.lookup(0x1000).?, origins.lookup(0x2000).? };
+
+    stats.recordQuotationRun(.quotation_interpreted, .{ .name = "main" }, first);
+    stats.recordQuotationRun(.quotation_interpreted, .{ .name = "main" }, first);
+    stats.recordQuotationRun(.quotation_interpreted, .{ .name = "main" }, composed);
+    stats.recordQuotationRun(.quotation_interpreted, .{ .name = "helper" }, null);
+    stats.recordQuotationBail(first);
+    stats.recordQuotationBail(null);
 
     var buf: std.ArrayListUnmanaged(u8) = .{};
     defer buf.deinit(std.testing.allocator);
@@ -432,7 +519,24 @@ test "format sections each kind, rolls up by callee and caller, and sorts by cou
         \\  helper -> zeta: 1
         \\
         \\--- Native calls: 0 ---
-        \\Covers: JIT (hybrid and eager) native calls, and AOT calls to generic natives. AOT direct native wrappers are not callbacks and are not counted. The iterator operations are not counted yet. Zero means none were made.
+        \\Covers: JIT (hybrid and eager) native calls, and AOT calls to generic natives. AOT direct native wrappers, the protocol-bounded dispatch helpers, and the iterator operations are not counted here. A quotation an iterator operation runs counts under the quotation runs. Zero means none were made.
+        \\
+        \\--- Quotation runs, compiled: 0 ---
+        \\Covers: AOT quotation functions that ran their compiled code. The caller is the compiled word that started the run, by a callback or by a direct call. A JIT quotation body carries no compiled code of its own and runs in the interpreter, so it counts under the interpreted runs. A literal inlined at compile time folds into its host word and has no run of its own. `jitCallValue` is not counted. Zero means none were made.
+        \\
+        \\--- Quotation runs, interpreted: 4 ---
+        \\Covers: Quotation bodies the interpreter ran, started under a callback from compiled code by any path: a call, a combinator, or an iterator operation. The caller is the compiled word whose callback started the run. A body with no recorded origin is listed as <unknown origin>. A branch of `if` or a `call` in tail position continues its caller's loop and is not counted. Zero means none were made.
+        \\By origin:
+        \\  each-all/quot@6:37: 2
+        \\  <unknown origin>: 1
+        \\  each-all/quot@6:37 + each-all/quot@9:2: 1
+        \\By caller:
+        \\  main: 3
+        \\  helper: 1
+        \\Top 20 pairs, caller to origin:
+        \\  main -> each-all/quot@6:37: 2
+        \\  helper -> <unknown origin>: 1
+        \\  main -> each-all/quot@6:37 + each-all/quot@9:2: 1
         \\
         \\--- Word bails: 4 ---
         \\Covers: compiled word bodies in JIT (hybrid and eager) and AOT that gave up. The word named is the one whose compiled code was entered from the interpreter or from the program's entry. Zero means none bailed.
@@ -441,8 +545,11 @@ test "format sections each kind, rolls up by callee and caller, and sorts by cou
         \\  alpha: 1
         \\  zeta: 1
         \\
-        \\--- Quotation bails: 1 ---
-        \\Covers: compiled quotation bodies in JIT (hybrid and eager) and AOT that gave up and reran in the interpreter. Not keyed by word.
+        \\--- Quotation bails: 2 ---
+        \\Covers: compiled quotation bodies in JIT (hybrid and eager) and AOT that gave up and reran in the interpreter. Keyed by the quotation's origin. A body with no recorded origin is listed as <unknown origin>. Zero means none bailed.
+        \\By origin:
+        \\  <unknown origin>: 1
+        \\  each-all/quot@6:37: 1
         \\=== END BAIL STATS ===
         \\
     , buf.items);

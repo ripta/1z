@@ -21,7 +21,8 @@ const aot_image_emit = @import("aot_image_emit.zig");
 const instruction_bytecode = @import("instruction_bytecode.zig");
 const container_backing = @import("container_backing.zig");
 const populate_core = @import("aot_image_populate_core.zig");
-const Context = @import("context.zig").Context;
+const context_mod = @import("context.zig");
+const Context = context_mod.Context;
 const dispatch_mod = @import("dispatch.zig");
 const dictionary_mod = @import("dictionary.zig");
 const may_define = @import("may_define.zig");
@@ -301,6 +302,10 @@ pub fn loadIntoContext(
     // stamp each decoded escaping-quotation body with its defining module.
     try populateReifiedQuotationModules(ctx, header);
 
+    // Keep the quotation origin rows, so a compiled quotation's decoded body and its code pointer
+    // can be named. Only a run with counters on reads them.
+    try populateQuotationOrigins(ctx, header);
+
     // Populate each module's import edges after every body is decoded and
     // stamped, so the dep copies carry final bodies. This must run before
     // `replayMethodDispatch` builds the deps-and-words frame templates.
@@ -501,6 +506,30 @@ fn populateReifiedQuotationModules(ctx: *Context, header: *const Header) LoaderE
     ctx.image_reified_quotation_modules = map;
 }
 
+/// Copy the image's quotation origin rows into the context, while bail stats are on.
+///
+/// The rows are static data, and the word text is borrowed from it. The copy exists because the
+/// image rows are an `extern` layout and the context holds a plain slice.
+fn populateQuotationOrigins(ctx: *Context, header: *const Header) LoaderError!void {
+    if (ctx.bail_stats == null or header.quotation_origin_count == 0) return;
+    const rows = header.quotation_origins orelse return;
+
+    const out = ctx.quotationAllocator().alloc(context_mod.ImageQuotationOrigin, header.quotation_origin_count) catch
+        return LoaderError.OutOfMemory;
+
+    for (out, rows[0..header.quotation_origin_count]) |*dest, row| {
+        dest.* = .{
+            .quotation_id = row.quotation_id,
+            .line = row.line,
+            .column = row.column,
+            .word = nameSlice(row.word, row.word_len),
+        };
+    }
+
+    ctx.image_quotation_origins = out;
+    ctx.indexImageOrigins() catch return LoaderError.OutOfMemory;
+}
+
 /// Populate each image module's `deps` from the serialized import edges.
 ///
 /// Each dep entry is a copy of the source module's word, so it carries the decoded body and the
@@ -578,18 +607,24 @@ fn stampWordBodies(ctx: *Context, header: *const Header) LoaderError!void {
         if (cache_entry != .module) continue;
         const module_ptr = cache_entry.module;
 
-        var word_it = module_ptr.words.valueIterator();
-        while (word_it.next()) |mw| {
-            const body = mw.body() orelse continue;
+        // Each nested literal is named by its enclosing word before the module stamp binds the
+        // module onto it, as `;` and module finalization do in the interpreter.
+        var word_it = module_ptr.words.iterator();
+        while (word_it.next()) |entry| {
+            const body = entry.value_ptr.body() orelse continue;
+            ctx.stampQuotationOrigins(entry.key_ptr.*, body) catch
+                return LoaderError.OutOfMemory;
             ctx.stampQuotationBodies(body, module_ptr) catch
                 return LoaderError.OutOfMemory;
         }
 
         // `deps` holds only the module's private helpers at this point, since `populateModuleDeps`
         // runs after this pass, so their bodies stamp with the owning module.
-        var dep_it = module_ptr.deps.valueIterator();
-        while (dep_it.next()) |mw| {
-            const body = mw.body() orelse continue;
+        var dep_it = module_ptr.deps.iterator();
+        while (dep_it.next()) |entry| {
+            const body = entry.value_ptr.body() orelse continue;
+            ctx.stampQuotationOrigins(entry.key_ptr.*, body) catch
+                return LoaderError.OutOfMemory;
             ctx.stampQuotationBodies(body, module_ptr) catch
                 return LoaderError.OutOfMemory;
         }

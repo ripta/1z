@@ -19,6 +19,7 @@ const Primitive = @import("types.zig").Primitive;
 const RegistryEntry = @import("types.zig").RegistryEntry;
 const StackEffect = @import("../stack_effect.zig").StackEffect;
 const container_backing = @import("../container_backing.zig");
+const quotation_origin = @import("../quotation_origin.zig");
 
 const popQuotation = helpers.popQuotation;
 const popFixnum = helpers.popFixnum;
@@ -128,6 +129,38 @@ fn baseDefiningModule(ctx: *Context, val: Value) ?*const value_mod.Module {
         }
     }
     return ctx.body_stores.quotation_stamp_store.lookup(key);
+}
+
+/// The origin a closure derived from `bases` carries, owned by the caller. Empty while bail stats
+/// are off, which is what keeps `curry` and `compose` free in an ordinary run.
+///
+/// A closure base forwards its own list. A quotation base, or a closure that aliases a literal body,
+/// is looked up by its body's address. A body the base owns never enters that store, so the closure's
+/// own list is the only answer for it.
+fn deriveOrigin(ctx: *Context, alloc: std.mem.Allocator, bases: []const Value) !quotation_origin.Origin {
+    if (ctx.bail_stats == null) return &.{};
+
+    var sites: std.ArrayListUnmanaged(*const quotation_origin.Site) = .{};
+    errdefer sites.deinit(alloc);
+
+    for (bases) |base| {
+        if (base == .closure and base.closure.origin.len != 0) {
+            try sites.appendSlice(alloc, base.closure.origin);
+            continue;
+        }
+
+        const instrs = callableInstrs(base) orelse continue;
+        if (instrs.len == 0) continue;
+        if (base == .closure and base.closure.ownsBody(instrs)) continue;
+
+        if (ctx.body_stores.quotation_origin_store.lookup(@intFromPtr(instrs.ptr))) |site| {
+            try sites.append(alloc, site);
+        }
+    }
+
+    if (sites.items.len == 0) return &.{};
+    for (sites.items) |site| ctx.assertSiteReachable(site);
+    return sites.toOwnedSlice(alloc);
 }
 
 /// Deep-copy the concatenation of two source scopes onto `alloc`, `a`'s frames before `b`'s.
@@ -298,6 +331,9 @@ pub fn nativeCurry(ctx: *Context) anyerror!void {
     } else &.{};
     errdefer if (!built) alloc.free(bases);
 
+    const origin = try deriveOrigin(ctx, alloc, &.{quot_val});
+    errdefer if (!built and origin.len != 0) alloc.free(origin);
+
     const cl = try Closure.create(alloc, .{
         .instructions = new_instrs,
         .effect = null,
@@ -309,6 +345,8 @@ pub fn nativeCurry(ctx: *Context) anyerror!void {
         .owns_segments = true,
         .owns_scope = carried.owned,
         .bases = bases,
+        .origin = origin,
+        .owns_origin = origin.len != 0,
     }, ctx.containerOwnerTag());
     built = true;
     try helpers.pushMovedValue(ctx, .{ .closure = cl });
@@ -481,6 +519,9 @@ pub fn nativeCompose(ctx: *Context) anyerror!void {
     const module1 = baseDefiningModule(ctx, quot1_val);
     const module2 = baseDefiningModule(ctx, quot2_val);
 
+    const origin = try deriveOrigin(ctx, alloc, &.{ quot1_val, quot2_val });
+    errdefer if (!built and origin.len != 0) alloc.free(origin);
+
     const cl = try Closure.create(alloc, .{
         .instructions = new_instrs,
         .effect = null,
@@ -492,6 +533,8 @@ pub fn nativeCompose(ctx: *Context) anyerror!void {
         .owns_segments = true,
         .owns_scope = carried_owned,
         .bases = bases,
+        .origin = origin,
+        .owns_origin = origin.len != 0,
     }, ctx.containerOwnerTag());
     built = true;
     try helpers.pushMovedValue(ctx, .{ .closure = cl });
@@ -547,6 +590,7 @@ fn nativeAttachStackEffect(ctx: *Context) anyerror!void {
                 .segments = c.segments,
                 .captured_scope = c.captured_scope,
                 .defining_module = c.defining_module,
+                .origin = c.origin,
                 .header = undefined,
                 .bases = bases,
             }, ctx.containerOwnerTag()) catch |err| {
@@ -857,6 +901,128 @@ test "compose: the product carries a defining module only where both bases agree
     const neither = try ctx.stack.pop();
     defer container_backing.releaseValue(neither);
     try std.testing.expectEqual(@as(?*const value_mod.Module, null), neither.closure.defining_module);
+}
+
+/// A one-instruction body that the origin store names as written at `word` `line`:`column`.
+fn originBase(ctx: *Context, word: []const u8, line: usize, column: usize) !Value {
+    const instrs = try ctx.arena.allocator().alloc(Instruction, 1);
+    instrs[0] = .{ .op = .{ .push_literal = .{ .fixnum = 0 } }, .line = 1 };
+    _ = try ctx.body_stores.quotation_origin_store.stamp(@intFromPtr(instrs.ptr), word, line, column);
+    return .{ .quotation = .{ .instructions = instrs } };
+}
+
+fn expectOriginWords(origin: []const *const quotation_origin.Site, words: []const []const u8) !void {
+    try std.testing.expectEqual(words.len, origin.len);
+    for (words, origin) |word, site| try std.testing.expectEqualStrings(word, site.word);
+}
+
+test "curry: the product forwards the base literal's origin while bail stats are on" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    try ctx.enableBailStats();
+
+    try ctx.stack.push(.{ .fixnum = 7 });
+    try ctx.stack.push(try originBase(&ctx, "step", 3, 7));
+    try nativeCurry(&ctx);
+
+    const result = try ctx.stack.pop();
+    defer container_backing.releaseValue(result);
+
+    try expectOriginWords(result.closure.origin, &.{"step"});
+    try std.testing.expectEqual(@as(u32, 3), result.closure.origin[0].line);
+    try std.testing.expectEqual(@as(u32, 7), result.closure.origin[0].column);
+    try std.testing.expect(result.closure.owns_origin);
+
+    // The product's body is a fresh allocation that no store names, so the origin rides the value
+    // through a second curry.
+    try ctx.stack.push(.{ .fixnum = 9 });
+    container_backing.retainValue(result);
+    try ctx.stack.pushMoved(result);
+    try nativeCurry(&ctx);
+    const again = try ctx.stack.pop();
+    defer container_backing.releaseValue(again);
+    try expectOriginWords(again.closure.origin, &.{"step"});
+}
+
+test "curry: an ordinary run pays nothing and records no origin" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    try ctx.stack.push(.{ .fixnum = 7 });
+    try ctx.stack.push(try originBase(&ctx, "step", 3, 7));
+    try nativeCurry(&ctx);
+
+    const result = try ctx.stack.pop();
+    defer container_backing.releaseValue(result);
+    try std.testing.expectEqual(@as(usize, 0), result.closure.origin.len);
+    try std.testing.expect(!result.closure.owns_origin);
+}
+
+test "compose: the product lists its bases' origins in order, and nested compositions flatten" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    try ctx.enableBailStats();
+
+    try ctx.stack.push(try originBase(&ctx, "a", 1, 1));
+    try ctx.stack.push(try originBase(&ctx, "b", 2, 2));
+    try nativeCompose(&ctx);
+    const ab = try ctx.stack.pop();
+    defer container_backing.releaseValue(ab);
+    try expectOriginWords(ab.closure.origin, &.{ "a", "b" });
+
+    // A composition on the left of another flattens into one list, ahead of the new base.
+    try ctx.stack.pushMoved(ab);
+    container_backing.retainValue(ab);
+    try ctx.stack.push(try originBase(&ctx, "c", 3, 3));
+    try nativeCompose(&ctx);
+    const abc = try ctx.stack.pop();
+    defer container_backing.releaseValue(abc);
+    try expectOriginWords(abc.closure.origin, &.{ "a", "b", "c" });
+
+    // A new base on the left puts the composition last.
+    try ctx.stack.push(try originBase(&ctx, "z", 4, 4));
+    container_backing.retainValue(abc);
+    try ctx.stack.pushMoved(abc);
+    try nativeCompose(&ctx);
+    const zabc = try ctx.stack.pop();
+    defer container_backing.releaseValue(zabc);
+    try expectOriginWords(zabc.closure.origin, &.{ "z", "a", "b", "c" });
+}
+
+test "curry of a composition keeps the composition's whole origin list" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    try ctx.enableBailStats();
+
+    try ctx.stack.push(try originBase(&ctx, "a", 1, 1));
+    try ctx.stack.push(try originBase(&ctx, "b", 2, 2));
+    try nativeCompose(&ctx);
+
+    const composed = try ctx.stack.pop();
+    try ctx.stack.push(.{ .fixnum = 5 });
+    try ctx.stack.pushMoved(composed);
+    try nativeCurry(&ctx);
+
+    const result = try ctx.stack.pop();
+    defer container_backing.releaseValue(result);
+    try expectOriginWords(result.closure.origin, &.{ "a", "b" });
+}
+
+test "attach-stack-effect: the derived closure keeps the source's origin" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    try ctx.enableBailStats();
+
+    try ctx.stack.push(.{ .fixnum = 7 });
+    try ctx.stack.push(try originBase(&ctx, "step", 3, 7));
+    try nativeCurry(&ctx);
+
+    try ctx.stack.push(.{ .stack_effect = try helpers.makeSimpleEffect(ctx.quotationAllocator(), "-- r") });
+    try nativeAttachStackEffect(&ctx);
+
+    const result = try ctx.stack.pop();
+    defer container_backing.releaseValue(result);
+    try expectOriginWords(result.closure.origin, &.{"step"});
 }
 
 test "curry: the deps-only scope rides the value and leaves the map untouched" {

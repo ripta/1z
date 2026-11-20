@@ -1,0 +1,20 @@
+=== quotation runs name the caller and the origin ===
+PASS: child exit code
+PASS: interpreted section
+PASS: compiled section
+PASS: origin rollup names the literal
+PASS: pair row names caller and literal
+PASS: origin rollup names the curried literal
+PASS: pair row names the curried literal
+PASS: origin rollup names both halves in order
+PASS: the halves do not appear in the reverse order
+PASS: pair row names both halves in order
+PASS: stored literal at the top level
+PASS: no unknown-origin row
+=== no run started from compiled code counts under the interpreter alone ===
+PASS: child exit code
+PASS: nothing counts
+=== counting does not change what a program prints ===
+PASS: child exit code
+PASS: child exit code
+PASS: stdout with counting on matches counting off

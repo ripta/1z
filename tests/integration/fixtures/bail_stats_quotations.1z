@@ -1,0 +1,23 @@
+\ Quotation runs started from compiled code, so the report can name the quotations.
+
+qo-show: ( n: fixnum -- ) [ >string print-line ] ;
+
+\ A literal run by an iterator operation.
+qo-each-literal: ( -- ) [ { 1 2 3 } [ qo-show ] #each ] ;
+
+\ A curried quotation, run by the same operation.
+qo-each-curried: ( -- ) [ { 1 2 3 } 10 [ + qo-show ] curry #each ] ;
+
+\ A quotation held in a variable-free pair, called from compiled code.
+qo-call-stored: ( q -- ) [ call ] ;
+
+\ The two halves of a composition come from different words, so the report can show their order.
+qo-half-a: ( -- q ) [ [ 1 + ] ] ;
+qo-half-b: ( -- q ) [ [ qo-show ] ] ;
+
+qo-each-composed: ( -- ) [ { 1 2 } qo-half-a qo-half-b compose #each ] ;
+
+qo-each-literal
+qo-each-curried
+[ 7 qo-show ] qo-call-stored
+qo-each-composed

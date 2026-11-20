@@ -25,6 +25,7 @@ const stack_effect_mod = @import("../stack_effect.zig");
 const StackEffect = stack_effect_mod.StackEffect;
 const StackEffectParam = stack_effect_mod.StackEffectParam;
 const container_limits = @import("../container_limits.zig");
+const quotation_origin = @import("../quotation_origin.zig");
 
 // Keep extra headroom so overflow handling can still unwind and materialize an
 // error object after detecting that a task exhausted its native stack.
@@ -966,12 +967,18 @@ pub fn deepCopyValue(val: Value, alloc: Allocator, owner: Allocator, longlived: 
             // The defining module copies by pointer: modules are process-shared through the module
             // cache. Carrying it is what keeps the copy resolvable at all, since the body was
             // duplicated onto this arena and the shared stamp store cannot answer for the new key.
+            //
+            // The origin's sites are shared by pointer, as the module is. The slice that lists
+            // them is copied, since the source closure frees its own.
+            const new_origin: quotation_origin.Origin = if (c.origin.len != 0) try alloc.dupe(*const quotation_origin.Site, c.origin) else &.{};
             break :blk .{ .closure = try value_mod.Closure.create(alloc, .{
                 .instructions = copied.instructions,
                 .effect = copied.effect,
                 .segments = new_segments,
                 .captured_scope = new_scope,
                 .defining_module = c.defining_module,
+                .origin = new_origin,
+                .owns_origin = new_origin.len != 0,
                 .header = undefined,
                 .owns_scope = new_scope != null,
             }, tag) };
@@ -1221,6 +1228,7 @@ fn deepCopyQuotation(quot: value_mod.Quotation, alloc: Allocator, longlived: All
                 .call_word_module => |slot| .{ .call_word_module = slot },
             },
             .line = instr.line,
+            .column = instr.column,
         };
     }
 
@@ -1684,6 +1692,48 @@ test "deepCopyValue: a closure copy carries its defining module" {
     const copied = try deepCopyValue(.{ .closure = cl }, arena.allocator(), testing.allocator, testing.allocator, 0);
     try testing.expect(copied.closure.instructions.ptr != cl.instructions.ptr);
     try testing.expectEqual(@as(?*const value_mod.Module, &module), copied.closure.defining_module);
+}
+
+test "deepCopyValue: a quotation copy keeps each instruction's column" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 1 } }, .line = 4, .column = 9 },
+        .{ .op = .{ .call_word = "dup" }, .line = 4, .column = 11 },
+    };
+
+    const copied = try deepCopyValue(.{ .quotation = .{ .instructions = &instrs } }, arena.allocator(), testing.allocator, testing.allocator, 0);
+    try testing.expectEqual(@as(usize, 9), copied.quotation.instructions[0].column);
+    try testing.expectEqual(@as(usize, 11), copied.quotation.instructions[1].column);
+    try testing.expectEqual(@as(usize, 4), copied.quotation.instructions[1].line);
+}
+
+test "deepCopyValue: a closure copy carries its origin on a slice of its own" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    var store = try quotation_origin.QuotationOriginStore.init(testing.allocator, null);
+    defer store.deinit();
+    _ = try store.stamp(0x1000, "step", 3, 7);
+    const site = store.lookup(0x1000).?;
+
+    const instrs = [_]Instruction{.{ .op = .{ .push_literal = .{ .fixnum = 1 } }, .line = 1 }};
+    const origin = [_]*const quotation_origin.Site{site};
+    const cl = try value_mod.Closure.create(testing.allocator, .{
+        .instructions = &instrs,
+        .segments = &.{},
+        .origin = &origin,
+        .header = undefined,
+    }, 0);
+    defer container_backing.releaseValue(.{ .closure = cl });
+
+    const copied = try deepCopyValue(.{ .closure = cl }, arena.allocator(), testing.allocator, testing.allocator, 0);
+    try testing.expectEqual(@as(usize, 1), copied.closure.origin.len);
+    try testing.expect(copied.closure.origin[0] == site);
+    try testing.expect(copied.closure.origin.ptr != cl.origin.ptr);
 }
 
 test "deepCopyValue: shares a self-contained hash by refcount bump" {

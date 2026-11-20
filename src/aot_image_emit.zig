@@ -74,7 +74,7 @@ pub const flag_bit_image_decode: u8 = 1 << 6;
 
 /// Format version emitted into `onez_image_header.format_version`. Bumped
 /// when the on-disk layout changes in a way the loader cannot ignore.
-pub const format_version: u32 = 25;
+pub const format_version: u32 = 26;
 
 /// Counts that the metadata emitter plumbs back into `AotMetadata`. The
 /// codegen knows these as it walks the manifest, so emitting them here
@@ -270,6 +270,18 @@ pub const ReifiedQuotationModuleInput = struct {
     module_name: []const u8,
 };
 
+/// Where one AOT quotation function was written, handed to the image emitter by codegen. `word` is
+/// the full word identity the runtime names the enclosing word by, or the top-level identity of a
+/// literal written outside any word. `line` and `column` are zero for a body with no position of
+/// its own. Rows must arrive in ascending `quotation_id` order, which keeps the emitted C stable
+/// and lets the loader search them by id.
+pub const QuotationOriginInput = struct {
+    quotation_id: u32,
+    word: []const u8,
+    line: u32,
+    column: u32,
+};
+
 /// One entry-file `use` import handed to the image emitter by the build
 /// driver.
 pub const EntryImportInput = struct {
@@ -296,6 +308,7 @@ pub fn emitImageCFromCollection(
     interpreter_run_bodies: ?*const std.AutoHashMapUnmanaged(u32, []const u8),
     reified_quotation_modules: []const ReifiedQuotationModuleInput,
     entry_imports: []const EntryImportInput,
+    quotation_origins: []const QuotationOriginInput,
 ) ImageEmitError!ImageEmissionStats {
     var stats: ImageEmissionStats = .{};
 
@@ -368,10 +381,11 @@ pub fn emitImageCFromCollection(
     }
     try emitModuleAndWordTables(out, allocator, ctx, manifest, word_id_lookup, marker_pool, effect_table, word_to_typevalue_slot, word_body_lens, word_image_decode, word_regions, &stats);
     try emitReifiedQuotationModules(out, allocator, reified_quotation_modules);
+    try emitQuotationOrigins(out, allocator, quotation_origins);
     const module_dep_count = try emitModuleDepTable(out, allocator, ctx, manifest);
     const entry_import_count = try emitEntryImportTable(out, allocator, ctx, manifest, entry_imports);
     const call_target_count = try emitCallTargetTable(out, allocator, call_targets.word_indices.items);
-    try emitHeader(out, allocator, manifest, marker_pool, effect_table, struct_plans_items, stats, reified_quotation_modules.len, module_dep_count, entry_import_count, call_target_count);
+    try emitHeader(out, allocator, manifest, marker_pool, effect_table, struct_plans_items, stats, reified_quotation_modules.len, module_dep_count, entry_import_count, call_target_count, quotation_origins.len);
 
     stats.typevalue_slot_count = effect_table.slotCount();
     stats.stack_effect_count = effect_table.effectCount();
@@ -413,7 +427,7 @@ pub fn emitImageC(
 ) ImageEmitError!ImageEmissionStats {
     var collection = try collectImageSlots(allocator, ctx, manifest, options, &.{});
     defer collection.deinit();
-    return emitImageCFromCollection(out, allocator, ctx, manifest, word_id_lookup, &collection, options, null, null, null, &.{}, entry_imports);
+    return emitImageCFromCollection(out, allocator, ctx, manifest, word_id_lookup, &collection, options, null, null, null, &.{}, entry_imports, &.{});
 }
 
 /// Combined table for stack effects, the params they reference, and
@@ -4127,6 +4141,16 @@ fn emitTypeDeclarations(
         \\    uint32_t    module_name_len;
         \\} onez_image_reified_quotation_module_t;
         \\
+        \\/* Where one compiled quotation function was written: the enclosing   */
+        \\/* word's identity and the position of its `[`. Rows ascend by id.    */
+        \\typedef struct onez_image_quotation_origin {
+        \\    uint32_t quotation_id;
+        \\    uint32_t line;
+        \\    uint32_t column;
+        \\    uint32_t word_len;
+        \\    const char *word;
+        \\} onez_image_quotation_origin_t;
+        \\
         \\/* One import edge: the owning module's deps entry for a word it      */
         \\/* imported from another image module. The loader resolves the source */
         \\/* module by name and copies its word into the owner's deps map.      */
@@ -4195,6 +4219,8 @@ fn emitTypeDeclarations(
         \\    const struct onez_image_entry_import *entry_imports;
         \\    uint32_t call_target_count;
         \\    const uint32_t *call_targets;
+        \\    uint32_t quotation_origin_count;
+        \\    const struct onez_image_quotation_origin *quotation_origins;
         \\} onez_image_header_t;
         \\
         \\
@@ -5075,6 +5101,45 @@ fn emitReifiedQuotationModules(
     try out.appendSlice(allocator, "};\n\n");
 }
 
+/// Emit `onez_image_quotation_origins_storage[]`: one row per quotation function that has a known
+/// enclosing word. No-op for an empty list.
+fn emitQuotationOrigins(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    rows: []const QuotationOriginInput,
+) ImageEmitError!void {
+    if (rows.len == 0) return;
+    var num_buf: [32]u8 = undefined;
+
+    // The loader searches the rows by id.
+    for (rows[1..], 0..) |row, i| std.debug.assert(rows[i].quotation_id < row.quotation_id);
+
+    for (rows, 0..) |row, i| {
+        try out.appendSlice(allocator, "static const char onez_image_quotation_origin_");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{i}) catch unreachable);
+        try out.appendSlice(allocator, "_word[] = ");
+        try emitCStringLiteral(out, allocator, row.word);
+        try out.appendSlice(allocator, ";\n");
+    }
+    try out.append(allocator, '\n');
+
+    try out.appendSlice(allocator, "static const onez_image_quotation_origin_t onez_image_quotation_origins_storage[] = {\n");
+    for (rows, 0..) |row, i| {
+        try out.appendSlice(allocator, "    { .quotation_id = ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{row.quotation_id}) catch unreachable);
+        try out.appendSlice(allocator, ", .line = ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{row.line}) catch unreachable);
+        try out.appendSlice(allocator, ", .column = ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{row.column}) catch unreachable);
+        try out.appendSlice(allocator, ", .word_len = ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{row.word.len}) catch unreachable);
+        try out.appendSlice(allocator, ", .word = onez_image_quotation_origin_");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{i}) catch unreachable);
+        try out.appendSlice(allocator, "_word },\n");
+    }
+    try out.appendSlice(allocator, "};\n\n");
+}
+
 /// The manifest rows of one module, split by the two maps the loader routes them into. A public
 /// word and a `private{ }` helper may share a name inside one module, so they cannot share a map.
 const ModuleRows = struct {
@@ -5436,6 +5501,7 @@ fn emitHeader(
     module_dep_count: u32,
     entry_import_count: u32,
     call_target_count: u32,
+    quotation_origin_count: usize,
 ) Allocator.Error!void {
     var num_buf: [32]u8 = undefined;
 
@@ -5577,6 +5643,10 @@ fn emitHeader(
     try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{call_target_count}) catch unreachable);
     try out.appendSlice(allocator, ",\n    .call_targets = ");
     try out.appendSlice(allocator, if (call_target_count > 0) "onez_image_call_targets_storage" else "NULL");
+    try out.appendSlice(allocator, ",\n    .quotation_origin_count = ");
+    try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{quotation_origin_count}) catch unreachable);
+    try out.appendSlice(allocator, ",\n    .quotation_origins = ");
+    try out.appendSlice(allocator, if (quotation_origin_count > 0) "onez_image_quotation_origins_storage" else "NULL");
     try out.appendSlice(allocator,
         \\,
         \\};
@@ -8355,7 +8425,7 @@ test "emitDispatchEntryTable: one row per reachable user quotation entry, types 
     var out: std.ArrayListUnmanaged(u8) = .{};
     defer out.deinit(testing.allocator);
 
-    const stats = try emitImageCFromCollection(&out, testing.allocator, &ctx, manifest, &lookup, &collection, .{}, &qmap, null, null, &.{}, &.{});
+    const stats = try emitImageCFromCollection(&out, testing.allocator, &ctx, manifest, &lookup, &collection, .{}, &qmap, null, null, &.{}, &.{}, &.{});
 
     try testing.expectEqual(@as(u32, 2), stats.dispatch_entry_slot_count);
     try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_dispatch_entry_descriptions_storage[] = {") != null);
@@ -8432,7 +8502,7 @@ test "emitDispatchEntryTable: a dispatch id above 32 bits is emitted whole in a 
     var out: std.ArrayListUnmanaged(u8) = .{};
     defer out.deinit(testing.allocator);
 
-    _ = try emitImageCFromCollection(&out, testing.allocator, &ctx, manifest, &lookup, &collection, .{}, &qmap, null, null, &.{}, &.{});
+    _ = try emitImageCFromCollection(&out, testing.allocator, &ctx, manifest, &lookup, &collection, .{}, &qmap, null, null, &.{}, &.{}, &.{});
 
     var row_buf: [64]u8 = undefined;
     const row = std.fmt.bufPrint(&row_buf, ".dispatch_id = {d},", .{wide_id}) catch unreachable;
@@ -8499,7 +8569,7 @@ test "emitDispatchEntryTable: a shared descriptor resolves to the smallest inter
     var out: std.ArrayListUnmanaged(u8) = .{};
     defer out.deinit(testing.allocator);
 
-    _ = try emitImageCFromCollection(&out, testing.allocator, &ctx, manifest, &lookup, &collection, .{}, &qmap, null, null, &.{}, &.{});
+    _ = try emitImageCFromCollection(&out, testing.allocator, &ctx, manifest, &lookup, &collection, .{}, &qmap, null, null, &.{}, &.{}, &.{});
 
     const slot_a = collection.effect_table.type_slot_index.get(tv_a).?;
     const slot_b = collection.effect_table.type_slot_index.get(tv_b).?;
@@ -8556,7 +8626,7 @@ test "emitDispatchEntryTable: an interpreter-run method body carries its bytecod
     var out: std.ArrayListUnmanaged(u8) = .{};
     defer out.deinit(testing.allocator);
 
-    const stats = try emitImageCFromCollection(&out, testing.allocator, &ctx, manifest, &lookup, &collection, .{}, &qmap, null, &run_bodies, &.{}, &.{});
+    const stats = try emitImageCFromCollection(&out, testing.allocator, &ctx, manifest, &lookup, &collection, .{}, &qmap, null, &run_bodies, &.{}, &.{}, &.{});
 
     try testing.expectEqual(@as(u32, 1), stats.dispatch_entry_slot_count);
     // The per-row bytecode array is emitted and the row references it.
@@ -8599,7 +8669,7 @@ test "emitDispatchEntryTable: a freeze-unreached entry body emits an interpreter
     var out: std.ArrayListUnmanaged(u8) = .{};
     defer out.deinit(testing.allocator);
 
-    const stats = try emitImageCFromCollection(&out, testing.allocator, &ctx, manifest, &lookup, &collection, .{}, &qmap, null, null, &.{}, &.{});
+    const stats = try emitImageCFromCollection(&out, testing.allocator, &ctx, manifest, &lookup, &collection, .{}, &qmap, null, null, &.{}, &.{}, &.{});
 
     try testing.expectEqual(@as(u32, 1), stats.dispatch_entry_slot_count);
     try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_dispatch_q_0_body[] = {") != null);
@@ -8641,7 +8711,7 @@ test "emitDispatchEntryTable: wildcard type_a emits the reserved ANY sentinel" {
     var out: std.ArrayListUnmanaged(u8) = .{};
     defer out.deinit(testing.allocator);
 
-    const stats = try emitImageCFromCollection(&out, testing.allocator, &ctx, manifest, &lookup, &collection, .{}, &qmap, null, null, &.{}, &.{});
+    const stats = try emitImageCFromCollection(&out, testing.allocator, &ctx, manifest, &lookup, &collection, .{}, &qmap, null, null, &.{}, &.{}, &.{});
 
     try testing.expectEqual(@as(u32, 1), stats.dispatch_entry_slot_count);
     // type_a = ANY (4294967294), type_b = UNARY (4294967295).
@@ -8684,7 +8754,7 @@ test "emitDispatchEntryTable: rows are emitted in deterministic sorted order" {
     var out: std.ArrayListUnmanaged(u8) = .{};
     defer out.deinit(testing.allocator);
 
-    _ = try emitImageCFromCollection(&out, testing.allocator, &ctx, manifest, &lookup, &collection, .{}, &qmap, null, null, &.{}, &.{});
+    _ = try emitImageCFromCollection(&out, testing.allocator, &ctx, manifest, &lookup, &collection, .{}, &qmap, null, null, &.{}, &.{}, &.{});
 
     const pos3 = std.mem.indexOf(u8, out.items, ".dispatch_id = 3, ").?;
     const pos4 = std.mem.indexOf(u8, out.items, ".dispatch_id = 4, ").?;

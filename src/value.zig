@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const closure_body_registry = @import("closure_body_registry.zig");
+const quotation_origin_mod = @import("quotation_origin.zig");
 
 const context_mod = @import("context.zig");
 const Context = context_mod.Context;
@@ -1827,6 +1828,17 @@ pub const Closure = struct {
     /// closure that was ever frame-owned keeps being refused, which costs a stamp and nothing else.
     frame_owned_body: bool = false,
 
+    /// Where the base quotation was written, recorded by `curry` and `compose` while bail stats
+    /// are on and forwarded by every closure derived from another. A `compose` product lists its
+    /// bases' sites in order, with nested compositions flattened.
+    ///
+    /// A body this closure owns never enters the pointer-keyed origin store, so body entry reads
+    /// the origin here. Empty when bail stats were off or no base had a site. The sites are
+    /// borrowed from the store of the load owner that stamped them, as `defining_module` borrows
+    /// its module. The slice is this closure's own when `owns_origin` is set.
+    origin: quotation_origin_mod.Origin = &.{},
+    owns_origin: bool = false,
+
     // The freestanding mirror in capi_freestanding.zig re-declares the three leading fields
     // and reads `segments` through its own layout. Both declarations pin the offsets to the
     // same constants, so a compiler reordering on either side fails the build.
@@ -1909,6 +1921,8 @@ pub const Closure = struct {
         if (self.owns_scope) {
             if (self.captured_scope) |scope| @constCast(scope).release();
         }
+
+        if (self.owns_origin) alloc.free(self.origin);
 
         for (self.bases) |base| base.header.release();
         alloc.free(self.bases);

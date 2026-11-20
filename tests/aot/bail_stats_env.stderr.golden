@@ -6,11 +6,17 @@ Callbacks and bails from compiled code, counted by word. A callback made by an i
 Covers: JIT (hybrid and eager) and AOT calls from compiled code into words that run in the interpreter. Zero means none were made.
 
 --- Native calls: 0 ---
-Covers: JIT (hybrid and eager) native calls, and AOT calls to generic natives. AOT direct native wrappers are not callbacks and are not counted. The iterator operations are not counted yet. Zero means none were made.
+Covers: JIT (hybrid and eager) native calls, and AOT calls to generic natives. AOT direct native wrappers, the protocol-bounded dispatch helpers, and the iterator operations are not counted here. A quotation an iterator operation runs counts under the quotation runs. Zero means none were made.
+
+--- Quotation runs, compiled: 0 ---
+Covers: AOT quotation functions that ran their compiled code. The caller is the compiled word that started the run, by a callback or by a direct call. A JIT quotation body carries no compiled code of its own and runs in the interpreter, so it counts under the interpreted runs. A literal inlined at compile time folds into its host word and has no run of its own. `jitCallValue` is not counted. Zero means none were made.
+
+--- Quotation runs, interpreted: 0 ---
+Covers: Quotation bodies the interpreter ran, started under a callback from compiled code by any path: a call, a combinator, or an iterator operation. The caller is the compiled word whose callback started the run. A body with no recorded origin is listed as <unknown origin>. A branch of `if` or a `call` in tail position continues its caller's loop and is not counted. Zero means none were made.
 
 --- Word bails: 0 ---
 Covers: compiled word bodies in JIT (hybrid and eager) and AOT that gave up. The word named is the one whose compiled code was entered from the interpreter or from the program's entry. Zero means none bailed.
 
 --- Quotation bails: 0 ---
-Covers: compiled quotation bodies in JIT (hybrid and eager) and AOT that gave up and reran in the interpreter. Not keyed by word.
+Covers: compiled quotation bodies in JIT (hybrid and eager) and AOT that gave up and reran in the interpreter. Keyed by the quotation's origin. A body with no recorded origin is listed as <unknown origin>. Zero means none bailed.
 === END BAIL STATS ===
