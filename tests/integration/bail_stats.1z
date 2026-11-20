@@ -1,0 +1,111 @@
+\ Bail stats are a runtime switch: --bail-stats[=false] and ONEZ_BAIL_STATS=1|0. The report goes to
+\ stderr when the run ends.
+\
+\ The unit tests of `resolveBailStats` own the override matrix, which covers the flag beating the
+\ variable in both directions, the empty value, and the invalid values. Each case here needs a child
+\ run for a contract that a unit test cannot reach.
+\
+\ - The flag alone reports, and an eager run counts fallback calls. A child run is the only way to
+\   see the counters, the drain, and the exit-time print work together.
+\ - The variable alone reports. Only a real process reads the environment.
+\ - A compile-off run and a hybrid run report. The counters must not depend on a compiled tier.
+\ - A spawned task's counters reach the report once the task is reaped. The task fixture's only
+\   callbacks run inside the task, and the root fixture's run on the main context, so equal totals
+\   mean the task's counters were drained into the report, once.
+\ - A command that executes no program ignores the variable, a bad value included. Only a real
+\   command line shows that `fmt` reads no variable.
+\
+\ No count is compared against a number, because counts move with the compiler's inlining.
+\
+\ The interpreter path arrives as the sole command-line argument via the harness @self-exe directive.
+
+use "strings" ;
+use "process" ;
+use "testing" ;
+
+(fixture-path): ( stem -- path ) [
+  "tests/integration/fixtures/bail_stats_" swap #append ".1z" #append
+] ;
+
+\ A case is { env command option option }. The harness runs `env` so the variable reaches the child,
+\ and an empty ONEZ_BAIL_STATS counts as unset.
+(child-argv): ( case stem -- argv ) [
+  (fixture-path)
+  swap
+  dup 0 #nth
+  "/usr/bin/env" swap 2 array-n
+  command-line-args 0 #nth 1 array-n
+  #append
+  over 1 #nth 1array
+  #append
+  "--no-startup" "--stdlib-path=lib" 2 array-n
+  #append
+  swap
+  dup 2 #nth swap 3 #nth 2 array-n
+  #append
+  swap 1array #append
+] ;
+
+\ Run the fixture and answer the child's stderr as text. The child must exit cleanly.
+(run-child): ( case stem -- text ) [
+  (child-argv) <stdio-opts> capture-all
+  dup exit-code>> 0 "child exit code" assert=
+  stderr>> bytes>
+] ;
+
+(count-lines): ( text prefix -- n ) [
+  [ #starts-with? ] curry
+  swap "\n" split swap #filter #collect #len
+] ;
+
+(reported?): ( text -- bool ) [ "=== BAIL STATS ===" (count-lines) 0 > ] ;
+
+\ The fallback total's line, or "" when there is no report.
+(fallback-line): ( text -- line ) [
+  dup "Total interpreter fallback calls: " (count-lines) 0 =
+  [ drop "" ]
+  [
+    [ #starts-with? ] "Total interpreter fallback calls: " swap curry
+    swap "\n" split swap #filter #collect 0 #nth
+  ]
+  if
+] ;
+
+(fallback-nonzero?): ( text -- bool ) [
+  (fallback-line)
+  dup "" =
+  [ drop f ]
+  [ "Total interpreter fallback calls: 0" = not ]
+  if
+] ;
+
+"the flag and the variable turn it on" test-section
+
+{ "ONEZ_BAIL_STATS=" "run" "--compile=eager" "--bail-stats" } "root" (run-child)
+dup (reported?) "flag alone prints a report" assert-true
+dup (fallback-nonzero?) "eager root run counts fallback calls" assert-true
+(fallback-line)
+
+{ "ONEZ_BAIL_STATS=1" "run" "--compile=eager" "--allow-all-recursion" } "root" (run-child)
+(reported?) "ONEZ_BAIL_STATS=1 prints a report" assert-true
+
+"every compile mode reports" test-section
+
+{ "ONEZ_BAIL_STATS=" "run" "--compile=off" "--bail-stats" } "root" (run-child)
+(reported?) "--compile=off reports" assert-true
+
+{ "ONEZ_BAIL_STATS=" "run" "--compile=hybrid" "--bail-stats" } "root" (run-child)
+(reported?) "--compile=hybrid reports" assert-true
+
+"a spawned task's counters reach the report" test-section
+
+{ "ONEZ_BAIL_STATS=" "run" "--compile=eager" "--bail-stats" } "task" (run-child) (fallback-line)
+"task run counts what the same work counts on the main context" assert=
+
+"a command that executes no program ignores the variable" test-section
+
+{ "ONEZ_BAIL_STATS=1" "fmt" "--no-startup" "--check" } "root" (run-child)
+(reported?) "fmt with ONEZ_BAIL_STATS=1 prints no report" assert-false
+
+{ "ONEZ_BAIL_STATS=yes" "fmt" "--no-startup" "--check" } "root" (run-child)
+(reported?) "fmt with an invalid ONEZ_BAIL_STATS prints no report and succeeds" assert-false

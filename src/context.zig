@@ -1063,6 +1063,16 @@ pub const Context = struct {
     /// True when this Context owns `profile` and must free it in `deinit`. Task Contexts own a
     /// fresh buffer; the main context borrows one owned by main.zig.
     profile_owned: bool = false,
+    /// Optional bail counters (null when bail stats are off)
+    bail_stats: ?*bail_stats_mod.BailStats = null,
+    /// True when this Context owns `bail_stats` and must free it in `deinit`. Every child owns a
+    /// fresh set that the scheduler drains at reap.
+    bail_stats_owned: bool = false,
+    /// Where counters drain to when a task is reaped. Set on the context that turned bail stats
+    /// on and inherited by its children.
+    bail_stats_sink: ?*bail_stats_mod.Sink = null,
+    /// True when this Context allocated `bail_stats_sink` and must free it in `deinit`.
+    bail_stats_sink_owned: bool = false,
     /// Counters for unique VirtualType/StructType allocations, used by
     /// --benchmark to report prelude output inventory. A definition bumps the counter of its
     /// state target, so a load from a task counts on its load owner. Bump them through
@@ -2660,6 +2670,16 @@ pub const Context = struct {
             ctx.profile_owned = true;
         }
 
+        // Counters follow the same rule: each child counts into its own set, which the scheduler
+        // drains when it reaps the task.
+        if (parent.bail_stats != null) {
+            const b = try allocator.create(bail_stats_mod.BailStats);
+            b.* = bail_stats_mod.BailStats.init(allocator);
+            ctx.bail_stats = b;
+            ctx.bail_stats_owned = true;
+            ctx.bail_stats_sink = parent.bail_stats_sink;
+        }
+
         return ctx;
     }
 
@@ -2788,6 +2808,41 @@ pub const Context = struct {
         self.popPragmaFrame();
     }
 
+    /// Turn bail stats on for this context and, through `initChild`, for the tasks it spawns.
+    /// Called on the root context before any code runs.
+    pub fn enableBailStats(self: *Context) !void {
+        if (self.bail_stats != null) return;
+
+        const sink = try self.allocator.create(bail_stats_mod.Sink);
+        errdefer self.allocator.destroy(sink);
+        sink.* = bail_stats_mod.Sink.init(self.allocator, self.lock_order_tracker);
+
+        const stats = try self.allocator.create(bail_stats_mod.BailStats);
+        stats.* = bail_stats_mod.BailStats.init(self.allocator);
+
+        self.bail_stats = stats;
+        self.bail_stats_owned = true;
+        self.bail_stats_sink = sink;
+        self.bail_stats_sink_owned = true;
+    }
+
+    /// Print the bail-stats report to stderr. A no-op when bail stats are off.
+    ///
+    /// Drains first: the counters of every task this context's scheduler still tracks, which a
+    /// process exit from inside a task leaves unreaped, then the root context's own. Tasks running
+    /// on other workers are not read, since their counters are written without a lock.
+    pub fn reportBailStats(self: *Context) void {
+        const sink = self.bail_stats_sink orelse return;
+
+        if (self.scheduler) |sched| sched.drainLiveBailStats();
+
+        var root: *const Context = self;
+        while (root.parent_context) |p| root = p;
+        if (root.bail_stats) |b| sink.absorb(b);
+
+        sink.printReport();
+    }
+
     /// Free all resources used by the context.
     pub fn deinit(self: *Context) void {
         if (self.tail_compiled_slot) |slot| self.allocator.destroy(slot);
@@ -2796,6 +2851,18 @@ pub const Context = struct {
             if (self.profile) |p| {
                 p.deinit(self.allocator);
                 self.allocator.destroy(p);
+            }
+        }
+        if (self.bail_stats_owned) {
+            if (self.bail_stats) |b| {
+                b.deinit();
+                self.allocator.destroy(b);
+            }
+        }
+        if (self.bail_stats_sink_owned) {
+            if (self.bail_stats_sink) |s| {
+                s.deinit();
+                self.allocator.destroy(s);
             }
         }
         self.aot_generic_dispatch_ids.deinit(self.allocator);
@@ -11359,9 +11426,7 @@ pub const Context = struct {
                         return err;
                     },
                     .bail => {
-                        if (bail_stats_mod.enabled) {
-                            bail_stats_mod.global.recordQuotationBail();
-                        }
+                        if (self.bail_stats) |b| b.recordQuotationBail();
                         operands.restore(&self.stack, saved_sp);
 
                         // A function that bailed once is likely to bail again, and each attempt
@@ -18965,6 +19030,45 @@ test "initForTask: gives each task its own profile buffer when profiling is enab
     task_profile.recordWordEnd(std.testing.allocator, "+");
     try std.testing.expectEqual(@as(usize, 1), task_profile.samples.items.len);
     try std.testing.expectEqual(@as(usize, 0), parent_stats.samples.items.len);
+}
+
+test "initForTask: gives a task its own bail counters and the parent's sink" {
+    var parent = Context.init(std.testing.allocator);
+    defer parent.deinit();
+    try parent.enableBailStats();
+
+    var scheduler = try std.testing.allocator.create(Scheduler);
+    defer std.testing.allocator.destroy(scheduler);
+    scheduler.* = try Scheduler.init(std.testing.allocator);
+    defer scheduler.deinit();
+
+    var task_ctx = try Context.initForTask(std.testing.allocator, &parent, scheduler);
+    defer task_ctx.deinit();
+
+    const counters = task_ctx.bail_stats orelse return error.TestExpectedBailStats;
+    try std.testing.expect(task_ctx.bail_stats_owned);
+    try std.testing.expect(counters != parent.bail_stats.?);
+    try std.testing.expectEqual(parent.bail_stats_sink, task_ctx.bail_stats_sink);
+    try std.testing.expect(!task_ctx.bail_stats_sink_owned);
+
+    counters.recordInterpretedCall();
+    try std.testing.expectEqual(@as(u64, 0), parent.bail_stats.?.interpreted_calls);
+}
+
+test "initForTask: leaves task bail counters null when bail stats are off" {
+    var parent = Context.init(std.testing.allocator);
+    defer parent.deinit();
+
+    var scheduler = try std.testing.allocator.create(Scheduler);
+    defer std.testing.allocator.destroy(scheduler);
+    scheduler.* = try Scheduler.init(std.testing.allocator);
+    defer scheduler.deinit();
+
+    var task_ctx = try Context.initForTask(std.testing.allocator, &parent, scheduler);
+    defer task_ctx.deinit();
+
+    try std.testing.expectEqual(@as(?*bail_stats_mod.BailStats, null), task_ctx.bail_stats);
+    try std.testing.expect(!task_ctx.bail_stats_owned);
 }
 
 test "initForTask: leaves the task profile null when profiling is disabled" {

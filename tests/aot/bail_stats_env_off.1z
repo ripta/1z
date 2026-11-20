@@ -1,0 +1,2 @@
+\ ONEZ_BAIL_STATS=0 leaves bail stats off in an AOT binary, so nothing reaches stderr.
+"quiet" print-line

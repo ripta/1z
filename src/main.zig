@@ -42,7 +42,6 @@ const markers_mod = @import("primitives/markers.zig");
 const aot_image = @import("aot_image.zig");
 const aot_image_emit = @import("aot_image_emit.zig");
 const ir_codegen = @import("ir_codegen.zig");
-const bail_stats_mod = @import("bail_stats.zig");
 const entry_census_mod = @import("entry_census.zig");
 const scheduler_mod = @import("scheduler.zig");
 
@@ -286,6 +285,28 @@ fn resolveMemoryDefault(global: *GlobalFlags, trace_enabled: bool) void {
     }
     const det = container_limits.detectMemory(trace_enabled);
     if (det.source != .fallback) global.max_memory_bytes = det.cap;
+}
+
+/// Settle whether bail stats are on: `--bail-stats[=false]` wins over `ONEZ_BAIL_STATS=1|0` in both
+/// directions, and an empty variable counts as unset. Any other variable value is an error, so a
+/// typo never silently leaves the counters off.
+fn resolveBailStats(exec: *const ExecutionFlags, env_val: ?[]const u8, err_writer: anytype) error{InvalidFlagValue}!bool {
+    if (exec.bail_stats) |flag| return flag;
+
+    const v = env_val orelse return false;
+    if (v.len == 0) return false;
+    if (std.mem.eql(u8, v, "1")) return true;
+    if (std.mem.eql(u8, v, "0")) return false;
+
+    err_writer.print("Error: invalid value for ONEZ_BAIL_STATS: '{s}' (expected 1 or 0)\n", .{v}) catch {};
+    err_writer.flush() catch {};
+    return error.InvalidFlagValue;
+}
+
+/// Fold `ONEZ_BAIL_STATS` into the flags of a command that executes user programs. Commands that
+/// do not execute one never call this, so they ignore the variable, a bad value included.
+fn settleBailStats(exec: *ExecutionFlags, err_writer: anytype) error{InvalidFlagValue}!void {
+    exec.bail_stats = try resolveBailStats(exec, std.posix.getenv("ONEZ_BAIL_STATS"), err_writer);
 }
 
 /// Settle the jitdump directory: `--jitdump-dir` wins over `ONEZ_JITDUMP_DIR`, and an empty
@@ -548,6 +569,8 @@ const ExecutionFlags = struct {
     cli_set_profile_top: bool = false,
     allow_interpreter_fallback: bool = false,
     worker_count: usize = 0,
+    /// Set by `--bail-stats` and `--bail-stats=false`. Null defers to `ONEZ_BAIL_STATS`.
+    bail_stats: ?bool = null,
 };
 
 /// Result of attempting to parse a single argument as a flag.
@@ -658,6 +681,19 @@ fn parseExecutionFlag(
     if (std.mem.eql(u8, arg, "--profile")) {
         state.profile_config.enabled = true;
         return .consumed;
+    }
+    if (std.mem.eql(u8, arg, "--bail-stats") or std.mem.eql(u8, arg, "--bail-stats=true")) {
+        state.bail_stats = true;
+        return .consumed;
+    }
+    if (std.mem.eql(u8, arg, "--bail-stats=false")) {
+        state.bail_stats = false;
+        return .consumed;
+    }
+    if (std.mem.startsWith(u8, arg, "--bail-stats=")) {
+        err_writer.print("Error: invalid value for --bail-stats: '{s}' (expected true or false)\n", .{arg["--bail-stats=".len..]}) catch {};
+        err_writer.flush() catch {};
+        return error.InvalidFlagValue;
     }
     if (std.mem.startsWith(u8, arg, "--profile-top=")) {
         const value = arg["--profile-top=".len..];
@@ -963,6 +999,7 @@ fn printUsage() void {
         \\  ONEZ_TASK_STACK_CAP     Default task stack cap (overridden by --task-stack-cap)
         \\  ONEZ_COMPILE            Default compile mode (overridden by --compile)
         \\  ONEZ_JITDUMP_DIR        Default jitdump directory (overridden by --jitdump-dir)
+        \\  ONEZ_BAIL_STATS         1 or 0, count compiled-code callbacks (overridden by --bail-stats)
         \\  ONEZ_PRELUDE            Default prelude path (overridden by --prelude)
         \\  ONEZ_LOAD_PATH          Colon-separated module search paths
         \\  ONEZ_STDLIB             Default standard library path
@@ -1004,6 +1041,7 @@ const execution_flags_help =
     \\  --profile                 Collect per-word wall-time samples
     \\  --profile-top=N           Limit the profile table to N rows (default 20)
     \\  --profile-out=FILE        Write a gzipped pprof profile to FILE (implies --profile)
+    \\  --bail-stats[=false]      Count calls from compiled code back into the interpreter, and print them at exit
 ;
 
 const global_flags_help =
@@ -1059,7 +1097,7 @@ fn printCheckHelp() void {
     w.writeAll("Usage: 1z check [options] <file>\n\n") catch {};
     w.writeAll("Run static analysis on a 1z source file without executing it.\n\n") catch {};
     w.writeAll("The following execution flags are NOT accepted by `check`:\n") catch {};
-    w.writeAll("  --compile=MODE, --benchmark, --benchmark=verbose, --benchmark=json, --profile, --profile-top=N, --profile-out=FILE\n\n") catch {};
+    w.writeAll("  --compile=MODE, --benchmark, --benchmark=verbose, --benchmark=json, --profile, --profile-top=N, --profile-out=FILE, --bail-stats\n\n") catch {};
     w.writeAll("Execution options:\n") catch {};
     w.writeAll("  --threads=N|auto          Worker threads, or 'auto' to detect (default: auto)\n") catch {};
     w.writeAll("  --jitdump-dir=DIR         Write DIR/jit-<pid>.dump; needs ONEZ_COMPILE=eager or hybrid, since `check` takes no --compile\n\n") catch {};
@@ -1287,6 +1325,8 @@ const ExecutionContext = struct {
 
         resolveJitdumpDir(exec, std.posix.getenv("ONEZ_JITDUMP_DIR"), err_writer);
 
+        const bail_stats_enabled = exec.bail_stats orelse false;
+
         const ec = gpa.create(ExecutionContext) catch {
             err_writer.writeAll("Error: out of memory\n") catch {};
             err_writer.flush() catch {};
@@ -1440,6 +1480,13 @@ const ExecutionContext = struct {
         if (ec.profile_enabled) {
             ec.ctx.profile = profile_stats_ptr;
         }
+        if (bail_stats_enabled) {
+            ec.ctx.enableBailStats() catch {
+                err_writer.writeAll("Error: out of memory\n") catch {};
+                err_writer.flush() catch {};
+                return error.ExecutionContextInitFailed;
+            };
+        }
         entry_census_mod.start(&ec.ctx);
 
         const prelude_path = global.prelude_path orelse std.posix.getenv("ONEZ_PRELUDE");
@@ -1573,7 +1620,7 @@ const ExecutionContext = struct {
         self.mem_limit.abort_hook = null;
         memory_limit.current_context = null;
 
-        bail_stats_mod.deinitGlobal();
+        self.ctx.reportBailStats();
         entry_census_mod.finish();
         if (self.watchdog) |t| t.detach();
         if (self.dbg != null) self.dbg.?.deinit();
@@ -1705,6 +1752,7 @@ fn handleRun(gpa: std.mem.Allocator, args: []const []const u8) u8 {
         return 1;
     };
 
+    settleBailStats(&exec, err_writer) catch return 1;
     const ec = ExecutionContext.init(gpa, &global, &exec, err_writer) catch return 1;
     defer ec.deinit();
 
@@ -1780,6 +1828,11 @@ fn handleCheck(gpa: std.mem.Allocator, args: []const []const u8) u8 {
         err_writer.flush() catch {};
         return 1;
     }
+    if (exec.bail_stats != null) {
+        err_writer.writeAll("Error: 'check' does not accept --bail-stats\n") catch {};
+        err_writer.flush() catch {};
+        return 1;
+    }
 
     const path = file_path orelse {
         err_writer.writeAll("Usage: 1z check [options] <file>\n") catch {};
@@ -1846,6 +1899,7 @@ fn handleRepl(gpa: std.mem.Allocator, args: []const []const u8) u8 {
         return 1;
     }
 
+    settleBailStats(&exec, err_writer) catch return 1;
     const ec = ExecutionContext.init(gpa, &global, &exec, err_writer) catch return 1;
     defer ec.deinit();
 
@@ -1904,6 +1958,7 @@ fn handleEval(gpa: std.mem.Allocator, args: []const []const u8) u8 {
         return 1;
     };
 
+    settleBailStats(&exec, err_writer) catch return 2;
     const ec = ExecutionContext.init(gpa, &global, &exec, err_writer) catch return 2;
     defer ec.deinit();
 
@@ -2100,6 +2155,7 @@ fn handleTest(gpa: std.mem.Allocator, args: []const []const u8) u8 {
         return 1;
     };
 
+    settleBailStats(&exec, err_writer) catch return 2;
     const ec = ExecutionContext.init(gpa, &global, &exec, err_writer) catch return 2;
     defer ec.deinit();
 
@@ -5732,6 +5788,102 @@ test "resolveJitdumpDir: compilation off prints a note and opens nothing" {
         "Note: the JIT symbol map requires --compile=eager or --compile=hybrid (or ONEZ_COMPILE); no jitdump file will be written.\n",
         w.buffered(),
     );
+}
+
+test "parseExecutionFlag: --bail-stats is a boolean" {
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+
+    {
+        var state = ExecutionFlags{};
+        try std.testing.expectEqual(FlagParseResult.consumed, try parseExecutionFlag("--bail-stats", &state, &w));
+        try std.testing.expectEqual(@as(?bool, true), state.bail_stats);
+    }
+    {
+        var state = ExecutionFlags{};
+        try std.testing.expectEqual(FlagParseResult.consumed, try parseExecutionFlag("--bail-stats=true", &state, &w));
+        try std.testing.expectEqual(@as(?bool, true), state.bail_stats);
+    }
+    {
+        var state = ExecutionFlags{};
+        try std.testing.expectEqual(FlagParseResult.consumed, try parseExecutionFlag("--bail-stats=false", &state, &w));
+        try std.testing.expectEqual(@as(?bool, false), state.bail_stats);
+    }
+    {
+        var state = ExecutionFlags{};
+        try std.testing.expectError(error.InvalidFlagValue, parseExecutionFlag("--bail-stats=maybe", &state, &w));
+        try std.testing.expectEqual(@as(?bool, null), state.bail_stats);
+        try std.testing.expectEqualStrings("Error: invalid value for --bail-stats: 'maybe' (expected true or false)\n", w.buffered());
+    }
+}
+
+test "resolveBailStats: the flag overrides the environment in both directions" {
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+
+    const unset = ExecutionFlags{};
+    try std.testing.expect(!try resolveBailStats(&unset, null, &w));
+    try std.testing.expect(!try resolveBailStats(&unset, "", &w));
+    try std.testing.expect(try resolveBailStats(&unset, "1", &w));
+    try std.testing.expect(!try resolveBailStats(&unset, "0", &w));
+
+    const on = ExecutionFlags{ .bail_stats = true };
+    try std.testing.expect(try resolveBailStats(&on, null, &w));
+    try std.testing.expect(try resolveBailStats(&on, "0", &w));
+
+    const off = ExecutionFlags{ .bail_stats = false };
+    try std.testing.expect(!try resolveBailStats(&off, "1", &w));
+    try std.testing.expectEqualStrings("", w.buffered());
+}
+
+test "resolveBailStats: an unrecognized variable value is an error and the flag still wins" {
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+
+    const unset = ExecutionFlags{};
+    try std.testing.expectError(error.InvalidFlagValue, resolveBailStats(&unset, "yes", &w));
+    try std.testing.expectEqualStrings("Error: invalid value for ONEZ_BAIL_STATS: 'yes' (expected 1 or 0)\n", w.buffered());
+
+    const off = ExecutionFlags{ .bail_stats = false };
+    try std.testing.expect(!try resolveBailStats(&off, "yes", &w));
+}
+
+test "ExecutionContext.init turns bail stats on for the root context" {
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+
+    var global = GlobalFlags{};
+    defer global.deinit(std.testing.allocator);
+    var exec = ExecutionFlags{ .bail_stats = true };
+
+    const ec = try ExecutionContext.init(std.testing.allocator, &global, &exec, &w);
+    defer ec.deinit();
+
+    try std.testing.expect(ec.ctx.bail_stats != null);
+    try std.testing.expect(ec.ctx.bail_stats_sink != null);
+
+    // Teardown prints the report whenever a sink exists. Take the sink off the context and free
+    // it here so the unit run stays quiet.
+    const sink = ec.ctx.bail_stats_sink.?;
+    ec.ctx.bail_stats_sink = null;
+    ec.ctx.bail_stats_sink_owned = false;
+    sink.deinit();
+    ec.allocator.destroy(sink);
+}
+
+test "ExecutionContext.init leaves bail stats off unless the flags turned them on" {
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+
+    var global = GlobalFlags{};
+    defer global.deinit(std.testing.allocator);
+    var exec = ExecutionFlags{};
+
+    const ec = try ExecutionContext.init(std.testing.allocator, &global, &exec, &w);
+    defer ec.deinit();
+
+    try std.testing.expect(ec.ctx.bail_stats == null);
+    try std.testing.expect(ec.ctx.bail_stats_sink == null);
 }
 
 test "parseExecutionFlag: --dump-jit-word filter" {

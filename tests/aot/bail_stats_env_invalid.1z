@@ -1,0 +1,2 @@
+\ An ONEZ_BAIL_STATS value other than 1 or 0 fails the run before any code runs.
+"never printed" print-line

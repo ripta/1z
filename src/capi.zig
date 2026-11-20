@@ -34,7 +34,6 @@ const HostCallbackFn = dictionary_mod.HostCallbackFn;
 const jit_dispatch_mod = @import("jit_dispatch.zig");
 
 const helpers = @import("primitives/helpers.zig");
-const bail_stats_mod = @import("bail_stats.zig");
 const StackEffect = @import("stack_effect.zig").StackEffect;
 
 const dispatch_mod = @import("dispatch.zig");
@@ -431,10 +430,10 @@ export fn onez_register_base_scope(
 }
 
 export fn onez_deinit(ptr: ?*anyopaque) void {
-    bail_stats_mod.deinitGlobal();
-
     const handle = castHandle(ptr) orelse return;
     const allocator = handle.allocator;
+
+    handle.ctx.reportBailStats();
 
     clearLastError(handle);
     clearDiagnostics(handle);
@@ -1839,6 +1838,19 @@ export fn onez_set_static_libs(ptr: ?*anyopaque, names: [*]const [*:0]const u8, 
 export fn onez_set_interpreter_fallback(ptr: ?*anyopaque, allowed: bool) c_int {
     const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
     handle.ctx.allow_interpreted_fallback = allowed;
+    return ONEZ_OK;
+}
+
+/// Count calls from compiled code back into the interpreter, and print the report to stderr when
+/// the runtime is torn down.
+///
+/// The C API reads no environment variable. The generated AOT `main` reads `ONEZ_BAIL_STATS` and
+/// calls this. Call it before any code runs, since counting starts here.
+export fn onez_set_bail_stats(ptr: ?*anyopaque, enabled: bool) c_int {
+    const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
+    if (!enabled) return ONEZ_OK;
+
+    handle.ctx.enableBailStats() catch return ONEZ_ERR_ALLOC;
     return ONEZ_OK;
 }
 

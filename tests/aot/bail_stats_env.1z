@@ -1,0 +1,3 @@
+\ ONEZ_BAIL_STATS=1 turns bail stats on in an AOT binary. The binary reads no flags, so the variable
+\ is its only switch. The program calls only compiled words, so the report is all zeros.
+"counted" print-line

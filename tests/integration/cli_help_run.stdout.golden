@@ -38,3 +38,4 @@ Execution options:
   --profile                 Collect per-word wall-time samples
   --profile-top=N           Limit the profile table to N rows (default 20)
   --profile-out=FILE        Write a gzipped pprof profile to FILE (implies --profile)
+  --bail-stats[=false]      Count calls from compiled code back into the interpreter, and print them at exit

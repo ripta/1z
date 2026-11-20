@@ -14,7 +14,6 @@ pub fn build(b: *std.Build) void {
     const test_threads = b.option([]const u8, "test-threads", "Default --threads=<value> for integration tests; overridable per-test via .flags") orelse "1";
     const verbose_test_reporting = envFlagIsSet(b, "VERBOSE");
     const slow_test_threshold_ms: u64 = 1000;
-    const bail_stats = b.option(bool, "bail-stats", "Enable bail frequency instrumentation (writes stats to stderr on exit)") orelse false;
     const entry_census = b.option(bool, "entry-census", "Record the live interpreted body entries at the deepest native stack point (writes them to stderr on exit)") orelse false;
     const embed_stdlib = b.option(bool, "embed-stdlib", "Embed lib/ stdlib source as a fallback module backing store") orelse false;
     const freestanding_heap_mib = b.option(u32, "freestanding-heap-mib", "Static-region size for the bare-metal freestanding allocator in MiB (wasm targets use a real growable allocator instead)") orelse 16;
@@ -26,7 +25,6 @@ pub fn build(b: *std.Build) void {
     options.addOption(u32, "test_case_timeout_secs", test_case_timeout_secs);
     options.addOption(bool, "verbose_test_reporting", verbose_test_reporting);
     options.addOption(u64, "slow_test_threshold_ms", slow_test_threshold_ms);
-    options.addOption(bool, "bail_stats", bail_stats);
     options.addOption(bool, "entry_census", entry_census);
     options.addOption(bool, "embed_stdlib", embed_stdlib);
     options.addOption(u32, "freestanding_heap_mib", freestanding_heap_mib);

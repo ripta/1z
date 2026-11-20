@@ -109,6 +109,38 @@ per-call timestamps add overhead. To sample code that runs under
 `--jitdump-dir=DIR`. That flag writes a symbol map so `samply` and `perf` name
 the compiled words. See [Sampled Profiles of JIT-Compiled Code](jit-symbols.md).
 
+## Counting Callbacks Into the Interpreter
+
+Compiled code calls back into the interpreter for words it cannot compile, and
+compiled bodies sometimes bail and rerun in the interpreter. Bail stats count
+both. Turn them on with `--bail-stats`, or with `ONEZ_BAIL_STATS=1`. The flag
+overrides the variable in both directions, so `--bail-stats=false` turns stats
+off when the variable is set. The variable takes `1` or `0`.
+
+```sh
+1z run --compile=hybrid --bail-stats program.1z
+ONEZ_BAIL_STATS=1 ./program
+```
+
+The report goes to stderr when the program ends. It gives the total callbacks
+and bails, plus a count per word for compiled word bodies that bailed. A
+spawned task counts into its own counters, and they are merged into the report
+when the task is reaped. A program that ends with `sys-exit` reports too.
+When `sys-exit` runs inside a task, the report covers the tasks that the calling
+worker still tracks. Tasks running on other workers are left out, because their
+counters are written without a lock. A lock on every callback would distort the
+measurement. Only the commands that run a program read the variable and the
+flag: `run`, `eval`, `repl`, and `test`. `check` rejects the flag, and the other
+commands ignore the variable.
+
+An AOT binary takes no flags, so `ONEZ_BAIL_STATS=1` is its only switch.
+Freestanding AOT builds have no environment and no stderr, so they have no bail
+stats. The C API reads no environment variable. An embedder turns stats on with
+`onez_set_bail_stats`, and the report prints when `onez_deinit` runs.
+
+`make bail-stats FILE=program.1z` AOT-compiles the file and runs it with stats
+on. `make bail-stats-hybrid FILE=program.1z` runs it under `--compile=hybrid`.
+
 ## Profiling AOT Binaries
 
 `1z build` produces a native executable with no built-in pprof emitter. Profile

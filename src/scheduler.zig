@@ -17,6 +17,8 @@ const memory_limit = @import("memory_limit.zig");
 const value_mod = @import("value.zig");
 const container_backing = @import("container_backing.zig");
 const profile = @import("profile.zig");
+const bail_stats_mod = @import("bail_stats.zig");
+const lock_order = @import("lock_order.zig");
 const ProfileStats = profile.ProfileStats;
 const portable_atomic = @import("portable_atomic.zig");
 
@@ -263,6 +265,9 @@ pub const Scheduler = struct {
     /// buffer. Null on standalone schedulers and when `--profile` is off; those
     /// drained buffers are freed instead of merged.
     profile_sink: ?*ProfileStats = null,
+    /// Where a reaped task's bail counters drain to. Null on standalone schedulers and when bail
+    /// stats are off. The sink locks, because every worker drains into the one collection.
+    bail_stats_sink: ?*bail_stats_mod.Sink = null,
     /// Owning worker's id, captured into each drained buffer's label. Zero on
     /// the primary worker and on standalone schedulers.
     worker_id: usize = 0,
@@ -415,6 +420,7 @@ pub const Scheduler = struct {
     /// for tracked tasks at `deinit`.
     fn reapTask(self: *Scheduler, task: *Task) void {
         self.drainTaskProfile(task);
+        self.drainTaskBailStats(task);
         task_mod.coroDestroy(task);
         task_mod.releaseTaskResult(task);
         task.callable.release();
@@ -473,6 +479,31 @@ pub const Scheduler = struct {
         self.drained_task_profiles.append(self.allocator, drained) catch {
             drained.deinit(self.allocator);
         };
+    }
+
+    /// Move a task's bail counters into the shared sink before its Context is freed.
+    ///
+    /// The counters hold their own copies of word names, and the sink copies them again onto its
+    /// own allocator, so nothing outlives the Context by borrowing from it. A no-op when bail
+    /// stats are off.
+    fn drainTaskBailStats(self: *Scheduler, task: *Task) void {
+        const sink = self.bail_stats_sink orelse return;
+        if (!task.ctx.bail_stats_owned) return;
+        const src = task.ctx.bail_stats orelse return;
+
+        sink.absorb(src);
+    }
+
+    /// Drain the counters of every task this scheduler still tracks, finished or not.
+    ///
+    /// Runs on the scheduler's own worker. Its tasks are suspended or finished whenever this runs,
+    /// so their counters are not written concurrently. Draining empties the counters, so a later
+    /// reap counts nothing twice.
+    pub fn drainLiveBailStats(self: *Scheduler) void {
+        self.all_tasks_mu.lock();
+        defer self.all_tasks_mu.unlock();
+
+        for (self.all_tasks.items) |task| self.drainTaskBailStats(task);
     }
 
     /// Remove a completed task from `finished_tasks` before it's reaped early at scope exit.
@@ -1939,6 +1970,109 @@ test "drainTaskProfile copies samples into the worker collection with labels" {
         "spawned-word",
         sink.task_profiles.items[0].samples.items[0].name,
     );
+}
+
+test "drainTaskBailStats copies counters into the sink and survives the task Context" {
+    const alloc = std.testing.allocator;
+    const Context = @import("context.zig").Context;
+
+    var tracker = lock_order.LockOrderTracker{};
+    var sink = bail_stats_mod.Sink.init(alloc, &tracker);
+    defer sink.deinit();
+
+    var sched = try Scheduler.init(alloc);
+    defer sched.deinit();
+    sched.bail_stats_sink = &sink;
+
+    var ctx = Context.init(alloc);
+    const counters = try alloc.create(bail_stats_mod.BailStats);
+    counters.* = bail_stats_mod.BailStats.init(alloc);
+    ctx.bail_stats = counters;
+    ctx.bail_stats_owned = true;
+
+    const name = try alloc.dupe(u8, "task-word");
+    counters.recordBail(name);
+    counters.recordBail(name);
+    counters.recordInterpretedCall();
+    counters.recordQuotationBail();
+
+    var task: Task = .{
+        .id = 3,
+        .name = null,
+        .status = std.atomic.Value(TaskStatus).init(.completed),
+        .ctx = &ctx,
+        .scope = undefined,
+        .callable = undefined,
+    };
+
+    sched.drainTaskBailStats(&task);
+
+    // The bytes behind the word's name go away with the task, as they do when a task is reaped.
+    @memset(name, 'x');
+    alloc.free(name);
+    ctx.deinit();
+
+    try std.testing.expectEqual(@as(u64, 2), sink.stats.word_bails.get("task-word").?);
+    try std.testing.expectEqual(@as(u64, 1), sink.stats.interpreted_calls);
+    try std.testing.expectEqual(@as(u64, 1), sink.stats.quotation_bails);
+}
+
+test "drainLiveBailStats drains unreaped tasks once" {
+    const alloc = std.testing.allocator;
+    const Context = @import("context.zig").Context;
+
+    var tracker = lock_order.LockOrderTracker{};
+    var sink = bail_stats_mod.Sink.init(alloc, &tracker);
+    defer sink.deinit();
+
+    var sched = try Scheduler.init(alloc);
+    defer sched.deinit();
+    sched.bail_stats_sink = &sink;
+
+    var ctx = Context.init(alloc);
+    defer ctx.deinit();
+    try ctx.enableBailStats();
+    ctx.bail_stats.?.recordBail("live-word");
+
+    var task: Task = .{
+        .id = 4,
+        .name = null,
+        .status = std.atomic.Value(TaskStatus).init(.running),
+        .ctx = &ctx,
+        .scope = undefined,
+        .callable = undefined,
+    };
+    try sched.all_tasks.append(alloc, &task);
+
+    sched.drainLiveBailStats();
+    try std.testing.expectEqual(@as(u64, 1), sink.stats.word_bails.get("live-word").?);
+    try std.testing.expect(ctx.bail_stats.?.isEmpty());
+
+    sched.drainTaskBailStats(&task);
+    sched.drainLiveBailStats();
+    try std.testing.expectEqual(@as(u64, 1), sink.stats.word_bails.get("live-word").?);
+}
+
+test "drainTaskBailStats is a no-op when bail stats are off" {
+    const alloc = std.testing.allocator;
+    const Context = @import("context.zig").Context;
+
+    var sched = try Scheduler.init(alloc);
+    defer sched.deinit();
+
+    var ctx = Context.init(alloc);
+    defer ctx.deinit();
+
+    var task: Task = .{
+        .id = 5,
+        .name = null,
+        .status = std.atomic.Value(TaskStatus).init(.completed),
+        .ctx = &ctx,
+        .scope = undefined,
+        .callable = undefined,
+    };
+
+    sched.drainTaskBailStats(&task);
 }
 
 test "Scheduler.deinit frees drained task profiles when no sink is set" {
