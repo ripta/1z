@@ -10,9 +10,9 @@ const InlineRegionTable = @import("inline_region_table.zig").InlineRegionTable;
 const InlineExpansionCache = @import("inline_expansion_cache.zig").InlineExpansionCache;
 const arena_origin = @import("arena_origin.zig");
 
-/// The seven stores keyed by the address of a parsed body, as one layer.
+/// The eight stores keyed by the address of a parsed body, as one layer.
 ///
-/// Six of the stores are write-once and lock-free to read. The seventh, the inline expansion
+/// Seven of the stores are write-once and lock-free to read. The eighth, the inline expansion
 /// cache, is read and written under the shared write lock, and holds several entries for a key. See
 /// its own doc. In every store an entry is never changed or removed, so a key must outlive the
 /// layer that holds it. The root's layer lives for the process. A context that owns its loads
