@@ -442,6 +442,7 @@ pub const Scheduler = struct {
     fn drainTaskProfile(self: *Scheduler, task: *Task) void {
         if (!task.ctx.profile_owned) return;
         const src = task.ctx.profile orelse return;
+        src.assertBalanced();
         if (src.samples.items.len == 0) return;
 
         var drained: profile.TaskProfile = .{
@@ -1904,7 +1905,7 @@ test "drainTaskProfile copies samples into the worker collection with labels" {
     pstats.* = .{};
     ctx.profile = pstats;
     ctx.profile_owned = true;
-    pstats.recordWordStart(alloc);
+    pstats.recordWordStart(alloc, "spawned-word");
     pstats.recordWordEnd(alloc, "spawned-word");
 
     var task: Task = .{
@@ -1951,7 +1952,7 @@ test "Scheduler.deinit frees drained task profiles when no sink is set" {
     pstats.* = .{};
     ctx.profile = pstats;
     ctx.profile_owned = true;
-    pstats.recordWordStart(alloc);
+    pstats.recordWordStart(alloc, "detached-word");
     pstats.recordWordEnd(alloc, "detached-word");
 
     var task: Task = .{

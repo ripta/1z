@@ -1,8 +1,8 @@
 === tokenizer per-token marginal cost (1x vs 8x chunk) ===
 tokens: small=58  large=464  delta=406
 
-total_instructions  small=40128  large=320317  per-token=690
-call_word  small=26642  large=212688  per-token=458
-push_literal  small=13486  large=107629  per-token=231
-total_allocations  small=25484  large=203389  per-token=438
-total_bytes  small=82694408  large=657493024  per-token=1415760
+total_instructions  small=41580  large=331919  per-token=715
+call_word  small=27656  large=220786  per-token=475
+push_literal  small=13924  large=111133  per-token=239
+total_allocations  small=5746  large=45699  per-token=98
+total_bytes  small=46427000  large=369707640  per-token=796257

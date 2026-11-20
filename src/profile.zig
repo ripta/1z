@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const BenchmarkStats = @import("benchmark.zig").BenchmarkStats;
 const pprof = @import("pprof.zig");
 const scheduler_mod = @import("scheduler.zig");
@@ -54,32 +55,83 @@ pub const WordAggregate = struct {
 /// Per-context profile state. Holds raw begin/end timestamp pairs for every
 /// word dispatch when `--profile` is set.
 pub const ProfileStats = struct {
+    /// A start waiting for its end. The word's name rides along in Debug builds only, so the pop
+    /// can check that the end belongs to the same word.
+    const PendingStart = struct {
+        start_ns: i128,
+        name: if (builtin.mode == .Debug) []const u8 else void,
+    };
+
     samples: std.ArrayListUnmanaged(ProfileSample) = .{},
-    pending_starts: std.ArrayListUnmanaged(i128) = .{},
+    pending_starts: std.ArrayListUnmanaged(PendingStart) = .{},
+    /// Starts not yet ended, whether or not each one was stored. The stored length equals this
+    /// depth until a start fails to store, and trails it from then until that start's end.
+    logical_depth: usize = 0,
     /// Buffers drained from reaped task Contexts, one per task, kept separable so
     /// each is aggregated within its own timeline. Only the main context's buffer
     /// accumulates these; task buffers leave it empty.
     task_profiles: std.ArrayListUnmanaged(TaskProfile) = .{},
 
     /// Push a start timestamp onto the pending stack. Called from the
-    /// `call_word` instrumentation point in `executeInstructions`.
-    pub fn recordWordStart(self: *ProfileStats, alloc: std.mem.Allocator) void {
+    /// `call_word` instrumentation point in `executeInstructions` and from the
+    /// compiled-code callback helpers.
+    ///
+    /// The logical depth moves on every start. A start is stored only when every shallower start
+    /// was stored, so the stored length stays a prefix of the logical stack. Storing an inner
+    /// start after a dropped outer one would let the outer end pop the inner start.
+    pub fn recordWordStart(self: *ProfileStats, alloc: std.mem.Allocator, name: []const u8) void {
         const now = scheduler_mod.elapsedTimerNowNs();
-        self.pending_starts.append(alloc, now) catch {};
+        self.logical_depth += 1;
+        if (self.pending_starts.items.len + 1 != self.logical_depth) return;
+
+        self.pending_starts.append(alloc, .{
+            .start_ns = now,
+            .name = if (builtin.mode == .Debug) name else {},
+        }) catch {};
     }
 
     /// Pop the matching start and emit a completed sample. Called from
     /// `wordSuccessCleanup`, `wordErrorCleanup`, and the JIT/tail-call
     /// completion paths in `executeInstructions`.
+    ///
+    /// An end pops only when its own start was stored. Every end has a start, so an end at
+    /// depth zero is a pairing bug and trips a Debug assertion.
     pub fn recordWordEnd(self: *ProfileStats, alloc: std.mem.Allocator, name: []const u8) void {
-        if (self.pending_starts.items.len == 0) return;
-        const start_ns = self.pending_starts.pop() orelse return;
+        if (self.logical_depth == 0) {
+            if (builtin.mode == .Debug) std.debug.panic("profile end for '{s}' has no start", .{name});
+            return;
+        }
+
+        const own_depth = self.logical_depth;
+        self.logical_depth -= 1;
+        if (self.pending_starts.items.len != own_depth) return;
+
+        const start = self.pending_starts.pop().?;
+        if (builtin.mode == .Debug) {
+            if (!std.mem.eql(u8, start.name, name)) {
+                std.debug.panic("profile end for '{s}' popped the start of '{s}'", .{ name, start.name });
+            }
+        }
+
         const end_ns = scheduler_mod.elapsedTimerNowNs();
         self.samples.append(alloc, .{
             .name = name,
-            .start_ns = start_ns,
+            .start_ns = start.start_ns,
             .end_ns = end_ns,
         }) catch {};
+    }
+
+    /// Debug-only check that no start is left pending. Run when top-level execution exits and
+    /// when a task is reaped.
+    pub fn assertBalanced(self: *const ProfileStats) void {
+        if (builtin.mode != .Debug) return;
+        if (self.logical_depth == 0) return;
+
+        const top = if (self.pending_starts.items.len > 0)
+            self.pending_starts.items[self.pending_starts.items.len - 1].name
+        else
+            "<dropped>";
+        std.debug.panic("profile has {d} unended start(s) at exit, innermost stored '{s}'", .{ self.logical_depth, top });
     }
 
     pub fn deinit(self: *ProfileStats, alloc: std.mem.Allocator) void {
@@ -452,11 +504,12 @@ test "recordWordStart and recordWordEnd produce one paired sample" {
     var stats: ProfileStats = .{};
     defer stats.deinit(alloc);
 
-    stats.recordWordStart(alloc);
+    stats.recordWordStart(alloc, "+");
     stats.recordWordEnd(alloc, "+");
 
     try std.testing.expectEqual(@as(usize, 1), stats.samples.items.len);
     try std.testing.expectEqual(@as(usize, 0), stats.pending_starts.items.len);
+    try std.testing.expectEqual(@as(usize, 0), stats.logical_depth);
     try std.testing.expectEqualStrings("+", stats.samples.items[0].name);
     try std.testing.expect(stats.samples.items[0].end_ns >= stats.samples.items[0].start_ns);
 }
@@ -466,8 +519,8 @@ test "nested word dispatches produce stacked samples in close-order" {
     var stats: ProfileStats = .{};
     defer stats.deinit(alloc);
 
-    stats.recordWordStart(alloc); // outer
-    stats.recordWordStart(alloc); // inner
+    stats.recordWordStart(alloc, "outer");
+    stats.recordWordStart(alloc, "inner");
     stats.recordWordEnd(alloc, "inner");
     stats.recordWordEnd(alloc, "outer");
 
@@ -478,14 +531,76 @@ test "nested word dispatches produce stacked samples in close-order" {
     try std.testing.expect(stats.samples.items[1].end_ns >= stats.samples.items[0].end_ns);
 }
 
-test "recordWordEnd without a matching start is a no-op" {
+test "a dropped outer start keeps an inner start from pairing with the outer end" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const alloc = failing.allocator();
+    var stats: ProfileStats = .{};
+    defer stats.deinit(std.testing.allocator);
+
+    stats.recordWordStart(alloc, "outer");
+    try std.testing.expectEqual(@as(usize, 1), stats.logical_depth);
+    try std.testing.expectEqual(@as(usize, 0), stats.pending_starts.items.len);
+
+    // The allocator recovers, so the inner start could be stored. The gap rule drops it anyway.
+    failing.fail_index = std.math.maxInt(usize);
+    stats.recordWordStart(std.testing.allocator, "inner");
+    try std.testing.expectEqual(@as(usize, 2), stats.logical_depth);
+    try std.testing.expectEqual(@as(usize, 0), stats.pending_starts.items.len);
+
+    stats.recordWordEnd(std.testing.allocator, "inner");
+    stats.recordWordEnd(std.testing.allocator, "outer");
+    try std.testing.expectEqual(@as(usize, 0), stats.logical_depth);
+    try std.testing.expectEqual(@as(usize, 0), stats.samples.items.len);
+    stats.assertBalanced();
+
+    // A start at depth one after the gap closes stores again.
+    stats.recordWordStart(std.testing.allocator, "after");
+    stats.recordWordEnd(std.testing.allocator, "after");
+    try std.testing.expectEqual(@as(usize, 1), stats.samples.items.len);
+    try std.testing.expectEqualStrings("after", stats.samples.items[0].name);
+}
+
+test "a dropped inner start leaves the outer pair intact" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const alloc = failing.allocator();
+    var stats: ProfileStats = .{};
+    defer stats.deinit(std.testing.allocator);
+
+    // Room for exactly one start, so the outer start stores and the inner append must grow.
+    try stats.pending_starts.ensureTotalCapacityPrecise(std.testing.allocator, 1);
+
+    stats.recordWordStart(alloc, "outer");
+    try std.testing.expectEqual(@as(usize, 1), stats.pending_starts.items.len);
+
+    stats.recordWordStart(alloc, "inner");
+    try std.testing.expectEqual(@as(usize, 2), stats.logical_depth);
+    try std.testing.expectEqual(@as(usize, 1), stats.pending_starts.items.len);
+
+    failing.fail_index = std.math.maxInt(usize);
+    stats.recordWordEnd(alloc, "inner");
+    try std.testing.expectEqual(@as(usize, 1), stats.pending_starts.items.len);
+    try std.testing.expectEqual(@as(usize, 0), stats.samples.items.len);
+
+    stats.recordWordEnd(alloc, "outer");
+    try std.testing.expectEqual(@as(usize, 0), stats.logical_depth);
+    try std.testing.expectEqual(@as(usize, 1), stats.samples.items.len);
+    try std.testing.expectEqualStrings("outer", stats.samples.items[0].name);
+}
+
+test "balanced starts and ends satisfy the exit assertion" {
     const alloc = std.testing.allocator;
     var stats: ProfileStats = .{};
     defer stats.deinit(alloc);
 
-    stats.recordWordEnd(alloc, "orphan");
+    stats.assertBalanced();
 
-    try std.testing.expectEqual(@as(usize, 0), stats.samples.items.len);
+    stats.recordWordStart(alloc, "a");
+    stats.recordWordStart(alloc, "b");
+    try std.testing.expectEqual(@as(usize, 2), stats.logical_depth);
+    stats.recordWordEnd(alloc, "b");
+    stats.recordWordEnd(alloc, "a");
+
+    stats.assertBalanced();
 }
 
 // Helper for aggregation tests: append a synthetic sample directly.

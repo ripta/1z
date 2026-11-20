@@ -37,6 +37,7 @@ pub fn AotDirectWrapper(comptime func: NativeFn, comptime word_name: []const u8,
         fn call(ctx_raw: usize, src_ptr_raw: usize, src_len_raw: usize, line_raw: usize) callconv(.c) i32 {
             if (ctx_raw == 0) return 1;
             const ctx: *Context = @ptrFromInt(ctx_raw);
+            ctx.startWordProfile(word_name);
             ctx.pushCallFrame(word_name, ctx.traceFrameSource(src_ptr_raw, src_len_raw), line_raw, 0, null);
             func(ctx) catch |err| {
                 if (effect_str) |raw| {

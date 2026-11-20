@@ -1,0 +1,68 @@
+=== qualified calls pair, including one whose callee raises ===
+PASS: qualified --compile=off --profile
+PASS: calls of ppq-sine
+PASS: calls of math.sin
+PASS: qualified --compile=hybrid --profile
+PASS: calls of ppq-sine
+PASS: qualified --compile=eager --profile
+PASS: calls of ppq-sine
+PASS: qualified --compile=off --benchmark
+PASS: qualified --compile=eager --benchmark
+=== an unresolved word under recover pairs ===
+PASS: unknown_word --compile=off --profile
+PASS: calls of ppq-guard
+PASS: calls of ppq-no-such-word
+PASS: unknown_word --compile=hybrid --profile
+PASS: calls of ppq-guard
+PASS: unknown_word --compile=eager --profile
+PASS: calls of ppq-guard
+PASS: unknown_word --compile=off --benchmark
+PASS: unknown_word --compile=eager --benchmark
+=== tail calls pair once, whether they succeed or raise ===
+PASS: tail --compile=off --profile
+PASS: calls of ppq-top
+PASS: calls of ppq-mid
+PASS: calls of ppq-leaf
+PASS: calls of ppq-fail-top
+PASS: calls of ppq-fail
+PASS: tail --compile=hybrid --profile
+PASS: calls of ppq-top
+PASS: calls of ppq-fail-top
+PASS: tail --compile=eager --profile
+PASS: calls of ppq-top
+PASS: calls of ppq-fail-top
+PASS: tail --compile=off --benchmark
+PASS: tail --compile=eager --benchmark
+=== a signal handler's raise ends no sample the call never started ===
+PASS: signal --compile=off --profile
+PASS: calls of ppq-signal
+PASS: calls of ppq-after
+PASS: signal --compile=hybrid --profile
+PASS: calls of ppq-signal
+PASS: calls of ppq-after
+PASS: signal --compile=eager --profile
+PASS: calls of ppq-signal
+PASS: calls of ppq-after
+PASS: signal --compile=off --benchmark
+PASS: signal --compile=eager --benchmark
+=== compiled words that call back into natives pair ===
+PASS: callbacks --compile=off --profile
+PASS: calls of ppq-caller
+PASS: callbacks --compile=hybrid --profile
+PASS: calls of ppq-caller
+PASS: callbacks --compile=eager --profile
+PASS: calls of ppq-caller
+PASS: callbacks --compile=off --benchmark
+PASS: callbacks --compile=eager --benchmark
+=== a failed compiled entry check runs the interpreted body in place ===
+PASS: in_place --compile=off --profile
+PASS: calls of ppq-greet
+PASS: in_place --compile=eager --profile
+PASS: calls of ppq-greet
+PASS: in_place --compile=eager --benchmark
+=== a compiled tail call that declines its code is validated without ending its sample again ===
+PASS: tail_validate --compile=off --profile
+PASS: calls of ppq-inc
+PASS: tail_validate --compile=eager --profile
+PASS: calls of ppq-inc
+PASS: tail_validate --compile=eager --benchmark

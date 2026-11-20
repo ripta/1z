@@ -1,0 +1,22 @@
+\ Compiled words that call back into the interpreter and into natives, run under the compiled
+\ tiers. Each callee is one the caller cannot inline.
+
+use "strings" ;
+
+ppq-describe: ( n -- s ) [ >string "n=" swap #append ] ;
+ppq-join: ( -- s ) [ { "a" "b" "c" } "," #join ] ;
+ppq-sum-to: stack-recursive ( n -- s ) [
+  dup 0 = [ ] [ dup 1 - ppq-sum-to + ] if
+] ;
+ppq-guarded: ( -- n ) [ [ 1 0 / ] [ drop 7 ] recover ] ;
+
+ppq-caller: ( n -- s ) [
+  ppq-sum-to
+  ppq-describe
+  ppq-join #append
+  ppq-guarded >string #append
+] ;
+
+3 ppq-caller drop
+4 ppq-caller drop
+5 ppq-caller drop

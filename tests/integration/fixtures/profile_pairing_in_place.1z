@@ -1,0 +1,16 @@
+\ A compiled word whose entry check misses on an input its body relies on, once `type-check` is
+\ relaxed. The call then runs the word's interpreted body in place of its compiled one.
+
+ppq-greet: ( s: string -- t ) [
+  held: swap ;
+  held held #append
+] ;
+
+"a" ppq-greet drop
+"b" ppq-greet drop
+"c" ppq-greet drop
+
+pragma{ type-check: "off" }
+
+[ "q" ] ppq-greet drop
+[ "r" ] ppq-greet drop

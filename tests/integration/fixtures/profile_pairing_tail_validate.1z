@@ -1,0 +1,8 @@
+\ A compiled word that bails loses its compiled code. A later tail call to it declines the compiled
+\ run, and the validation that follows rejects the call's mistyped input.
+
+ppq-inc: ( n: fixnum -- n ) [ 1 + ] ;
+
+[ ppq-inc ] [ drop ] recover
+[ "s" ppq-inc ] [ drop ] recover
+[ "t" ppq-inc ] [ drop ] recover

@@ -1497,6 +1497,7 @@ const ExecutionContext = struct {
 
     fn finalizeBenchmark(self: *ExecutionContext, exec: *const ExecutionFlags) void {
         if (!self.bench_enabled) return;
+        self.bench_stats.assertProfileBalanced();
         self.bench_stats.collectVariantHistogram(self.allocator, self.ctx.stack.items.items) catch {};
         // Snapshot while ctx.stack is still alive, so the live count reflects
         // backings still referenced at program end.
@@ -1525,12 +1526,13 @@ const ExecutionContext = struct {
 
     fn finalizeProfile(self: *ExecutionContext) void {
         if (!self.profile_enabled) return;
+        self.profile_stats.assertBalanced();
         if (!self.profile_stats.hasSamples()) return;
 
-        var buf: [8192]u8 = undefined;
-        var stream = std.io.fixedBufferStream(&buf);
-        self.profile_stats.formatHuman(self.gpa, stream.writer(), self.profile_top) catch {};
-        const data = stream.getWritten();
+        var out: std.ArrayListUnmanaged(u8) = .{};
+        defer out.deinit(self.gpa);
+        self.profile_stats.formatHuman(self.gpa, out.writer(self.gpa), self.profile_top) catch {};
+        const data = out.items;
         var written: usize = 0;
         while (written < data.len) {
             written += std.posix.write(std.posix.STDOUT_FILENO, data[written..]) catch break;
