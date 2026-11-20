@@ -6,7 +6,7 @@
 \ aborts the child run, which fails the exit-code check here. Each --profile case also reads the call
 \ count of words the fixture calls, which a mispaired end changes. Timing columns are never compared.
 \
-\ This runs about 30 Debug child processes because the pop and exit assertions only fire in a real
+\ This runs 33 Debug child processes because the pop and exit assertions only fire in a real
 \ run. Unit tests already cover the gap rule, so no case here repeats it.
 \
 \ The interpreter path arrives as the sole command-line argument via the harness @self-exe directive.
@@ -113,11 +113,47 @@ use "testing" ;
 
 "compiled words that call back into natives pair" test-section
 
-"callbacks" "--compile=off" { { "ppq-caller" "3" } } (profile-case)
 "callbacks" "--compile=hybrid" { { "ppq-caller" "3" } } (profile-case)
-"callbacks" "--compile=eager" { { "ppq-caller" "3" } } (profile-case)
 "callbacks" "--compile=off" (benchmark-case)
 "callbacks" "--compile=eager" (benchmark-case)
+
+\ The word counts and the footer of one --profile run under each compile mode: off first, eager second.
+(profile-pair): ( stem -- off eager ) [
+  dup "--compile=off" "--profile" (run-child)
+  swap "--compile=eager" "--profile" (run-child)
+] ;
+
+\ A native the interpreter times must have the same call count when compiled code calls it.
+(native-case): ( off eager name -- ) [
+  3 array-n
+  dup 0 #nth over 2 #nth (calls-of)
+  dup "-" = f "the interpreted run has a row" assert=
+  over 1 #nth 2 pick-n 2 #nth (calls-of)
+  2 pick-n 2 #nth "native calls of " swap #append
+  assert=
+  drop
+] ;
+
+(has-line?): ( text prefix -- bool ) [
+  [ #starts-with? ] curry
+  swap "\n" split swap #filter #collect #len 0 >
+] ;
+
+"natives called from compiled code get rows, and the footer says compiled code ran" test-section
+
+"callbacks" (profile-pair)
+dup { { "ppq-caller" "3" } } (check-rows)
+over { { "ppq-caller" "3" } } (check-rows)
+2dup ">string" (native-case)
+2dup "#append" (native-case)
+"Note: compiled code ran" (has-line?) "eager run prints the footer" assert-true
+"Note: compiled code ran" (has-line?) "interpreter-only run prints no footer" assert-false
+
+"a native that raises under compiled code closes its own sample" test-section
+
+"native_error" (profile-pair)
+2dup "#nth" (native-case)
+2drop
 
 "a failed compiled entry check runs the interpreted body in place" test-section
 

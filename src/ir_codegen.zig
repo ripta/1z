@@ -18742,8 +18742,8 @@ export fn jitNativeCall(ctx_raw: usize, fn_ptr_raw: usize) callconv(.c) i32 {
     return 0;
 }
 
-/// `jitNativeCall` and `jitPicNativeCall` with a count, for JIT code compiled while bail stats were
-/// on.
+/// `jitNativeCall` and `jitPicNativeCall` with a count and a profile sample, for JIT code compiled
+/// while bail stats or `--profile` were on.
 ///
 /// The compiled caller bakes the address of its identity cell and the native's name, so the count
 /// needs no table lookup. `is_pic_raw` is nonzero at a polymorphic-cache hit, which keeps its trace event.
@@ -18761,6 +18761,15 @@ export fn jitCountedNativeCall(ctx_raw: usize, fn_ptr_raw: usize, name_ptr_raw: 
 
     const saved_caller = ctx.enterCompiledCaller(.{ .cell = caller_raw });
     defer ctx.leaveCompiledCaller(saved_caller);
+
+    // The sample closes on the error return as well. The error cleanup of the word that called the
+    // native ends that word's own sample, never this one.
+    const sample_name: []const u8 = if (name_ptr_raw != 0 and name_len_raw > 0)
+        @as([*]const u8, @ptrFromInt(name_ptr_raw))[0..name_len_raw]
+    else
+        "<unknown>";
+    ctx.startProfileSample(sample_name);
+    defer ctx.endProfileSample(sample_name);
 
     if (is_pic_raw != 0) return jitPicNativeCall(ctx_raw, fn_ptr_raw, name_ptr_raw, name_len_raw);
     return jitNativeCall(ctx_raw, fn_ptr_raw);
@@ -20634,6 +20643,7 @@ pub fn executeCompiled(ctx: *Context, word_id: u32) ExecResult {
         .stack_limit = ctx.stack_limit,
     };
     const func: CompiledFn = @ptrCast(@alignCast(code_ptr));
+    if (ctx.profile) |p| p.compiled_code_ran = true;
     const status = runTrampolineHops(ctx, &jit_ctx, func(&jit_ctx), word_id) orelse {
         if (ctx.bail_stats) |b| b.recordBail(entryIdentity(entry));
         bailFromEntry(ctx, own_table, word_id, &operands, saved_sp);
@@ -21249,6 +21259,56 @@ test "jitCountedNativeCall: counts a plain call and a polymorphic-cache hit unde
 
     const counts = &ctx.bail_stats.?.calls[@intFromEnum(bail_stats_mod.CallKind.native_call)];
     try testing.expectEqual(@as(u64, 2), counts.get("mod/host\x00seven").?);
+}
+
+fn testNativeRaises(_: *Context) anyerror!void {
+    return error.UserThrown;
+}
+
+test "jitCountedNativeCall: a profiled call records one sample, whether the native returns or raises" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    var stats: @import("profile.zig").ProfileStats = .{};
+    defer stats.deinit(testing.allocator);
+    ctx.profile = &stats;
+
+    const name = "seven";
+    const raise_name = "boom";
+
+    for ([_]usize{ 0, 1 }) |is_pic| {
+        const rc = jitCountedNativeCall(@intFromPtr(&ctx), @intFromPtr(&testNativePushesSeven), @intFromPtr(name.ptr), name.len, 0, is_pic);
+        try testing.expectEqual(@as(i32, 0), rc);
+        try ctx.stack.popAndRelease();
+    }
+
+    const rc = jitCountedNativeCall(@intFromPtr(&ctx), @intFromPtr(&testNativeRaises), @intFromPtr(raise_name.ptr), raise_name.len, 0, 0);
+    try testing.expectEqual(@as(i32, 2), rc);
+    ctx.jit_pending_error = null;
+
+    try testing.expectEqual(@as(usize, 0), stats.logical_depth);
+    try testing.expectEqual(@as(usize, 3), stats.samples.items.len);
+    try testing.expectEqualStrings("seven", stats.samples.items[0].name);
+    try testing.expectEqualStrings("boom", stats.samples.items[2].name);
+}
+
+test "jitCountedNativeCall: the allocation profile of --benchmark is left alone" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.enableBailStats();
+
+    var bench: @import("benchmark.zig").BenchmarkStats = .{};
+    defer bench.deinit(testing.allocator);
+    ctx.benchmark = &bench;
+
+    const cell = try ctx.jit_dispatch.newIdentityCell("mod", "host");
+    const name = "seven";
+    const rc = jitCountedNativeCall(@intFromPtr(&ctx), @intFromPtr(&testNativePushesSeven), @intFromPtr(name.ptr), name.len, @intFromPtr(cell), 0);
+    try testing.expectEqual(@as(i32, 0), rc);
+    try ctx.stack.popAndRelease();
+
+    try testing.expectEqual(@as(usize, 0), bench.alloc_profile_logical_depth);
+    try testing.expectEqual(@as(usize, 0), bench.word_alloc_profiles.count());
 }
 
 test "a caller cell re-pointed at its module's qualified name is read at the next call" {

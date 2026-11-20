@@ -1038,7 +1038,7 @@ const execution_flags_help =
     \\  -b, --benchmark           Enable benchmarking
     \\  --benchmark=verbose       Benchmark with human-readable output
     \\  --benchmark=json          Benchmark with JSON output
-    \\  --profile                 Collect per-word wall-time samples
+    \\  --profile                 Collect per-word wall-time samples. A call from one compiled word to another is not timed
     \\  --profile-top=N           Limit the profile table to N rows (default 20)
     \\  --profile-out=FILE        Write a gzipped pprof profile to FILE (implies --profile)
     \\  --bail-stats[=false]      Count calls from compiled code back into the interpreter, and print them at exit

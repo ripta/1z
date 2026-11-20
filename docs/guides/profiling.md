@@ -103,11 +103,21 @@ zero-valued numeric label as unset, so the main context's `task=0` and
 
 ## Profiling JIT-Compiled Code
 
-`--profile` does not see a compiled word calling another compiled word, and its
-per-call timestamps add overhead. To sample code that runs under
-`--compile=hybrid` or `--compile=eager`, use an external sampler with
-`--jitdump-dir=DIR`. That flag writes a symbol map so `samply` and `perf` name
-the compiled words. See [Sampled Profiles of JIT-Compiled Code](jit-symbols.md).
+Under `--compile=hybrid` or `--compile=eager`, `--profile` gives a row to every
+word the interpreter runs. It also gives a row to every word that compiled code
+calls back into the interpreter for, and to every native that compiled code
+calls. It does not see a compiled word calling another compiled word. That time
+folds into the nearest timed ancestor.
+
+The table ends with a note that says so, and it prints only when compiled code
+ran. An interpreter-only run prints no note. The pprof file carries no note.
+
+Each callback and each native call from compiled code pays two timestamps while
+profiling. Code compiled with `--profile` off pays no timestamps. The timestamps
+add overhead and distort compiled time. To sample code without that cost, use an
+external sampler with `--jitdump-dir=DIR`. That flag writes a symbol map so
+`samply` and `perf` name the compiled words. See
+[Sampled Profiles of JIT-Compiled Code](jit-symbols.md).
 
 ## Counting Callbacks Into the Interpreter
 

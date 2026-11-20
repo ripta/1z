@@ -46,14 +46,26 @@ PASS: calls of ppq-after
 PASS: signal --compile=off --benchmark
 PASS: signal --compile=eager --benchmark
 === compiled words that call back into natives pair ===
-PASS: callbacks --compile=off --profile
-PASS: calls of ppq-caller
 PASS: callbacks --compile=hybrid --profile
-PASS: calls of ppq-caller
-PASS: callbacks --compile=eager --profile
 PASS: calls of ppq-caller
 PASS: callbacks --compile=off --benchmark
 PASS: callbacks --compile=eager --benchmark
+=== natives called from compiled code get rows, and the footer says compiled code ran ===
+PASS: callbacks --compile=off --profile
+PASS: callbacks --compile=eager --profile
+PASS: calls of ppq-caller
+PASS: calls of ppq-caller
+PASS: the interpreted run has a row
+PASS: native calls of >string
+PASS: the interpreted run has a row
+PASS: native calls of #append
+PASS: eager run prints the footer
+PASS: interpreter-only run prints no footer
+=== a native that raises under compiled code closes its own sample ===
+PASS: native_error --compile=off --profile
+PASS: native_error --compile=eager --profile
+PASS: the interpreted run has a row
+PASS: native calls of #nth
 === a failed compiled entry check runs the interpreted body in place ===
 PASS: in_place --compile=off --profile
 PASS: calls of ppq-greet
