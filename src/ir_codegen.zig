@@ -23,6 +23,7 @@ const dispatch_mod = @import("dispatch.zig");
 const builtin_override = @import("builtin_override.zig");
 
 const context_module = @import("context.zig");
+const bail_stats_mod = @import("bail_stats.zig");
 const Context = context_module.Context;
 
 const Callable = @import("callable.zig").Callable;
@@ -810,6 +811,9 @@ pub const CalleeResolution = struct {
     /// none. An ambiguous name resolves to nothing rather than to one module's word chosen at
     /// random, which drops the enclosing body from the compiled set.
     bare: ?*const BareIdentityMap = null,
+    /// The identity bail stats charge this body's callbacks to, when it is not the body's own name.
+    /// A quotation function is charged to the word it was written in.
+    caller_identity: ?[]const u8 = null,
 
     /// The identity `name` resolves to. Falls through to the bare name when neither map answers,
     /// which is correct for a module-less word: its identity is its name.
@@ -1784,15 +1788,15 @@ fn emitPerOperationFallback(
     // Call the polymorphic native: use jitNativeCall when a function pointer
     // is available (JIT mode), jitNativeWordCall with word_id otherwise (AOT).
     if (!state.aot_mode and resolved.native_fn_ptr != null) {
-        const fn_ptr_const = c.ir_const_addr(ctx, resolved.native_fn_ptr.?);
-        const call_result = c._ir_CALL_2(ctx, c.IR_I32, jitNativeCallFn(state), ctx_val, fn_ptr_const);
+        const call_result = emitJitNativeCall(state, ctx_val, resolved.native_fn_ptr.?, op_name, false);
         emitCallbackPostCheck(state, call_result, call_result, null, .{ .named = .{ .name = op_name, .line = line } });
     } else {
         const word_id_const = c.ir_const_addr(ctx, resolved.word_id);
         const src = emitTraceSourceArgs(state);
         const line_const = c.ir_const_addr(ctx, line);
         state.noteAotFallbackEmission(.per_op_native, op_name, resolved.word_id, line);
-        const call_result = c._ir_CALL_6(ctx, c.IR_I32, state.native_word_call_fn, ctx_val, word_id_const, src.ptr, src.len, line_const, c.ir_const_addr(ctx, 0));
+        var args = [_]c.ir_ref{ ctx_val, word_id_const, src.ptr, src.len, line_const, c.ir_const_addr(ctx, 0), callerIdentityArg(state) };
+        const call_result = c._ir_CALL_N(ctx, c.IR_I32, state.native_word_call_fn, args.len, &args);
         emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
     }
 
@@ -2828,6 +2832,11 @@ const CompileState = struct {
     pic_table: ?*pic_mod.PicTable = null,
     pic_dispatch_fn: c.ir_ref = c.IR_UNUSED,
     pic_native_call_fn: c.ir_ref = c.IR_UNUSED,
+    /// The cell holding the identity bail stats charge this JIT body's callbacks to, owned by the
+    /// dispatch table that holds the code. Non-null only when the body is compiled with counting on,
+    /// which also routes its native calls through `jitCountedNativeCall`.
+    jit_caller_identity: ?*const jit_dispatch_mod.IdentityCell = null,
+    counted_native_call_fn: c.ir_ref = c.IR_UNUSED,
     pic_match_fn: c.ir_ref = c.IR_UNUSED,
     pic_dispatch_unary_fn: c.ir_ref = c.IR_UNUSED,
     pic_match_unary_fn: c.ir_ref = c.IR_UNUSED,
@@ -5318,6 +5327,61 @@ fn jitNativeCallFn(state: *CompileState) c.ir_ref {
         state.native_call_fn = c.ir_const_addr(state.ctx, @intFromPtr(&jitNativeCall));
     }
     return state.native_call_fn;
+}
+
+/// The argument a fallback helper takes to name the compiled word that makes the call.
+///
+/// JIT code bakes the identity string its dispatch table owns, and passes zero when it was compiled
+/// with counting off. AOT code refers to a string literal of the program, named by the identity the
+/// freeze gave the word, or by the word a quotation function belongs to.
+fn callerIdentityArg(state: *CompileState) c.ir_ref {
+    if (!state.aot_mode) {
+        const cell = state.jit_caller_identity orelse return c.ir_const_addr(state.ctx, 0);
+        return c.ir_const_addr(state.ctx, @intFromPtr(cell));
+    }
+
+    const text = state.aot_callee_resolution.caller_identity orelse state.entry_name orelse return c.ir_const_addr(state.ctx, 0);
+    if (text.len == 0) return c.ir_const_addr(state.ctx, 0);
+
+    const lits = state.aot_string_literals orelse return c.ir_const_addr(state.ctx, 0);
+    const lit_id = lits.internEffect(text) orelse return c.ir_const_addr(state.ctx, 0);
+    return emitLiteralSymbolRef(state, lit_id);
+}
+
+/// Emit a call to a native through its baked function pointer, in JIT code.
+///
+/// Code compiled with counting on goes through `jitCountedNativeCall`, which names both ends of the
+/// call. Any other code gets the plain helper, so an ordinary run pays nothing.
+fn emitJitNativeCall(state: *CompileState, ctx_val: c.ir_ref, fn_ptr: usize, name: []const u8, is_pic: bool) c.ir_ref {
+    const ictx = state.ctx;
+    const fn_ptr_const = c.ir_const_addr(ictx, fn_ptr);
+
+    if (state.jit_caller_identity != null) {
+        if (state.counted_native_call_fn == c.IR_UNUSED) {
+            state.counted_native_call_fn = c.ir_const_addr(ictx, @intFromPtr(&jitCountedNativeCall));
+        }
+
+        var args = [_]c.ir_ref{
+            ctx_val,
+            fn_ptr_const,
+            c.ir_const_addr(ictx, @intFromPtr(name.ptr)),
+            c.ir_const_addr(ictx, name.len),
+            callerIdentityArg(state),
+            c.ir_const_addr(ictx, @intFromBool(is_pic)),
+        };
+        return c._ir_CALL_N(ictx, c.IR_I32, state.counted_native_call_fn, args.len, &args);
+    }
+
+    if (is_pic) {
+        if (state.pic_native_call_fn == c.IR_UNUSED) {
+            state.pic_native_call_fn = c.ir_const_addr(ictx, @intFromPtr(&jitPicNativeCall));
+        }
+        const name_ptr_const = c.ir_const_addr(ictx, @intFromPtr(name.ptr));
+        const name_len_const = c.ir_const_addr(ictx, name.len);
+        return c._ir_CALL_4(ictx, c.IR_I32, state.pic_native_call_fn, ctx_val, fn_ptr_const, name_ptr_const, name_len_const);
+    }
+
+    return c._ir_CALL_2(ictx, c.IR_I32, jitNativeCallFn(state), ctx_val, fn_ptr_const);
 }
 
 /// Emit a retain on the refcounted backing of the Value at physical `slot`.
@@ -9197,7 +9261,8 @@ fn emitGenericResolvedNativeCall(ec: EmitCtx, resolved: ResolvedWord) IrCodegenE
             const line_const = c.ir_const_addr(ctx, line);
             state.noteAotFallbackEmission(.compound_uncompiled, name, resolved.word_id, line);
             const tail_mode: FallbackTail = if (pending_tail) .handoff else if (is_tail) .tail else .not_tail;
-            const fb_result = c._ir_CALL_6(ctx, c.IR_I32, state.interpreted_call_fn, ctx_val2, word_id_const, src.ptr, src.len, line_const, c.ir_const_addr(ctx, @intFromEnum(tail_mode)));
+            var fb_args = [_]c.ir_ref{ ctx_val2, word_id_const, src.ptr, src.len, line_const, c.ir_const_addr(ctx, @intFromEnum(tail_mode)), callerIdentityArg(state) };
+            const fb_result = c._ir_CALL_N(ctx, c.IR_I32, state.interpreted_call_fn, fb_args.len, &fb_args);
             const fb_trace: CurrentTraceFrame = if (is_tail) .{ .tail_call = .{ .pending = pending_tail } } else .none;
             emitCallbackPostCheck(state, fb_result, state.error_propagate_status, if (resolved.never_returns) state.error_propagate_status else null, fb_trace);
         }
@@ -11033,9 +11098,12 @@ pub fn compileWord(
     mutual_group: ?[]const []const u8,
     stack_effect: ?*const StackEffect,
 ) IrCodegenError!CompiledWord {
-    return compileWordWithPicSnapshot(instructions, input_count, output_count, resolver, self_name, null, interp_ctx, mutual_group, stack_effect, null, null);
+    return compileWordWithPicSnapshot(instructions, input_count, output_count, resolver, self_name, null, interp_ctx, mutual_group, stack_effect, null, null, null);
 }
 
+/// `caller_identity` is non-null when the code is compiled with bail stats on. The code then bakes
+/// the cell's address as its caller identity, and the cell must outlive the code. The code also
+/// routes its native calls through the counting helper.
 pub fn compileWordWithPicSnapshot(
     instructions: []const Instruction,
     input_count: u8,
@@ -11048,9 +11116,10 @@ pub fn compileWordWithPicSnapshot(
     stack_effect: ?*const StackEffect,
     source_file: ?[]const u8,
     body_owner: ?*const value_mod.Closure,
+    caller_identity: ?*const jit_dispatch_mod.IdentityCell,
 ) IrCodegenError!CompiledWord {
-    const discovered = try compileWordPass(instructions, input_count, output_count, resolver, self_name, pic_table, interp_ctx, mutual_group, stack_effect, source_file, body_owner, null, false);
-    const second = try compileWordPass(instructions, input_count, output_count, resolver, self_name, pic_table, interp_ctx, mutual_group, stack_effect, source_file, body_owner, discovered.peak_stack_depth, discovered.row_aware_self_loop);
+    const discovered = try compileWordPass(instructions, input_count, output_count, resolver, self_name, pic_table, interp_ctx, mutual_group, stack_effect, source_file, body_owner, null, false, caller_identity);
+    const second = try compileWordPass(instructions, input_count, output_count, resolver, self_name, pic_table, interp_ctx, mutual_group, stack_effect, source_file, body_owner, discovered.peak_stack_depth, discovered.row_aware_self_loop, caller_identity);
     return second.compiled orelse IrCodegenError.CompilationFailed;
 }
 
@@ -11074,6 +11143,7 @@ fn compileWordPass(
     body_owner: ?*const value_mod.Closure,
     known_peak: ?u32,
     row_aware_self_loop: bool,
+    caller_identity: ?*const jit_dispatch_mod.IdentityCell,
 ) IrCodegenError!CompileWordPassResult {
     ValueLayout.ensureInit();
 
@@ -11147,7 +11217,7 @@ fn compileWordPass(
         c.IR_UNUSED;
 
     const interpreted_call_fn = if (scan_flags.needs_dispatch or scan_flags.needs_poly_fallback)
-        c.ir_const_addr(&ctx, @intFromPtr(&jitInterpretedCall))
+        c.ir_const_addr(&ctx, @intFromPtr(&jitInterpretedCellCall))
     else
         c.IR_UNUSED;
 
@@ -11324,6 +11394,7 @@ fn compileWordPass(
         .entry_body = instructions,
         .body_owner = body_owner,
         .append_tail_entry_row_fn = c.ir_const_addr(&ctx, @intFromPtr(&jitAppendTailEntryRow)),
+        .jit_caller_identity = caller_identity,
     };
     defer if (state.method_index) |*mi| mi.deinit();
     defer if (state.may_define_memo) |*m| m.deinit();
@@ -11769,8 +11840,6 @@ fn emitWordCAotPass(
     const proto_3arg = c.ir_proto_3(&ctx, 0, c.IR_I32, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR);
     const proto_4arg = c.ir_proto_4(&ctx, 0, c.IR_I32, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR);
     const proto_5arg = c.ir_proto_5(&ctx, 0, c.IR_I32, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR);
-    var proto_6arg_params = [_]u8{ c.IR_ADDR, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR };
-    const proto_6arg = c.ir_proto(&ctx, 0, c.IR_I32, proto_6arg_params.len, &proto_6arg_params);
     var proto_7arg_params = [_]u8{ c.IR_ADDR, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR };
     const proto_7arg = c.ir_proto(&ctx, 0, c.IR_I32, proto_7arg_params.len, &proto_7arg_params);
 
@@ -11812,7 +11881,7 @@ fn emitWordCAotPass(
         c.IR_UNUSED;
 
     const interpreted_call_fn = if (scan_flags.needs_dispatch or scan_flags.needs_native_call or scan_flags.needs_poly_fallback)
-        c.ir_const_func(&ctx, c.ir_str(&ctx, "jitInterpretedCall"), proto_6arg)
+        c.ir_const_func(&ctx, c.ir_str(&ctx, "jitInterpretedCall"), proto_7arg)
     else
         c.IR_UNUSED;
 
@@ -11820,7 +11889,7 @@ fn emitWordCAotPass(
     // two-pass codegen may introduce native call sites that the pre-scan
     // didn't predict, and an unset reference would let ir_emit_c emit a
     // phantom LOAD that collides with vreg 0.
-    const native_word_call_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitNativeWordCall"), proto_6arg);
+    const native_word_call_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitNativeWordCall"), proto_7arg);
 
     const aot_satisfies_dispatch_fn = if (scan_flags.needs_satisfies_dispatch)
         c.ir_const_func(&ctx, c.ir_str(&ctx, "aotSatisfiesAndDispatch"), proto_7arg)
@@ -12790,6 +12859,23 @@ pub fn emitProgramC(
     defer allocator.free(identities);
     for (words, 0..) |w, i| identities[i] = w.identityOf();
 
+    // What bail stats call each word at runtime: the module segment and the name the runtime entry
+    // carries, which lack the numeric suffix that breaks an identity tie. A caller literal built
+    // from these matches the name its callee side reports, and the name the interpreter uses.
+    const runtime_identities = try allocator.alloc([]u8, words.len);
+    var runtime_identity_count: usize = 0;
+    defer {
+        for (runtime_identities[0..runtime_identity_count]) |text| allocator.free(text);
+        allocator.free(runtime_identities);
+    }
+    var runtime_identity_of: std.StringHashMapUnmanaged([]const u8) = .{};
+    defer runtime_identity_of.deinit(allocator);
+    for (words, 0..) |w, i| {
+        runtime_identities[i] = try wordIdentityString(allocator, w.module, w.name);
+        runtime_identity_count += 1;
+        try runtime_identity_of.put(allocator, identities[i], runtime_identities[i]);
+    }
+
     // The emitted C identifier, mangled from the identity so `moda/probe` and `modb/probe` become
     // distinct functions. One array, so the forward declaration, the definition, and the dispatch
     // table entry are the same string rather than three independent manglings.
@@ -13130,6 +13216,7 @@ pub fn emitProgramC(
                 if (w.is_native) continue;
                 if (returns_row_names.contains(identities[i])) continue;
                 resolver_data.callee_resolution.scope = scopeFor(&callee_scopes, identities[i]);
+                resolver_data.callee_resolution.caller_identity = runtime_identities[i];
                 var reason: ?NotCompilable = null;
                 const discovered = emitWordCAotPass(
                     w.instructions,
@@ -13195,6 +13282,7 @@ pub fn emitProgramC(
     for (words, 0..) |*w, i| {
         if (w.is_native) continue;
         resolver_data.callee_resolution.scope = scopeFor(&callee_scopes, identities[i]);
+        resolver_data.callee_resolution.caller_identity = runtime_identities[i];
         var reason: ?NotCompilable = null;
         const trial = emitWordCAotWithCName(
             w.instructions,
@@ -13256,6 +13344,7 @@ pub fn emitProgramC(
         // A quotation resolves its bare words under its defining body's scope, which is the
         // visibility `collectCallWords` walked it under at freeze.
         resolver_data.callee_resolution.scope = scopeFor(&callee_scopes, q.defining_word);
+        resolver_data.callee_resolution.caller_identity = if (q.defining_word) |dw| (runtime_identity_of.get(dw) orelse dw) else null;
         if (quotationFunctionNeedsFrame(q.instructions, resolver, quotation_method_source, allocator)) {
             try bracketed_quotation_ids.put(allocator, q.quotation_id, {});
         }
@@ -13383,6 +13472,7 @@ pub fn emitProgramC(
     for (words, 0..) |*w, i| {
         if (!compilable_names.contains(identities[i])) continue;
         resolver_data.callee_resolution.scope = scopeFor(&callee_scopes, identities[i]);
+        resolver_data.callee_resolution.caller_identity = runtime_identities[i];
         var raw_generic: ?[]u8 = null;
         var word_runs_in_place = false;
         const raw_body = emitWordCAotWithCName(
@@ -13445,6 +13535,7 @@ pub fn emitProgramC(
     for (quotations) |*q| {
         if (!compilable_quotation_ids.contains(q.quotation_id)) continue;
         resolver_data.callee_resolution.scope = scopeFor(&callee_scopes, q.defining_word);
+        resolver_data.callee_resolution.caller_identity = if (q.defining_word) |dw| (runtime_identity_of.get(dw) orelse dw) else null;
         const effect = q.inferred_effect.?;
         const raw_body = emitWordCAotWithCName(
             q.instructions,
@@ -13838,7 +13929,7 @@ pub fn emitProgramC(
     // unconditional because compiled bodies may legitimately reference
     // them in all artifact classes.
     if (jit_interpreted_call_linked) {
-        try out.appendSlice(allocator, "extern int32_t jitInterpretedCall(uintptr_t ctx, uintptr_t word_id, const char *src, uintptr_t src_len, uintptr_t line, uintptr_t is_tail);\n");
+        try out.appendSlice(allocator, "extern int32_t jitInterpretedCall(uintptr_t ctx, uintptr_t word_id, const char *src, uintptr_t src_len, uintptr_t line, uintptr_t is_tail, const char *caller);\n");
     }
     try out.appendSlice(allocator, "extern int32_t jitSafepoint(uintptr_t ctx);\n");
     try out.appendSlice(allocator, "extern int32_t jitRecover(uintptr_t ctx);\n");
@@ -13859,7 +13950,7 @@ pub fn emitProgramC(
     try out.appendSlice(allocator, "extern int32_t jitPicDispatch(uintptr_t ctx, uintptr_t word_id, uintptr_t tag_a, uintptr_t tag_b);\n");
     try out.appendSlice(allocator, "extern int32_t jitPicTopTagMatch(uintptr_t ctx, uintptr_t tag_a);\n");
     try out.appendSlice(allocator, "extern int32_t jitPicDispatchUnary(uintptr_t ctx, uintptr_t word_id, uintptr_t tag_a);\n");
-    try out.appendSlice(allocator, "extern int32_t jitNativeWordCall(uintptr_t ctx, uintptr_t word_id, const char *src, uintptr_t src_len, uintptr_t line, uintptr_t is_tail);\n");
+    try out.appendSlice(allocator, "extern int32_t jitNativeWordCall(uintptr_t ctx, uintptr_t word_id, const char *src, uintptr_t src_len, uintptr_t line, uintptr_t is_tail, const char *caller);\n");
     try out.appendSlice(allocator, aot_wrappers.registry_wrapper_externs);
     try out.appendSlice(allocator, "extern int32_t jitRefreshStack(uintptr_t jit_ctx);\n");
     try out.appendSlice(allocator, "extern int32_t jitRetainSlot(uintptr_t value_ptr);\n");
@@ -17137,10 +17228,7 @@ fn emitInlinePicEntries(
                     c._ir_CALL_4(ictx, c.IR_I32, state.pic_dispatch_fn, ctx_val, word_id_const, tag_a_int, c.ir_const_addr(ictx, @intFromEnum(entry.tag_b)));
                 emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .{ .named = .{ .name = name, .line = line, .word_id = resolved.word_id } });
             } else {
-                const fn_ptr_const = c.ir_const_addr(ictx, entry.native_fn_ptr);
-                const name_ptr_const = c.ir_const_addr(ictx, @intFromPtr(name.ptr));
-                const name_len_const = c.ir_const_addr(ictx, name.len);
-                const call_result = c._ir_CALL_4(ictx, c.IR_I32, state.pic_native_call_fn, ctx_val, fn_ptr_const, name_ptr_const, name_len_const);
+                const call_result = emitJitNativeCall(state, ctx_val, entry.native_fn_ptr, name, true);
                 emitCallbackPostCheck(state, call_result, call_result, null, .{ .named = .{ .name = name, .line = line, .word_id = resolved.word_id } });
             }
             // Restore state for next branch
@@ -17569,12 +17657,12 @@ fn emitNativeWordCall(state: *CompileState, ctx_val: c.ir_ref, name: []const u8,
         const src = emitTraceSourceArgs(state);
         const line_const = c.ir_const_addr(ictx, line);
         state.noteAotFallbackEmission(.native, name, resolved.word_id, line);
-        const call_result = c._ir_CALL_6(ictx, c.IR_I32, state.native_word_call_fn, ctx_val, word_id_const, src.ptr, src.len, line_const, c.ir_const_addr(ictx, @intFromBool(is_tail)));
+        var args = [_]c.ir_ref{ ctx_val, word_id_const, src.ptr, src.len, line_const, c.ir_const_addr(ictx, @intFromBool(is_tail)), callerIdentityArg(state) };
+        const call_result = c._ir_CALL_N(ictx, c.IR_I32, state.native_word_call_fn, args.len, &args);
         const trace: CurrentTraceFrame = if (is_tail) .{ .tail_call = .{} } else .none;
         emitCallbackPostCheck(state, call_result, state.error_propagate_status, if (resolved.never_returns) state.error_propagate_status else null, trace);
     } else {
-        const fn_ptr_const = c.ir_const_addr(ictx, resolved.native_fn_ptr.?);
-        const call_result = c._ir_CALL_2(ictx, c.IR_I32, jitNativeCallFn(state), ctx_val, fn_ptr_const);
+        const call_result = emitJitNativeCall(state, ctx_val, resolved.native_fn_ptr.?, name, false);
         emitCallbackPostCheck(state, call_result, call_result, if (resolved.never_returns) state.error_propagate_status else null, .{ .named = .{ .name = name, .line = line } });
     }
 }
@@ -17610,7 +17698,8 @@ fn emitAotWordCall(state: *CompileState, ctx_val: c.ir_ref, name: []const u8, re
     const src = emitTraceSourceArgs(state);
     const line_const = c.ir_const_addr(ictx, line);
     state.noteAotFallbackEmission(.compound_uncompiled, target, resolved.word_id, line);
-    const call_result = c._ir_CALL_6(ictx, c.IR_I32, state.interpreted_call_fn, ctx_val, word_id_const, src.ptr, src.len, line_const, c.ir_const_addr(ictx, @intFromBool(is_tail)));
+    var args = [_]c.ir_ref{ ctx_val, word_id_const, src.ptr, src.len, line_const, c.ir_const_addr(ictx, @intFromBool(is_tail)), callerIdentityArg(state) };
+    const call_result = c._ir_CALL_N(ictx, c.IR_I32, state.interpreted_call_fn, args.len, &args);
     const trace: CurrentTraceFrame = if (is_tail) .{ .tail_call = .{} } else .none;
     emitCallbackPostCheck(state, call_result, state.error_propagate_status, if (resolved.never_returns) state.error_propagate_status else null, trace);
 }
@@ -18560,6 +18649,27 @@ export fn jitNativeCall(ctx_raw: usize, fn_ptr_raw: usize) callconv(.c) i32 {
         return 2;
     };
     return 0;
+}
+
+/// `jitNativeCall` and `jitPicNativeCall` with a count, for JIT code compiled while bail stats were
+/// on.
+///
+/// The compiled caller bakes the address of its identity cell and the native's name, so the count
+/// needs no table lookup. `is_pic_raw` is nonzero at a polymorphic-cache hit, which keeps its trace event.
+export fn jitCountedNativeCall(ctx_raw: usize, fn_ptr_raw: usize, name_ptr_raw: usize, name_len_raw: usize, caller_raw: usize, is_pic_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+
+    if (ctx.bail_stats) |b| {
+        const callee: bail_stats_mod.Identity = if (name_ptr_raw != 0 and name_len_raw > 0)
+            .{ .name = @as([*]const u8, @ptrFromInt(name_ptr_raw))[0..name_len_raw] }
+        else
+            bail_stats_mod.Identity.unknown;
+        b.recordCall(.native_call, (Caller{ .cell = caller_raw }).identity(ctx), callee);
+    }
+
+    if (is_pic_raw != 0) return jitPicNativeCall(ctx_raw, fn_ptr_raw, name_ptr_raw, name_len_raw);
+    return jitNativeCall(ctx_raw, fn_ptr_raw);
 }
 
 export fn jitCallQuotation(ctx_raw: usize) callconv(.c) i32 {
@@ -19547,7 +19657,10 @@ fn runCompiledQuotationBody(ctx: *Context, q: value_mod.Quotation) !void {
             ctx.jit_pending_error = null;
             return err;
         },
-        .bail => return error.NullCodePtr,
+        .bail => {
+            if (ctx.bail_stats) |b| b.recordQuotationBail();
+            return error.NullCodePtr;
+        },
         .tail_call, .declined => unreachable,
     }
 }
@@ -19857,7 +19970,9 @@ fn endTailCallProfile(ctx: *Context, name: []const u8) void {
 /// `is_tail_raw` is nonzero when the call is the last instruction of its compiled body. A native
 /// keeps its frame in tail position, as in the interpreter. Only a tail call it propagates runs
 /// without that frame.
-export fn jitNativeWordCall(ctx_raw: usize, word_id_raw: usize, src_ptr_raw: usize, src_len_raw: usize, line_raw: usize, is_tail_raw: usize) callconv(.c) i32 {
+///
+/// `caller_raw` is the identity bail stats charge the call to. See `Caller`.
+export fn jitNativeWordCall(ctx_raw: usize, word_id_raw: usize, src_ptr_raw: usize, src_len_raw: usize, line_raw: usize, is_tail_raw: usize, caller_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
     const word_id: u32 = @intCast(word_id_raw);
@@ -19873,7 +19988,7 @@ export fn jitNativeWordCall(ctx_raw: usize, word_id_raw: usize, src_ptr_raw: usi
     const word_name = entry.word_name;
     const display_name = entry.displayName();
 
-    if (ctx.bail_stats) |b| b.recordInterpretedCall();
+    if (ctx.bail_stats) |b| b.recordCall(.native_call, (Caller{ .baked = caller_raw }).identity(ctx), entryIdentity(entry));
 
     ctx.startWordProfile(display_name);
     ctx.pushCallFrame(display_name, ctx.traceFrameSource(src_ptr_raw, src_len_raw), @intCast(line_raw), 0, if (entry.native) |leaf| leaf.stack_effect else null);
@@ -20020,6 +20135,53 @@ const FallbackTail = enum(usize) {
     handoff = 2,
 };
 
+/// The compiled word a callback is made from, for bail stats.
+///
+/// A word id is no key, because ids are per context and a compiled body rarely knows its own. So
+/// compiled code bakes its caller's identity as text, and a helper reads it only when counters are
+/// on.
+const Caller = union(enum) {
+    /// A pointer to a NUL-terminated identity, or zero. AOT code refers to a string literal of its
+    /// own image.
+    baked: usize,
+    /// The address of an `IdentityCell`, or zero. JIT code reads its identity through a cell,
+    /// because the module that names the word is only known once its module is final.
+    cell: usize,
+    /// A word of the running context's table, for a call the runtime makes on the word's behalf.
+    word: u32,
+
+    fn identity(self: Caller, ctx: *Context) bail_stats_mod.Identity {
+        switch (self) {
+            .cell => |raw| {
+                if (raw == 0) return bail_stats_mod.Identity.unknown;
+                const cell: *const jit_dispatch_mod.IdentityCell = @ptrFromInt(raw);
+                return (Caller{ .baked = cell.text.load(.acquire) }).identity(ctx);
+            },
+            .baked => |raw| {
+                if (raw == 0) return bail_stats_mod.Identity.unknown;
+                const text: [*:0]const u8 = @ptrFromInt(raw);
+                return .{ .name = std.mem.span(text) };
+            },
+            .word => |id| {
+                const entry = jitWordEntryFor(ctx, id) orelse return bail_stats_mod.Identity.unknown;
+                return entryIdentity(entry);
+            },
+        }
+    }
+};
+
+/// The identity bail stats key a dispatch entry by, as the interpreter names the word. A word whose
+/// module is not final yet, or that has none, is bare.
+pub fn entryIdentity(entry: jit_dispatch_mod.JitEntry) bail_stats_mod.Identity {
+    if (entry.qualified_name) |qualified| return .{ .name = qualified };
+
+    const module = entry.defining_module;
+    if (module != null and !context_module.isSyntheticScopeModule(module)) {
+        return .{ .module = module.?.name, .name = entry.word_name };
+    }
+    return .{ .name = entry.word_name };
+}
+
 /// The shared exit of the two fallback helpers once the callee has run.
 ///
 /// An elided frame is already gone, so neither cleanup touches the call stack for it. An error
@@ -20078,7 +20240,18 @@ fn finishFallbackCall(ctx: *Context, display_name: []const u8, result: anyerror!
 /// is left in the tail-call slots for the compiled word's receiver, which runs it at constant native
 /// depth. A module-private word reached through `invokeModuleWord` still runs here, because that
 /// path runs the body with no body module, which the slots cannot carry.
-export fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize, src_ptr_raw: usize, src_len_raw: usize, line_raw: usize, tail_mode_raw: usize) callconv(.c) i32 {
+///
+/// `caller_raw` is the identity bail stats charge the call to. See `Caller`.
+export fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize, src_ptr_raw: usize, src_len_raw: usize, line_raw: usize, tail_mode_raw: usize, caller_raw: usize) callconv(.c) i32 {
+    return interpretedCall(ctx_raw, word_id_raw, src_ptr_raw, src_len_raw, line_raw, tail_mode_raw, .{ .baked = caller_raw });
+}
+
+/// `jitInterpretedCall` for JIT code, whose `caller_raw` is the address of an `IdentityCell`.
+fn jitInterpretedCellCall(ctx_raw: usize, word_id_raw: usize, src_ptr_raw: usize, src_len_raw: usize, line_raw: usize, tail_mode_raw: usize, caller_raw: usize) callconv(.c) i32 {
+    return interpretedCall(ctx_raw, word_id_raw, src_ptr_raw, src_len_raw, line_raw, tail_mode_raw, .{ .cell = caller_raw });
+}
+
+fn interpretedCall(ctx_raw: usize, word_id_raw: usize, src_ptr_raw: usize, src_len_raw: usize, line_raw: usize, tail_mode_raw: usize, caller: Caller) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
     const word_id: u32 = @intCast(word_id_raw);
@@ -20102,7 +20275,7 @@ export fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize, src_ptr_raw: us
         ctx.jit_pending_error = error.InterpreterFallbackDisabled;
         return 2;
     }
-    if (ctx.bail_stats) |b| b.recordInterpretedCall();
+    if (ctx.bail_stats) |b| b.recordCall(.interpreter_fallback, caller.identity(ctx), entryIdentity(entry));
 
     ctx.startWordProfile(display_name);
     ctx.pushCallFrame(display_name, ctx.traceFrameSource(src_ptr_raw, src_len_raw), @intCast(line_raw), 0, null);
@@ -20311,6 +20484,7 @@ pub fn executeCompiled(ctx: *Context, word_id: u32) ExecResult {
     };
     const func: CompiledFn = @ptrCast(@alignCast(code_ptr));
     const status = runTrampolineHops(ctx, &jit_ctx, func(&jit_ctx), word_id) orelse {
+        if (ctx.bail_stats) |b| b.recordBail(entryIdentity(entry));
         bailFromEntry(ctx, own_table, word_id, &operands, saved_sp);
         return .bail;
     };
@@ -20323,7 +20497,7 @@ pub fn executeCompiled(ctx: *Context, word_id: u32) ExecResult {
 
     const result = ExecResult.fromStatus(status);
     if (result == .bail) {
-        if (ctx.bail_stats) |b| b.recordBail(entry.displayName());
+        if (ctx.bail_stats) |b| b.recordBail(entryIdentity(entry));
         bailFromEntry(ctx, own_table, word_id, &operands, saved_sp);
     } else {
         operands.release(&ctx.stack);
@@ -20371,7 +20545,8 @@ fn runTrampolineHops(ctx: *Context, jit_ctx: *JitContext, first_status: i32, fir
         const hop_line = jit_ctx.trampoline_line;
         const target_entry = jitWordEntryFor(ctx, target_id) orelse return null;
         const code_ptr = target_entry.code_ptr orelse {
-            return jitInterpretedCall(@intFromPtr(ctx), target_id, 0, 0, 0, @intFromEnum(FallbackTail.handoff));
+            const caller: Caller = if (hopper) |id| .{ .word = id } else .{ .baked = 0 };
+            return interpretedCall(@intFromPtr(ctx), target_id, 0, 0, 0, @intFromEnum(FallbackTail.handoff), caller);
         };
         if (resolveEntryWord(ctx, target_entry, target_entry.word_name)) |word| {
             ctx.jit_trace_source = word.source_file orelse ctx.current_source;
@@ -20845,7 +21020,7 @@ test "jitNativeWordCall: dispatch hit runs the registered override, not the nati
     try ctx.stack.push(.{ .fixnum = 1 });
     try ctx.stack.push(.{ .fixnum = 2 });
 
-    const rc = jitNativeWordCall(@intFromPtr(&ctx), word_id, 0, 0, 1, 0);
+    const rc = jitNativeWordCall(@intFromPtr(&ctx), word_id, 0, 0, 1, 0, 0);
     try testing.expectEqual(@as(i32, 0), rc);
 
     const result = try ctx.stack.pop();
@@ -20867,7 +21042,7 @@ test "jitNativeWordCall: dispatch miss falls through to the cached native functi
     try ctx.stack.push(value_mod.stringValue("a"));
     try ctx.stack.push(value_mod.stringValue("b"));
 
-    const rc = jitNativeWordCall(@intFromPtr(&ctx), word_id, 0, 0, 1, 0);
+    const rc = jitNativeWordCall(@intFromPtr(&ctx), word_id, 0, 0, 1, 0, 0);
     try testing.expectEqual(@as(i32, 2), rc);
     try testing.expectEqual(error.TypeMismatch, ctx.jit_pending_error.?);
 }
@@ -20877,9 +21052,140 @@ test "jitNativeWordCall: unrecognized word_id with no cached native leaf raises 
     defer ctx.deinit();
 
     const word_id = try ctx.jit_dispatch.assignId("some-compound-word");
-    const rc = jitNativeWordCall(@intFromPtr(&ctx), word_id, 0, 0, 1, 0);
+    const rc = jitNativeWordCall(@intFromPtr(&ctx), word_id, 0, 0, 1, 0, 0);
     try testing.expectEqual(@as(i32, 2), rc);
     try testing.expectEqual(error.UnknownWord, ctx.jit_pending_error.?);
+}
+
+test "jitNativeWordCall: counts the call under the baked caller and the callee's identity" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.enableBailStats();
+
+    const def = ctx.dictionary.getPtr("+").?;
+    const word_id = try ctx.jit_dispatch.assignId("+");
+    try registerTestNativeLeaf(&ctx, word_id, def);
+    ctx.jit_dispatch.getMut(word_id).?.qualified_name = try testing.allocator.dupe(u8, "math/+");
+
+    try ctx.stack.push(.{ .fixnum = 1 });
+    try ctx.stack.push(.{ .fixnum = 2 });
+
+    const caller: [:0]const u8 = "host-word";
+    _ = jitNativeWordCall(@intFromPtr(&ctx), word_id, 0, 0, 1, 0, @intFromPtr(caller.ptr));
+
+    const counts = &ctx.bail_stats.?.calls[@intFromEnum(bail_stats_mod.CallKind.native_call)];
+    try testing.expectEqual(@as(u64, 1), counts.get("host-word\x00math/+").?);
+}
+
+fn testNativePushesSeven(ctx: *Context) anyerror!void {
+    try ctx.stack.push(.{ .fixnum = 7 });
+}
+
+test "jitCountedNativeCall: counts a plain call and a polymorphic-cache hit under the caller's cell" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.enableBailStats();
+
+    const cell = try ctx.jit_dispatch.newIdentityCell("mod", "host");
+    const name = "seven";
+    const fn_ptr = @intFromPtr(&testNativePushesSeven);
+
+    for ([_]usize{ 0, 1 }) |is_pic| {
+        const rc = jitCountedNativeCall(@intFromPtr(&ctx), fn_ptr, @intFromPtr(name.ptr), name.len, @intFromPtr(cell), is_pic);
+        try testing.expectEqual(@as(i32, 0), rc);
+        try testing.expectEqual(@as(i64, 7), (try ctx.stack.pop()).fixnum);
+    }
+
+    const counts = &ctx.bail_stats.?.calls[@intFromEnum(bail_stats_mod.CallKind.native_call)];
+    try testing.expectEqual(@as(u64, 2), counts.get("mod/host\x00seven").?);
+}
+
+test "a caller cell re-pointed at its module's qualified name is read at the next call" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.enableBailStats();
+
+    const id = try ctx.jit_dispatch.assignId("ltrim");
+    const cell = try ctx.jit_dispatch.newIdentityCell(null, "ltrim");
+    ctx.jit_dispatch.bindIdentityCell(id, cell);
+
+    const name = "n";
+    const fn_ptr = @intFromPtr(&testNativePushesSeven);
+    _ = jitCountedNativeCall(@intFromPtr(&ctx), fn_ptr, @intFromPtr(name.ptr), name.len, @intFromPtr(cell), 0);
+    try ctx.stack.popAndRelease();
+
+    ctx.jit_dispatch.restampIdentity(id, "strings");
+    _ = jitCountedNativeCall(@intFromPtr(&ctx), fn_ptr, @intFromPtr(name.ptr), name.len, @intFromPtr(cell), 0);
+    try ctx.stack.popAndRelease();
+
+    const counts = &ctx.bail_stats.?.calls[@intFromEnum(bail_stats_mod.CallKind.native_call)];
+    try testing.expectEqual(@as(u64, 1), counts.get("ltrim\x00n").?);
+    try testing.expectEqual(@as(u64, 1), counts.get("strings/ltrim\x00n").?);
+}
+
+test "jitInterpretedCall: a call with no baked caller is charged to the unknown caller" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.enableBailStats();
+
+    const word_id = try ctx.jit_dispatch.assignId("not-defined-anywhere");
+    _ = jitInterpretedCall(@intFromPtr(&ctx), word_id, 0, 0, 1, 0, 0);
+
+    const counts = &ctx.bail_stats.?.calls[@intFromEnum(bail_stats_mod.CallKind.interpreter_fallback)];
+    try testing.expectEqual(@as(u64, 1), counts.get("<unknown>\x00not-defined-anywhere").?);
+}
+
+test "entryIdentity: a module's word is qualified, and a synthetic scope or no module is bare" {
+    var module: value_mod.Module = undefined;
+    module.name = "strings";
+    var scope: value_mod.Module = undefined;
+    scope.name = "<local-scope>";
+
+    var entry = jit_dispatch_mod.JitEntry{ .code_ptr = null, .jit_buf = null, .word_name = "trim" };
+    try testing.expectEqual(@as(?[]const u8, null), entryIdentity(entry).module);
+    try testing.expectEqualStrings("trim", entryIdentity(entry).name);
+
+    entry.defining_module = &module;
+    try testing.expectEqualStrings("strings", entryIdentity(entry).module.?);
+    try testing.expectEqualStrings("trim", entryIdentity(entry).name);
+
+    entry.defining_module = &scope;
+    try testing.expectEqual(@as(?[]const u8, null), entryIdentity(entry).module);
+
+    entry.qualified_name = "aot/trim";
+    entry.defining_module = &module;
+    try testing.expectEqualStrings("aot/trim", entryIdentity(entry).name);
+}
+
+fn testCodeReturningHopToNowhere(jit_ctx: *JitContext) callconv(.c) i32 {
+    jit_ctx.trampoline_target = 0x7fffffff;
+    return 3;
+}
+
+test "executeCompiled: a hop to a missing word is counted as a bail of the entered word" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.enableBailStats();
+
+    const word_id = try ctx.jit_dispatch.assignId("hopper");
+    ctx.jit_dispatch.setCodePtr(word_id, @ptrCast(&testCodeReturningHopToNowhere));
+
+    try testing.expectEqual(ExecResult.bail, executeCompiled(&ctx, word_id));
+    try testing.expectEqual(@as(u64, 1), ctx.bail_stats.?.word_bails.get("hopper").?);
+}
+
+fn testQuotationCodeThatBails(_: *JitContext) callconv(.c) i32 {
+    return 1;
+}
+
+test "runCompiledQuotationBody: a bail is counted as a quotation bail" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+    try ctx.enableBailStats();
+
+    const q: value_mod.Quotation = .{ .instructions = &.{}, .code_ptr = @ptrCast(&testQuotationCodeThatBails) };
+    try testing.expectError(error.NullCodePtr, runCompiledQuotationBody(&ctx, q));
+    try testing.expectEqual(@as(u64, 1), ctx.bail_stats.?.quotation_bails);
 }
 
 /// A compiled dispatch body: consumes two operands and pushes a marker, the shape an AOT-replayed
@@ -21283,7 +21589,7 @@ test "jitInterpretedCall: entry module resolves that module's word, not the cach
     const word_id = try ctx.jit_dispatch.assignId("probe");
     ctx.jit_dispatch.getMut(word_id).?.module = "zeta-mod";
 
-    const rc = jitInterpretedCall(@intFromPtr(&ctx), word_id, 0, 0, 1, 0);
+    const rc = jitInterpretedCall(@intFromPtr(&ctx), word_id, 0, 0, 1, 0, 0);
     try testing.expectEqual(@as(i32, 0), rc);
 
     const result = try ctx.stack.pop();
@@ -21337,7 +21643,7 @@ test "jitInterpretedCall: a tail call drops the compound callee's frame before i
     const body = makeInstructions(.{"fail"});
     const word_id = try setUpRaisingProbe(&ctx, &body);
 
-    const rc = jitInterpretedCall(@intFromPtr(&ctx), word_id, 0, 0, 1, 1);
+    const rc = jitInterpretedCall(@intFromPtr(&ctx), word_id, 0, 0, 1, 1, 0);
     try testing.expectEqual(@as(i32, 2), rc);
     try testing.expectEqual(@as(?anyerror, error.TypeError), ctx.jit_pending_error);
 
@@ -21353,7 +21659,7 @@ test "jitInterpretedCall: a non-tail call pends the compound callee's frame" {
     const body = makeInstructions(.{"fail"});
     const word_id = try setUpRaisingProbe(&ctx, &body);
 
-    const rc = jitInterpretedCall(@intFromPtr(&ctx), word_id, 0, 0, 1, 0);
+    const rc = jitInterpretedCall(@intFromPtr(&ctx), word_id, 0, 0, 1, 0, 0);
     try testing.expectEqual(@as(i32, 2), rc);
 
     try testing.expect(pendsFrameNamed(&ctx, "fail"));
@@ -21372,7 +21678,7 @@ test "jitInterpretedCall: a handoff leaves the compound callee's body for the re
     });
     const word_id = try ctx.jit_dispatch.assignId("probe");
 
-    const rc = jitInterpretedCall(@intFromPtr(&ctx), word_id, 0, 0, 1, @intFromEnum(FallbackTail.handoff));
+    const rc = jitInterpretedCall(@intFromPtr(&ctx), word_id, 0, 0, 1, @intFromEnum(FallbackTail.handoff), 0);
     try testing.expectEqual(pending_tail_status, rc);
     try testing.expectEqual(@as(usize, 0), ctx.stack.depth());
     try testing.expectEqual(@as(usize, 1), ctx.call_stack.items.len);
@@ -21417,7 +21723,7 @@ test "jitInterpretedCall: the qualified display name reaches the call frame" {
     entry.module = "zeta-mod";
     entry.qualified_name = try testing.allocator.dupe(u8, "zeta-mod/probe");
 
-    const rc = jitInterpretedCall(@intFromPtr(&ctx), word_id, 0, 0, 1, 0);
+    const rc = jitInterpretedCall(@intFromPtr(&ctx), word_id, 0, 0, 1, 0, 0);
     try testing.expectEqual(@as(i32, 0), rc);
 }
 

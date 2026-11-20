@@ -60,12 +60,12 @@ use "testing" ;
 
 (reported?): ( text -- bool ) [ "=== BAIL STATS ===" (count-lines) 0 > ] ;
 
-\ The fallback total's line, or "" when there is no report.
+\ The fallback section's header line, or "" when there is no report.
 (fallback-line): ( text -- line ) [
-  dup "Total interpreter fallback calls: " (count-lines) 0 =
+  dup "--- Interpreter fallback calls: " (count-lines) 0 =
   [ drop "" ]
   [
-    [ #starts-with? ] "Total interpreter fallback calls: " swap curry
+    [ #starts-with? ] "--- Interpreter fallback calls: " swap curry
     swap "\n" split swap #filter #collect 0 #nth
   ]
   if
@@ -75,7 +75,7 @@ use "testing" ;
   (fallback-line)
   dup "" =
   [ drop f ]
-  [ "Total interpreter fallback calls: 0" = not ]
+  [ "--- Interpreter fallback calls: 0 ---" = not ]
   if
 ] ;
 

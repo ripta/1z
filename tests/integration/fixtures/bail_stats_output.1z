@@ -1,0 +1,7 @@
+\ Compiled words that print, so a run with counting on can be compared with one without it.
+
+bo-twice: ( n: fixnum -- n: fixnum ) [ 2 * ] ;
+bo-label: ( n: fixnum -- s )         [ bo-twice >string "n=" swap #append ] ;
+bo-size:  ( s -- s )                 [ #len >string ] ;
+
+0 5 [ dup bo-label print-line dup bo-label bo-size print-line 1 + ] times drop

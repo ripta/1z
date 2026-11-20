@@ -1991,9 +1991,9 @@ test "drainTaskBailStats copies counters into the sink and survives the task Con
     ctx.bail_stats_owned = true;
 
     const name = try alloc.dupe(u8, "task-word");
-    counters.recordBail(name);
-    counters.recordBail(name);
-    counters.recordInterpretedCall();
+    counters.recordBail(.{ .name = name });
+    counters.recordBail(.{ .name = name });
+    counters.recordCall(.interpreter_fallback, .{ .name = name }, .{ .module = "m", .name = "callee" });
     counters.recordQuotationBail();
 
     var task: Task = .{
@@ -2013,7 +2013,7 @@ test "drainTaskBailStats copies counters into the sink and survives the task Con
     ctx.deinit();
 
     try std.testing.expectEqual(@as(u64, 2), sink.stats.word_bails.get("task-word").?);
-    try std.testing.expectEqual(@as(u64, 1), sink.stats.interpreted_calls);
+    try std.testing.expectEqual(@as(u64, 1), sink.stats.calls[@intFromEnum(bail_stats_mod.CallKind.interpreter_fallback)].get("task-word\x00m/callee").?);
     try std.testing.expectEqual(@as(u64, 1), sink.stats.quotation_bails);
 }
 
@@ -2032,7 +2032,7 @@ test "drainLiveBailStats drains unreaped tasks once" {
     var ctx = Context.init(alloc);
     defer ctx.deinit();
     try ctx.enableBailStats();
-    ctx.bail_stats.?.recordBail("live-word");
+    ctx.bail_stats.?.recordBail(.{ .name = "live-word" });
 
     var task: Task = .{
         .id = 4,

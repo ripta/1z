@@ -1,0 +1,76 @@
+\ Bail stats count callbacks and bails by caller and callee identity, in sections by kind.
+\
+\ A child run is the only way to see the compiled tiers, the drain, and the exit-time report work
+\ together. Each case checks that a rollup row and a pair row carry the words' own names, that the
+\ kinds are sectioned, and that no number stands in for a name. Counts are never compared with a
+\ literal, because they move with the compiler's inlining.
+\
+\ - The fallback and native sections name the compiled caller and the callee, under eager compile.
+\   A callee rollup, a caller rollup, and a pair row each hold the identity.
+\ - A bail is counted under the word whose compiled code was entered. The unit tests cover the bail
+\   sites that no source program reaches.
+\ - A run with counting on prints what a run with counting off prints. The instrumented native
+\   helper wraps the same call, so any difference is a behavior change.
+\
+\ The interpreter path arrives as the sole command-line argument via the harness @self-exe directive.
+
+use "strings" ;
+use "process" ;
+use "testing" ;
+
+(fixture-path): ( stem -- path ) [
+  "tests/integration/fixtures/bail_stats_" swap #append ".1z" #append
+] ;
+
+(child-argv): ( stem flag -- argv ) [
+  swap (fixture-path) 2 array-n
+  command-line-args 0 #nth "run" "--compile=eager" "--no-startup" "--stdlib-path=lib" 5 array-n
+  swap #append
+] ;
+
+\ Run the fixture. The child must exit cleanly.
+(run-child): ( stem flag -- result ) [
+  (child-argv) <stdio-opts> capture-all
+  dup exit-code>> 0 "child exit code" assert=
+] ;
+
+(count-lines): ( text prefix -- n ) [
+  [ #starts-with? ] curry
+  swap "\n" split swap #filter #collect #len
+] ;
+
+(has-line?): ( text prefix -- bool ) [ (count-lines) 0 > ] ;
+
+"fallback and native calls name caller and callee" test-section
+
+"root" "--bail-stats" (run-child) stderr>> bytes>
+dup "--- Interpreter fallback calls: " (has-line?) "fallback section" assert-true
+dup "--- Native calls: " (has-line?) "native section" assert-true
+dup "  print-line: " (has-line?) "callee rollup names the callee" assert-true
+dup "  bs-run-all: " (has-line?) "caller rollup names the caller" assert-true
+dup "  bs-run-all -> print-line: " (has-line?) "pair row names both" assert-true
+dup "  >string: " (has-line?) "native callee rollup" assert-true
+dup "  bs-label -> >string: " (has-line?) "native pair row" assert-true
+"  bs-label -> #append: " (has-line?) "second native pair row" assert-true
+
+"a library module's word is named with its module in every row" test-section
+
+\ The words of `strings` compile eagerly while the module is still loading. Their caller rows must
+\ still carry the module, as the same words do when they are called.
+"module" "--bail-stats" (run-child) stderr>> bytes>
+dup "  strings/ltrim: " (has-line?) "the caller row is qualified" assert-true
+dup "  ltrim: " (has-line?) "no bare row for the same word" assert-false
+dup "  strings/ltrim -> " (has-line?) "the pair row is qualified" assert-true
+"  ltrim -> " (has-line?) "no bare pair row" assert-false
+
+"a bail is counted under the entered word" test-section
+
+"bail" "--bail-stats" (run-child) stderr>> bytes>
+dup "--- Word bails: 1 ---" (has-line?) "one word bail" assert-true
+"  bb-inc: " (has-line?) "the word entered from the interpreter" assert-true
+
+"counting does not change what a program prints" test-section
+
+"output" "--bail-stats=false" (run-child) stdout>>
+"output" "--bail-stats" (run-child) stdout>>
+"stdout with counting on matches counting off" assert=

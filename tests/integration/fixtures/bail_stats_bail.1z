@@ -1,0 +1,8 @@
+\ A compiled word that bails when it is entered with a mistyped input. The recovered error is the
+\ interpreted re-run's.
+
+bb-inc: ( n: fixnum -- n ) [ 1 + ] ;
+
+[ bb-inc ] [ drop ] recover
+[ "s" bb-inc ] [ drop ] recover
+[ "t" bb-inc ] [ drop ] recover
