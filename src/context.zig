@@ -48,6 +48,13 @@ const prelude_source = @embedFile("prelude.1z");
 
 pub const CompileMode = enum { off, eager, hybrid };
 
+/// Native stack a task keeps free below its overflow guard. Once a call finds less than this left,
+/// it throws `StackOverflow` instead of recursing further.
+///
+/// The reserve has to hold the guard's own error path, plus the frames of whatever call is in
+/// progress when the guard fires. Debug x86_64 frames need more than 32 KB of that.
+pub const task_stack_reserve: usize = 64 * 1024;
+
 pub const ExecutionError = error{
     UnknownWord,
     StackUnderflow,
@@ -2708,7 +2715,7 @@ pub const Context = struct {
                                 }
                                 if (sp <= self.stack_limit) {
                                     const used = self.stack_high -| sp;
-                                    const total = self.stack_high -| self.stack_limit +| (32 * 1024);
+                                    const total = self.stack_high -| self.stack_limit +| task_stack_reserve;
                                     self.pending_error_message = std.fmt.allocPrint(
                                         self.arena.allocator(),
                                         "stack overflow: {} of {} bytes used",
