@@ -1,0 +1,42 @@
+=== path-exists? ===
+PASS: cwd exists
+PASS: known fixture exists
+PASS: nonexistent path returns false
+=== file-info basics ===
+PASS: file-info size is positive
+PASS: file-info type is file:
+PASS: file-info modified is positive
+PASS: file-info accessed is positive
+PASS: file-info permissions is positive
+=== file-info on directory ===
+PASS: directory type is directory:
+=== create-directory and delete-directory ===
+PASS: nested dir created
+PASS: nested dir deleted
+=== list-directory ===
+PASS: list-directory returns entries
+PASS: entry name is a string
+PASS: entry type is a symbol
+=== delete-file ===
+PASS: temp file created
+PASS: temp file deleted
+=== rename-path ===
+PASS: original gone after rename
+PASS: renamed file exists
+=== copy-file ===
+PASS: source still exists after copy
+PASS: dest exists after copy
+PASS: copy preserves file size
+=== create-symlink and read-symlink ===
+PASS: symlink exists
+PASS: read-symlink returns target path
+=== set-permissions ===
+PASS: set-permissions to 0o644
+PASS: set-permissions to 0o755
+=== error cases ===
+PASS: delete-file on nonexistent throws
+PASS: delete-directory on nonexistent throws
+PASS: list-directory on nonexistent throws
+PASS: file-info on nonexistent throws
+PASS: read-symlink on nonexistent throws
+PASS: set-permissions on nonexistent throws

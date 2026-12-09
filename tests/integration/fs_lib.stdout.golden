@@ -1,0 +1,51 @@
+=== dir-entry struct ===
+PASS: dir-entry name>>
+PASS: dir-entry type>>
+=== file-info ===
+PASS: file-info size is positive
+PASS: file-info type is file:
+PASS: file-info modified is timestamp
+PASS: file-info accessed is timestamp
+PASS: file-info permissions is positive
+=== list-directory ===
+PASS: list-directory returns entries
+PASS: list-directory returns dir-entry structs
+PASS: dir-entry name is string
+PASS: dir-entry type is symbol
+=== list-files and list-directories ===
+PASS: list-files returns only files
+PASS: list-files entry name
+PASS: list-directories returns only dirs
+PASS: list-directories entry name
+=== exists? ===
+PASS: exists? on existing file
+PASS: exists? on nonexistent
+=== file-exists? ===
+PASS: file-exists? on file
+PASS: file-exists? on directory
+PASS: file-exists? on nonexistent
+=== directory-exists? ===
+PASS: directory-exists? on directory
+PASS: directory-exists? on file
+PASS: directory-exists? on nonexistent
+=== symlink-exists? ===
+PASS: symlink-exists? on symlink
+PASS: symlink-exists? on regular file
+PASS: symlink-exists? on nonexistent
+=== ensure-directory ===
+PASS: ensure-directory creates dir
+PASS: ensure-directory idempotent
+=== delete-directory-recursive ===
+PASS: delete-directory-recursive removes all
+=== with-temp-directory ===
+PASS: with-temp-directory: dir exists inside quot
+PASS: with-temp-directory: quotation executed
+=== walk ===
+PASS: walk returns all entries
+PASS: walk includes top-level file
+PASS: walk includes subdirectory
+PASS: walk includes nested file
+PASS: walk includes empty subdirectory
+=== error cases ===
+PASS: file-info on nonexistent throws
+PASS: list-directory on nonexistent throws
