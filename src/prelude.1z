@@ -14,16 +14,16 @@ parse-quotation: ( -- quotation ) [
 H{: parse-time [ "}" parse-until make-hash ] ;
 
 \\ Vector literal syntax.
-V{: parse-time [ "}" parse-until make-vector ] ;
+V{: parse-time [ "}" parse-until make-vector: emit-call ] ;
 
 \\ Byte array literal syntax.
-B{: parse-time [ "}" parse-until make-byte-array ] ;
+B{: parse-time [ "}" parse-until make-byte-array: emit-call ] ;
 
 \\ Set literal syntax.
 S{: parse-time [ "}" parse-until make-set ] ;
 
 \\ Mutable map literal syntax.
-M{: parse-time [ "}" parse-until make-mutable-map ] ;
+M{: parse-time [ "}" parse-until make-mutable-map: emit-call ] ;
 
 \ Built-in type values
 fixnum:    M{ type: builtin-type: numeric: t exact: t integer: t } native.define-builtin-type ;
@@ -64,7 +64,7 @@ W{: parse-time [ "}" parse-tokens-until ] ;
 \\ Struct definition syntax.
 \   name: struct{ field1 field2 ... } ;
 struct{: parse-time [
-  [ type: struct-descriptor: ] make-mutable-map
+  M{ type: struct-descriptor: }
   fields: "}" parse-tokens-until @set!
   define: [ define-struct ] @set!
 ] ;
@@ -74,7 +74,7 @@ struct{: parse-time [
 virtual{: parse-time [
   dup type-of hash =
   [
-    [ type: virtual: ] make-mutable-map
+    M{ type: virtual: }
     over @keys [ dup [ [ over ] dip @get ] dip swap @set! ] #each
     swap drop
   ]

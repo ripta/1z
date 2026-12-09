@@ -1,0 +1,216 @@
+use "testing" ;
+use "ffi" ;
+
+"ffi-struct basic scalar struct" test-section
+
+vector2: ffi-struct{ x: f32 y: f32 } ;
+
+1.0 2.0 make-vector2
+dup vector2? "vector2? returns true for vector2" assert-true
+dup type-of vector2 = "type-of returns vector2 type" assert-true
+drop
+
+"ffi-struct integer fields" test-section
+
+point: ffi-struct{ x: i32 y: i32 } ;
+
+10 20 make-point
+dup point? "point? returns true for point" assert-true
+dup type-of point = "type-of returns point type" assert-true
+drop
+
+"ffi-struct mixed types with alignment" test-section
+
+mixed: ffi-struct{ a: i32 b: f64 c: u8 } ;
+
+42 3.14 7 make-mixed
+dup mixed? "mixed? returns true for mixed" assert-true
+"ffi-struct f32 field getters" test-section
+
+1.0 2.0 make-vector2
+dup x>> 1.0 "vector2 x>> returns 1.0" assert=
+dup y>> 2.0 "vector2 y>> returns 2.0" assert=
+drop
+
+"ffi-struct i32 field getters" test-section
+
+10 20 make-point
+dup x>> 10 "point x>> returns 10" assert=
+dup y>> 20 "point y>> returns 20" assert=
+drop
+
+"ffi-struct signed negative values" test-section
+
+-5 -10 make-point
+dup x>> -5 "point x>> returns -5" assert=
+dup y>> -10 "point y>> returns -10" assert=
+drop
+
+"ffi-struct mixed-type getters" test-section
+
+42 3.14 7 make-mixed
+dup a>> 42 "mixed a>> returns 42" assert=
+dup b>> 3.14 "mixed b>> returns 3.14" assert=
+dup c>> 7 "mixed c>> returns 7" assert=
+drop
+
+"ffi-struct nested struct" test-section
+
+rect: ffi-struct{ origin: vector2 size: vector2 } ;
+
+1.0 2.0 make-vector2
+3.0 4.0 make-vector2
+make-rect
+dup rect? "rect? returns true for rect" assert-true
+dup type-of rect = "type-of returns rect type" assert-true
+dup origin>> vector2? "origin>> returns a vector2" assert-true
+dup origin>> x>> 1.0 "origin>> x>> returns 1.0" assert=
+dup origin>> y>> 2.0 "origin>> y>> returns 2.0" assert=
+dup size>> x>> 3.0 "size>> x>> returns 3.0" assert=
+dup size>> y>> 4.0 "size>> y>> returns 4.0" assert=
+drop
+
+"ffi-struct predicate returns false for other types" test-section
+
+f 42 vector2? "vector2? returns false for fixnum" assert-false
+f "hello" vector2? "vector2? returns false for string" assert-false
+f 10 20 make-point vector2? "vector2? returns false for different ffi-struct" assert-false
+
+"ffi-struct bool field getter" test-section
+
+flagged: ffi-struct{ value: i32 active: bool } ;
+
+99 t make-flagged
+dup value>> 99 "flagged value>> returns 99" assert=
+dup active>> "flagged active>> returns true" assert-true
+drop
+
+0 f make-flagged
+dup active>> not "flagged active>> returns false" assert-true
+drop
+
+"ffi-struct error on wrong arg types" test-section
+
+[ "hello" 2.0 make-vector2 ] "make-vector2 rejects string for f32 field" assert-error
+[ 1.0 2 make-vector2 ] "make-vector2 rejects fixnum for f32 field" assert-error
+
+"bind-sig with struct type" test-section
+
+\\ Helper to get the shared library path for the toy library.
+toy-lib-path: ( -- path ) [
+  environ "PWD" @get "/zig-out/ext/libtoy" #append
+  sys-info "os" @get "macos" = [ ".dylib" ] [ ".so" ] if #append
+] ;
+
+toy-lib-path lib-open
+
+\\ toy_vec2_length_sq takes struct arg, returns scalar
+dup "toy_vec2_length_sq" lib-symbol ffi{ vector2 -> f32 } bind-sig
+3.0 4.0 make-vector2 1 pick-n ffi-call
+25.0 "toy_vec2_length_sq(3,4) = 25.0" assert=
+drop
+
+"struct return-by-value" test-section
+
+\\ toy_vec2_add returns struct by value; verify via length_sq on result
+dup "toy_vec2_add" lib-symbol ffi{ vector2 vector2 -> vector2 } bind-sig
+
+\ stack: lib-handle add-sig
+1.0 2.0 make-vector2
+3.0 4.0 make-vector2
+2 pick-n ffi-call
+
+\ stack: lib-handle add-sig result
+dup vector2? "returned value is vector2" assert-true
+dup type-of vector2 = "return type-of is vector2" assert-true
+
+\ Verify fields by passing result to toy_vec2_length_sq: (4,6) => 4^2+6^2 = 52
+2 pick-n "toy_vec2_length_sq" lib-symbol ffi{ vector2 -> f32 } bind-sig
+\ stack: lib-handle add-sig result lsq-sig
+swap 1 pick-n ffi-call
+\ stack: lib-handle add-sig lsq-sig 52.0
+52.0 "vec2_add result fields correct (length_sq=52)" assert=
+drop drop
+
+"FFI return + getter" test-section
+
+\ Call toy_vec2_add(1,2 + 3,4) and read fields with getters
+dup "toy_vec2_add" lib-symbol ffi{ vector2 vector2 -> vector2 } bind-sig
+1.0 2.0 make-vector2
+3.0 4.0 make-vector2
+2 pick-n ffi-call
+dup x>> 4.0 "vec2_add result x>> = 4.0" assert=
+dup y>> 6.0 "vec2_add result y>> = 6.0" assert=
+drop drop
+
+"unknown type still rejected" test-section
+
+[ dup "toy_vec2_length_sq" lib-symbol ffi{ nonexistent -> f32 } bind-sig ]
+"unknown type in bind-sig" assert-error
+
+"struct in callback rejected" test-section
+
+[ [ drop 0.0 ] ffi{ vector2 -> f32 } ffi-callback ]
+"struct type in callback param" assert-error
+
+[ [ 1.0 2.0 make-vector2 ] ffi{ -> vector2 } ffi-callback ]
+"struct type in callback return" assert-error
+
+"mutable ffi-struct scalar setters" test-section
+
+mut-point: mutable ffi-struct{ x: i32 y: i32 } ;
+
+10 20 make-mut-point
+99 >>x
+dup x>> 99 ">>x sets x to 99" assert=
+dup y>> 20 ">>x leaves y unchanged" assert=
+drop
+
+"mutable ffi-struct float setters" test-section
+
+mut-vec: mutable ffi-struct{ x: f32 y: f32 } ;
+
+1.0 2.0 make-mut-vec
+9.5 >>x
+dup x>> 9.5 ">>x sets f32 field" assert=
+dup y>> 2.0 ">>x leaves y unchanged" assert=
+drop
+
+"mutable ffi-struct bool setter" test-section
+
+mut-flag: mutable ffi-struct{ value: i32 active: bool } ;
+
+42 t make-mut-flag
+f >>active
+dup active>> not ">>active sets bool to false" assert-true
+dup value>> 42 ">>active leaves value unchanged" assert=
+drop
+
+"mutable ffi-struct nested struct setter" test-section
+
+mut-rect: mutable ffi-struct{ origin: vector2 size: vector2 } ;
+
+1.0 2.0 make-vector2
+3.0 4.0 make-vector2
+make-mut-rect
+
+5.0 6.0 make-vector2 >>origin
+dup origin>> x>> 5.0 ">>origin replaces nested struct x" assert=
+dup origin>> y>> 6.0 ">>origin replaces nested struct y" assert=
+dup size>> x>> 3.0 ">>origin leaves size unchanged" assert=
+drop
+
+"mutable ffi-struct setter chaining" test-section
+
+10 20 make-mut-point
+99 >>x 88 >>y
+dup x>> 99 "chained >>x sets x" assert=
+dup y>> 88 "chained >>y sets y" assert=
+drop
+
+"immutable ffi-struct has no setters" test-section
+
+\ point is defined without mutable marker
+[ 10 20 make-point 99 >>x ] ">>x on immutable ffi-struct errors" assert-error
+
+resource-close
