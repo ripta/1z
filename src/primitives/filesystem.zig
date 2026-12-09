@@ -77,7 +77,15 @@ fn nativeListDirectory(ctx: *Context) anyerror!void {
         entries.append(alloc, .{ .array = pair }) catch return error.OutOfMemory;
     }
 
+    // The OS returns entries in on-disk order, which differs between filesystems. Sorting by name
+    // gives every platform the same listing.
+    std.mem.sort(Value, entries.items, {}, entryNameLessThan);
+
     try ctx.stack.push(.{ .array = entries.toOwnedSlice(alloc) catch return error.OutOfMemory });
+}
+
+fn entryNameLessThan(_: void, a: Value, b: Value) bool {
+    return std.mem.lessThan(u8, a.array[0].string, b.array[0].string);
 }
 
 /// delete-file ( path -- )
