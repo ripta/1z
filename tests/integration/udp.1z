@@ -62,8 +62,7 @@ udp-bound: ( port -- fd ) [
 [
   "127.0.0.1" 0 make-addr:udp resolve #first
   socket
-  \ SO_REUSEADDR: SOL_SOCKET=0xffff, SO_REUSEADDR=0x0004 on macOS
-  dup 0xffff 0x0004 1 native.setsockopt
+  dup "SOL_SOCKET" sock-const "SO_REUSEADDR" sock-const 1 native.setsockopt
   fd-close
 ] task-scope
 t "setsockopt did not error" assert-true

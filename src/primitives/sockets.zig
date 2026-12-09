@@ -665,7 +665,11 @@ fn nativeInetPton(ctx: *Context) anyerror!void {
 fn nativeSockConst(ctx: *Context) anyerror!void {
     const name = try helpers.popString(ctx);
 
-    const val: i64 = if (std.mem.eql(u8, name, "SOL_SOCKET"))
+    const val: i64 = if (std.mem.eql(u8, name, "AF_INET"))
+        std.posix.AF.INET
+    else if (std.mem.eql(u8, name, "AF_INET6"))
+        std.posix.AF.INET6
+    else if (std.mem.eql(u8, name, "SOL_SOCKET"))
         std.posix.SOL.SOCKET
     else if (std.mem.eql(u8, name, "SO_REUSEADDR"))
         std.posix.SO.REUSEADDR
