@@ -334,6 +334,7 @@ V{
 W{
 []
 acquire ( resource -- )
+add-hook ( on-variant quot -- )
 all-words ( -- array )
 and ( ? ? -- ? )
 array
@@ -448,6 +449,7 @@ method{
 min ( a1 a2 -- a )
 module
 module-cache
+module-loaded-hooks
 module>> ( instance -- value )
 module? ( val -- ? )
 mutable-map
@@ -467,6 +469,16 @@ no-matching-branch ( data -- error )
 not ( ? -- ? )
 number? ( val -- ? )
 odd? ( n -- ? )
+on ( -- type )
+on:exit ( -- on:exit )
+on:exit? ( val -- ? )
+on:module-loaded ( -- on:module-loaded )
+on:module-loaded? ( val -- ? )
+on:unhandled-error ( -- on:unhandled-error )
+on:unhandled-error? ( val -- ? )
+on:word-defined ( -- on:word-defined )
+on:word-defined? ( val -- ? )
+on? ( val -- ? )
 option ( -- type )
 option-payload ( -- type )
 option-payload>hash ( option-payload -- hash )
@@ -596,6 +608,7 @@ while ( ..a pred: ( ..a -- ..b ? ) body: ( ..b -- ..a ) -- ..b )
 with-input-stream ( stream quot -- )
 with-iterator ( iterator quot -- ... )
 with-output-stream ( stream quot -- )
+word-defined-hooks
 word-info ( -- type )
 word-info>hash ( word-info -- hash )
 word-info? ( val -- ? )

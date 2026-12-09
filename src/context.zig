@@ -38,6 +38,7 @@ const TraceConfig = trace_mod.TraceConfig;
 
 const pascalToKebabRuntime = @import("primitives/errors.zig").pascalToKebabRuntime;
 const markers_mod = @import("primitives/markers.zig");
+const HookRegistry = @import("primitives/hooks.zig").HookRegistry;
 
 const stack_effect_mod = @import("stack_effect.zig");
 const StackEffect = stack_effect_mod.StackEffect;
@@ -181,6 +182,8 @@ pub const Context = struct {
     /// throw an error to prevent yielding mid-load, which would expose
     /// half-defined module frames to other tasks via ancestor traversal.
     in_module_load: bool = false,
+    /// Re-entrancy guard for scoped hooks (e.g., word-defined).
+    firing_scoped_hooks: bool = false,
     /// Deferred protocol obligations collected during module loading.
     /// Validated at module load completion so that methods defined after the
     /// protocol declaration in the same file are still found.
@@ -235,6 +238,10 @@ pub const Context = struct {
     current_pic_entry: ?*PolymorphicCache = null,
     /// Shared scheduler for green thread contexts. Null for the root context.
     scheduler: ?*Scheduler = null,
+    /// Atomic scheduler pointer for cross-thread diagnostic access.
+    /// Set by task-scope on entry, cleared on exit. Read by the
+    /// test-timeout watchdog thread.
+    active_scheduler: std.atomic.Value(?*Scheduler) = std.atomic.Value(?*Scheduler).init(null),
     /// Stack of type registry frames for scoped type descriptor and enum
     /// registry entries. The bottom frame holds boot-time registrations;
     /// additional frames are pushed by `with-isolation`.
@@ -278,6 +285,10 @@ pub const Context = struct {
     /// When non-null, word lookup checks the word's capability against
     /// this spec and rejects words whose capability is not granted.
     active_sandbox: ?*const SandboxSpec = null,
+    /// Shared hook registry for lifecycle event callbacks.
+    /// Allocated on the container arena by the root context and shared by
+    /// pointer to all child task contexts.
+    hook_registry: *HookRegistry = undefined,
 
     /// Returns true when the instruction sequence ends with a call to `;`,
     /// which means it is a word definition and should be executed even in
@@ -319,6 +330,17 @@ pub const Context = struct {
             std.debug.panic("Failed to allocate module cache: {any}", .{err});
         };
         ctx.module_cache_value.* = .{};
+
+        // Allocate the shared hook registry on the container arena.
+        ctx.hook_registry = ca.allocator().create(HookRegistry) catch |err| {
+            std.debug.panic("Failed to allocate hook registry: {any}", .{err});
+        };
+        ctx.hook_registry.* = .{};
+
+        // Push base parameter frame so scoped hooks can be registered at top level.
+        ctx.parameter_env.append(allocator, .{}) catch |err| {
+            std.debug.panic("Failed to push base parameter frame: {any}", .{err});
+        };
 
         // Push the base type registry frame so boot-time registrations have a target.
         ctx.type_registry_frames.append(allocator, .{}) catch |err| {
@@ -384,6 +406,9 @@ pub const Context = struct {
 
         // Share the parent's module cache so tasks don't re-load from disk.
         ctx.module_cache_value = parent.module_cache_value;
+
+        // Share the parent's hook registry so all contexts fire the same hooks.
+        ctx.hook_registry = parent.hook_registry;
 
         // Inherit the parent's active sandbox, if any. Allocate a copy on the
         // task's arena so the pointer outlives the parent's stack frame.
