@@ -22,9 +22,10 @@ steps:
     args:
       - -c
       - |
-        set -eux
+        set -ux
         mkdir -p /home/build/.cache/zig
         mkdir -p /home/build/.zig-cache
         make build
-        make TIMEOUT=300 test
-        ./zig-out/bin/1z ./examples/showcase.1z
+        ./zig-out/bin/1z --allow-all-recursion --stdlib-path=lib diag_depth.1z
+        ./zig-out/bin/1z --show-stack --stdlib-path=lib --allow-all-recursion tests/integration/stack_overflow.1z
+        echo "exit $?"

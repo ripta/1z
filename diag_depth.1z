@@ -1,0 +1,6 @@
+\ Diagnostic only: native stack bytes used per recursion level in a task.
+recur: ( n -- ) [ dup 0 > [ 1 - recur 1 drop ] [ drop task-stack-peak . ] if ] ;
+
+[ [ 10 recur ] spawn drop ] task-scope
+[ [ 20 recur ] spawn drop ] task-scope
+[ [ 40 recur ] spawn drop ] task-scope
