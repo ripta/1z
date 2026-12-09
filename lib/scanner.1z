@@ -1,0 +1,81 @@
+\ lib/scanner.1z - Cursor abstraction for character-by-character string scanning
+
+\ Scanner struct: str is the input, position is the current offset
+scanner: struct{ str position } ;
+
+\\ Construct a scanner at position 0 over a string.
+<scanner>: ( str -- scanner ) [ 0 make-scanner ] ;
+
+\\ True if the scanner has consumed all input.
+at-end?: ( scanner -- ? ) [
+  dup position>> swap str>> #len >=
+] ;
+
+\\ Current character as a single-character string, or f at end.
+peek: ( scanner -- char/f ) [
+  dup at-end?
+  [ drop f ]
+  [ dup position>> swap str>> swap #nth ]
+  if
+] ;
+
+\\ Return a new scanner advanced by one character. No-op at end.
+advance: ( scanner -- scanner ) [
+  dup at-end?
+  [ ]
+  [ unmake-scanner 1 + make-scanner ]
+  if
+] ;
+
+\\ Return the remaining unconsumed portion of the input string.
+rest: ( scanner -- str ) [
+  dup position>> swap str>>
+  dup #len
+  <rot- swap #slice
+] ;
+
+\\ Consume characters while the predicate quotation returns true.
+\\ Returns the advanced scanner and the consumed substring.
+take-while: ( scanner quot -- scanner str ) [
+  over position>>
+  [
+    [ over peek dup f = [ drop f ] [ over call ] if ]
+    [ swap advance swap ] while
+    drop
+  ] dip
+  over position>>
+  2 pick-n str>>
+  -rot> #slice
+] ;
+
+\\ Advance past characters matching the predicate, discarding the consumed text.
+skip-while: ( scanner quot -- scanner ) [
+  take-while drop
+] ;
+
+\\ Consume an expected string prefix or throw an error.
+\\ Compares the prefix of remaining input against the expected string.
+expect: ( scanner str -- scanner ) [
+  over rest over #len
+  2dup swap #len swap <
+  [
+    2drop "expected \"" swap #append "\" but reached end of input" #append
+    f swap EInvalidArgument make-error throw
+  ] [
+    0 swap #slice
+    over over = not [
+      "expected \"" <rot- #append "\" but found \"" #append swap #append "\"" #append
+      f swap EInvalidArgument make-error throw
+    ] [
+      drop #len
+      [ unmake-scanner ] dip + make-scanner
+    ] if
+  ] if
+] ;
+
+\\ Debug representation of a scanner value.
+inspect: method{ scanner } [
+  dup position>> inspect
+  swap rest inspect
+  "<scanner pos=" <rot- #append " rest=" #append swap #append ">" #append
+] ;
