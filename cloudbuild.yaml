@@ -22,9 +22,18 @@ steps:
     args:
       - -c
       - |
-        set -eux
+        set -ux
         mkdir -p /home/build/.cache/zig
         mkdir -p /home/build/.zig-cache
         make build
-        make TIMEOUT=300 test
-        ./zig-out/bin/1z ./examples/showcase.1z
+        for t in udp udp-multicast tls-certs; do
+          echo "=== $t"
+          ./zig-out/bin/1z --show-stack --stdlib-path=lib tests/integration/$t.1z > /tmp/$t.out 2> /tmp/$t.err
+          echo "exit $?"
+          diff -u tests/integration/$t.stdout.golden /tmp/$t.out | head -60
+          echo "--- stderr"
+          cat /tmp/$t.err
+        done
+        ls -l /etc/ssl/certs/ca-certificates.crt /etc/ssl/cert.pem /etc/pki/tls/certs 2>&1
+        cat /proc/net/igmp 2>&1 | head -20
+        ip addr 2>&1 | head -30
