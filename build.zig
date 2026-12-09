@@ -97,6 +97,8 @@ pub fn build(b: *std.Build) void {
         .dest_dir = .{ .override = .{ .custom = "ext" } },
     });
 
+    const exe_runner = ExeRunner.init(b, exe, install_exe);
+
     // Integration tests
     const integration_test_step = b.step("integration-test", "Run integration tests");
     integration_test_step.dependOn(&run_lib_unit_tests.step);
@@ -183,7 +185,7 @@ pub fn build(b: *std.Build) void {
         }
 
         // Integration test: compare against golden file if it exists
-        const test_run = b.addRunArtifact(exe);
+        const test_run = exe_runner.addRun(b, file_path);
         // FFI tests dlopen zig-out/ext/libtoy.{dylib,so}; without this explicit
         // dependency, a test_run can race the install_toy_shared step and fail
         // before the shared object is in place.
@@ -313,7 +315,7 @@ pub fn build(b: *std.Build) void {
         }
 
         // Update golden: capture stdout and write to .stdout.golden file
-        const update_run = b.addRunArtifact(exe);
+        const update_run = exe_runner.addRun(b, b.fmt("update {s}", .{file_path}));
         update_run.step.dependOn(&install_toy_shared.step);
         if (show_stack) {
             update_run.addArg("--show-stack");
@@ -413,7 +415,7 @@ pub fn build(b: *std.Build) void {
         const golden_path = b.fmt("tests/formatting/{s}.golden", .{name_without_ext});
 
         // Formatter test: run formatter and compare against golden file
-        const fmt_run = b.addRunArtifact(exe);
+        const fmt_run = exe_runner.addRun(b, b.fmt("fmt {s}", .{input_path}));
         fmt_run.addArg("fmt");
         fmt_run.addArg("--stdout");
         fmt_run.addFileArg(b.path(input_path));
@@ -454,7 +456,7 @@ pub fn build(b: *std.Build) void {
         }
 
         // Update golden: capture stdout and write to .golden file
-        const update_fmt_run = b.addRunArtifact(exe);
+        const update_fmt_run = exe_runner.addRun(b, b.fmt("update fmt {s}", .{input_path}));
         update_fmt_run.addArg("fmt");
         update_fmt_run.addArg("--stdout");
         update_fmt_run.addFileArg(b.path(input_path));
@@ -463,6 +465,38 @@ pub fn build(b: *std.Build) void {
 
     update_fmt_golden_step.dependOn(&update_fmt_files.step);
 }
+
+/// Runs the installed 1z binary by path, for per-case test steps.
+///
+/// A run step that takes the binary as an artifact hashes all of it into its own cache manifest.
+/// With hundreds of cases that hashing cost more CPU than the cases themselves. A single stamp step
+/// hashes the binary once, and every case takes the stamp as an input instead, so a rebuilt binary
+/// still invalidates every cached result.
+const ExeRunner = struct {
+    path: []const u8,
+    install: *std.Build.Step,
+    stamp: std.Build.LazyPath,
+
+    fn init(b: *std.Build, exe: *std.Build.Step.Compile, install: *std.Build.Step.InstallArtifact) ExeRunner {
+        const stamp_run = b.addSystemCommand(&.{"cksum"});
+        stamp_run.setName("stamp 1z");
+        stamp_run.addArtifactArg(exe);
+
+        return .{
+            .path = b.getInstallPath(.bin, exe.out_filename),
+            .install = &install.step,
+            .stamp = stamp_run.captureStdOut(),
+        };
+    }
+
+    fn addRun(self: ExeRunner, b: *std.Build, name: []const u8) *std.Build.Step.Run {
+        const run = b.addSystemCommand(&.{self.path});
+        run.setName(b.fmt("run 1z {s}", .{name}));
+        run.step.dependOn(self.install);
+        run.addFileInput(self.stamp);
+        return run;
+    }
+};
 
 fn addFfiIncludePath(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     // @cInclude("ffi.h") needs an extra include path on macOS where the
