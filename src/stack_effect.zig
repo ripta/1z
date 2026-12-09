@@ -1,4 +1,5 @@
 const std = @import("std");
+const TypeValue = @import("value.zig").TypeValue;
 
 /// Represents a single parameter in a stack effect. Parameters can optionally
 /// have quotation annotations.
@@ -8,6 +9,9 @@ pub const StackEffectParam = struct {
     quotation_effect: ?*const StackEffect = null,
     /// True if name starts with ".." (a row variable like ..a, ..b)
     is_row_variable: bool = false,
+    /// If non-null, this parameter has a type annotation resolved to a TypeValue.
+    /// Mutually exclusive with quotation_effect.
+    type_annotation: ?*const TypeValue = null,
 
     /// Write parameter to writer.
     pub fn write(self: StackEffectParam, writer: anytype) anyerror!void {
@@ -15,12 +19,18 @@ pub const StackEffectParam = struct {
         if (self.quotation_effect) |effect| {
             try writer.writeAll(": ");
             try effect.write(writer);
+        } else if (self.type_annotation) |tv| {
+            try writer.writeAll(": ");
+            try writer.writeAll(tv.name);
         }
     }
 
     pub fn eql(self: StackEffectParam, other: StackEffectParam) bool {
         if (!std.mem.eql(u8, self.name, other.name)) return false;
         if (self.is_row_variable != other.is_row_variable) return false;
+
+        if (self.type_annotation != other.type_annotation) return false;
+
         if (self.quotation_effect == null and other.quotation_effect == null) return true;
         if (self.quotation_effect == null or other.quotation_effect == null) return false;
         return self.quotation_effect.?.eql(other.quotation_effect.?.*);
@@ -467,4 +477,55 @@ test "passThroughParams for dip (one pass-through)" {
     try std.testing.expectEqual(@as(usize, 1), result.len);
     try std.testing.expectEqual(@as(usize, 0), result.slice()[0].input_concrete_idx);
     try std.testing.expectEqual(@as(usize, 0), result.slice()[0].output_concrete_idx);
+}
+
+test "type_annotation write format" {
+    var tv = TypeValue{ .name = "fixnum", .descriptor = null };
+    const param = StackEffectParam{ .name = "n", .type_annotation = &tv };
+
+    var buf: [128]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try param.write(fbs.writer());
+    try std.testing.expectEqualStrings("n: fixnum", fbs.getWritten());
+}
+
+test "type_annotation in full stack effect" {
+    var tv = TypeValue{ .name = "fixnum", .descriptor = null };
+    const effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "n", .type_annotation = &tv },
+        },
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "m", .type_annotation = &tv },
+        },
+    };
+
+    var buf: [128]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try effect.write(fbs.writer());
+    try std.testing.expectEqualStrings("( n: fixnum -- m: fixnum )", fbs.getWritten());
+}
+
+test "type_annotation equality" {
+    var tv_a = TypeValue{ .name = "fixnum", .descriptor = null };
+    var tv_b = TypeValue{ .name = "string", .descriptor = null };
+    const a = StackEffectParam{ .name = "n", .type_annotation = &tv_a };
+    const b = StackEffectParam{ .name = "n", .type_annotation = &tv_a };
+    const c = StackEffectParam{ .name = "n", .type_annotation = &tv_b };
+    const d = StackEffectParam{ .name = "n" };
+
+    try std.testing.expect(a.eql(b));
+    try std.testing.expect(!a.eql(c));
+    try std.testing.expect(!a.eql(d));
+    try std.testing.expect(!d.eql(a));
+}
+
+test "type_annotation parameterized type" {
+    var tv = TypeValue{ .name = "array(fixnum)", .descriptor = null };
+    const param = StackEffectParam{ .name = "arr", .type_annotation = &tv };
+
+    var buf: [128]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try param.write(fbs.writer());
+    try std.testing.expectEqualStrings("arr: array(fixnum)", fbs.getWritten());
 }

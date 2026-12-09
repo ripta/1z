@@ -146,14 +146,49 @@ fn handleParseTimeError(c: *Context, err: anyerror) ParseError {
     return ParseError.ParseTimeExecutionError;
 }
 
-/// 5. Capture all values above the pre-depth stack as `push_literal` instructions
+/// Scan backwards through `instructions` past markers and doc_strings to find a
+/// stack_effect literal. If found, remove it and return a heap-allocated pointer
+/// to the effect. Otherwise, return null.
+fn extractPrecedingEffect(instructions: *std.ArrayListUnmanaged(Instruction), allocator: Allocator) ?*const StackEffect {
+    var i = instructions.items.len;
+    while (i > 0) {
+        i -= 1;
+
+        const item = instructions.items[i];
+        if (item.op == .push_literal) {
+            switch (item.op.push_literal) {
+                .stack_effect => |se| {
+                    const effect_ptr = allocator.create(StackEffect) catch return null;
+                    effect_ptr.* = se;
+                    // Remove the stack_effect instruction by shifting subsequent items down
+                    std.mem.copyForwards(
+                        Instruction,
+                        instructions.items[i .. instructions.items.len - 1],
+                        instructions.items[i + 1 .. instructions.items.len],
+                    );
+                    instructions.items.len -= 1;
+                    return effect_ptr;
+                },
+                .marker, .doc_string => continue,
+                else => return null,
+            }
+        } else {
+            return null;
+        }
+    }
+
+    return null;
+}
+
+/// Capture all values above the pre-depth stack as `push_literal` instructions
 ///
-/// NOTE(ripta): The `call_word` acts as a barrier: the parse-time word can only reach back
-///              to literals that appear after the last `call_word` in the pending
-///              instruction stream. This prevents reordering when `push_literals` and
-///              `call_words` are interleaved.
-/// Scan backwards through pending instructions for a parse-time or
-/// parse-time-only marker literal, stopping at call_word barriers.
+/// The `call_word` acts as a barrier: the parse-time word can only reach back
+/// to literals that appear after the last `call_word` in the pending instruction
+/// stream. This prevents reordering when `push_literals` and `call_words` are
+/// interleaved.
+///
+/// Scan backwards through pending instructions for a parse-time or parse-time-
+/// only marker literal, stopping at call_word barriers.
 fn hasParseTimeMarkerInTrail(instructions: []const Instruction) bool {
     var i = instructions.len;
     while (i > 0) {
@@ -359,19 +394,26 @@ pub fn parseTopLevel(allocator: Allocator, tokenizer: *Tokenizer, ctx: ?*Context
         const line = tok.line;
         const column = tok.column;
         if (std.mem.eql(u8, token, "[")) {
+            const preceding_effect = extractPrecedingEffect(&instructions, allocator);
             if (ctx) |c| {
                 if (hasParseTimeMarkerInTrail(instructions.items)) {
                     const old = c.parsing_parse_time_def;
                     c.parsing_parse_time_def = true;
-                    const quotation = try parseQuotation(allocator, tokenizer, ctx, line);
+
+                    var quotation = try parseQuotation(allocator, tokenizer, ctx, line);
                     c.parsing_parse_time_def = old;
+
+                    if (quotation.effect == null) quotation.effect = preceding_effect;
                     instructions.append(allocator, .{ .op = .{ .push_literal = .{ .quotation = quotation } }, .line = line, .column = column }) catch return ParseError.OutOfMemory;
                 } else {
-                    const quotation = try parseQuotation(allocator, tokenizer, ctx, line);
+                    var quotation = try parseQuotation(allocator, tokenizer, ctx, line);
+
+                    if (quotation.effect == null) quotation.effect = preceding_effect;
                     instructions.append(allocator, .{ .op = .{ .push_literal = .{ .quotation = quotation } }, .line = line, .column = column }) catch return ParseError.OutOfMemory;
                 }
             } else {
-                const quotation = try parseQuotation(allocator, tokenizer, ctx, line);
+                var quotation = try parseQuotation(allocator, tokenizer, ctx, line);
+                if (quotation.effect == null) quotation.effect = preceding_effect;
                 instructions.append(allocator, .{ .op = .{ .push_literal = .{ .quotation = quotation } }, .line = line, .column = column }) catch return ParseError.OutOfMemory;
             }
         } else if (std.mem.eql(u8, token, "]")) {
@@ -381,8 +423,8 @@ pub fn parseTopLevel(allocator: Allocator, tokenizer: *Tokenizer, ctx: ?*Context
             instructions.append(allocator, .{ .op = .{ .push_literal = .{ .array = arr } }, .line = line, .column = column }) catch return ParseError.OutOfMemory;
         } else if (std.mem.eql(u8, token, "}")) {
             return ParseError.UnmatchedCloseBrace;
-        } else if (std.mem.eql(u8, token, "(")) {
-            const effect = try parseStackEffect(allocator, tokenizer, ctx, line);
+        } else if (std.mem.eql(u8, token, "(") and ctx == null) {
+            const effect = try parseStackEffect(allocator, tokenizer, null, line);
             instructions.append(allocator, .{ .op = .{ .push_literal = .{ .stack_effect = effect } }, .line = line, .column = column }) catch return ParseError.OutOfMemory;
         } else if (std.mem.eql(u8, token, ")")) {
             return ParseError.UnmatchedCloseParen;
@@ -468,19 +510,24 @@ pub fn parseQuotationUntil(allocator: Allocator, tokenizer: *Tokenizer, ctx: ?*C
             return Quotation{ .instructions = instrs, .effect = quotation_effect };
         } else if (std.mem.eql(u8, token, "[")) {
             is_first_token = false;
+            const preceding_effect = extractPrecedingEffect(&instructions, allocator);
+
             if (ctx) |c| {
                 if (hasParseTimeMarkerInTrail(instructions.items)) {
                     const old = c.parsing_parse_time_def;
                     c.parsing_parse_time_def = true;
-                    const nested = try parseQuotation(allocator, tokenizer, ctx, line);
+                    var nested = try parseQuotation(allocator, tokenizer, ctx, line);
                     c.parsing_parse_time_def = old;
+                    if (nested.effect == null) nested.effect = preceding_effect;
                     instructions.append(allocator, .{ .op = .{ .push_literal = .{ .quotation = nested } }, .line = line, .column = column }) catch return ParseError.OutOfMemory;
                 } else {
-                    const nested = try parseQuotation(allocator, tokenizer, ctx, line);
+                    var nested = try parseQuotation(allocator, tokenizer, ctx, line);
+                    if (nested.effect == null) nested.effect = preceding_effect;
                     instructions.append(allocator, .{ .op = .{ .push_literal = .{ .quotation = nested } }, .line = line, .column = column }) catch return ParseError.OutOfMemory;
                 }
             } else {
-                const nested = try parseQuotation(allocator, tokenizer, ctx, line);
+                var nested = try parseQuotation(allocator, tokenizer, ctx, line);
+                if (nested.effect == null) nested.effect = preceding_effect;
                 instructions.append(allocator, .{ .op = .{ .push_literal = .{ .quotation = nested } }, .line = line, .column = column }) catch return ParseError.OutOfMemory;
             }
         } else if (std.mem.eql(u8, token, "]")) {
@@ -491,15 +538,13 @@ pub fn parseQuotationUntil(allocator: Allocator, tokenizer: *Tokenizer, ctx: ?*C
             instructions.append(allocator, .{ .op = .{ .push_literal = .{ .array = arr } }, .line = line, .column = column }) catch return ParseError.OutOfMemory;
         } else if (std.mem.eql(u8, token, "}")) {
             return ParseError.UnmatchedCloseBrace;
-        } else if (std.mem.eql(u8, token, "(")) {
-            const effect = try parseStackEffect(allocator, tokenizer, ctx, line);
+        } else if (std.mem.eql(u8, token, "(") and ctx == null) {
+            const effect = try parseStackEffect(allocator, tokenizer, null, line);
             if (is_first_token) {
-                // Leading stack effect becomes the quotation's declared effect
                 const effect_ptr = allocator.create(StackEffect) catch return ParseError.OutOfMemory;
                 effect_ptr.* = effect;
                 quotation_effect = effect_ptr;
             } else {
-                // Non-leading stack effect is pushed as a value
                 instructions.append(allocator, .{ .op = .{ .push_literal = .{ .stack_effect = effect } }, .line = line, .column = column }) catch return ParseError.OutOfMemory;
             }
             is_first_token = false;
@@ -531,7 +576,19 @@ pub fn parseQuotationUntil(allocator: Allocator, tokenizer: *Tokenizer, ctx: ?*C
                                     };
                                     return ParseError.ParseTimeExecutionError;
                                 }
+                                const was_first_token = is_first_token;
                                 try executeParseTimeWord(c, word, tokenizer, &instructions, allocator, line);
+
+                                if (was_first_token and instructions.items.len > 0) {
+                                    const last = instructions.items[instructions.items.len - 1];
+                                    if (last.op == .push_literal and last.op.push_literal == .stack_effect) {
+                                        const effect_ptr = allocator.create(StackEffect) catch return ParseError.OutOfMemory;
+                                        effect_ptr.* = last.op.push_literal.stack_effect;
+                                        quotation_effect = effect_ptr;
+                                        instructions.items.len -= 1;
+                                    }
+                                }
+
                                 is_first_token = false;
 
                                 if (has_pending_docs) {
@@ -560,6 +617,33 @@ pub fn parseQuotationUntil(allocator: Allocator, tokenizer: *Tokenizer, ctx: ?*C
     return ParseError.UnmatchedOpenBracket;
 }
 
+/// Resolve a type annotation token to a TypeValue pointer by looking up
+/// the word in the context.
+///
+/// Returns null if ctx is null, as is in unit tests, or if the word is
+/// not found, or if the word not is a type.
+fn resolveTypeAnnotation(ctx: ?*Context, token: []const u8) ?*const value_mod.TypeValue {
+    const c = ctx orelse return null;
+    if (c.lookupWord(token)) |word| {
+        if (word.parse_time) {
+            const old_tokenizer = c.parse_tokenizer;
+            defer c.parse_tokenizer = old_tokenizer;
+
+            const pre_depth = c.stack.depth();
+            switch (word.action) {
+                .native => |func| func(c) catch return null,
+                .compound => |instrs| c.executeQuotation(.{ .instructions = instrs }) catch return null,
+            }
+            const post_depth = c.stack.depth();
+            if (post_depth > pre_depth) {
+                const val = c.stack.pop() catch return null;
+                if (val == .type_val) return val.type_val;
+            }
+        }
+    }
+    return null;
+}
+
 /// Parse a stack effect with support for quotation annotations.
 /// Handles nested parentheses for syntax like:
 ///   ( try-quot recover-quot: ( error -- ) -- )
@@ -573,6 +657,7 @@ pub fn parseStackEffect(allocator: Allocator, tokenizer: *Tokenizer, ctx: ?*Cont
 
     var current_list = &inputs;
     var pending_param_name: ?[]const u8 = null;
+    var pending_is_annotated: bool = false;
 
     while (nextTokenOrYield(tokenizer)) |tok| {
         if (tok.kind == .doc_comment) continue;
@@ -592,11 +677,16 @@ pub fn parseStackEffect(allocator: Allocator, tokenizer: *Tokenizer, ctx: ?*Cont
                 };
                 current_list.append(allocator, param) catch return ParseError.OutOfMemory;
                 pending_param_name = null;
+                pending_is_annotated = false;
             } else {
                 // Unexpected ( without a parameter name
                 return ParseError.OutOfMemory;
             }
         } else if (std.mem.eql(u8, token, ")")) {
+            if (pending_is_annotated) {
+                // Annotation colon without a type following
+                return ParseError.OutOfMemory;
+            }
             // Flush any pending parameter
             if (pending_param_name) |name| {
                 current_list.append(allocator, .{ .name = name, .is_row_variable = stack_effect_mod.isRowVariable(name) }) catch return ParseError.OutOfMemory;
@@ -607,26 +697,41 @@ pub fn parseStackEffect(allocator: Allocator, tokenizer: *Tokenizer, ctx: ?*Cont
                 .outputs = outputs.toOwnedSlice(allocator) catch return ParseError.OutOfMemory,
             };
         } else if (std.mem.eql(u8, token, "--")) {
+            if (pending_is_annotated) {
+                // Annotation colon without a type following
+                return ParseError.OutOfMemory;
+            }
             // Flush pending parameter before switching
             if (pending_param_name) |name| {
                 current_list.append(allocator, .{ .name = name, .is_row_variable = stack_effect_mod.isRowVariable(name) }) catch return ParseError.OutOfMemory;
                 pending_param_name = null;
             }
             current_list = &outputs;
+        } else if (pending_param_name) |name| {
+            if (pending_is_annotated) {
+                const type_val = resolveTypeAnnotation(ctx, token);
+                current_list.append(allocator, .{
+                    .name = name,
+                    .type_annotation = type_val,
+                    .is_row_variable = stack_effect_mod.isRowVariable(name),
+                }) catch return ParseError.OutOfMemory;
+                pending_param_name = null;
+                pending_is_annotated = false;
+            } else if (token.len > 0 and token[token.len - 1] == ':') {
+                current_list.append(allocator, .{ .name = name, .is_row_variable = stack_effect_mod.isRowVariable(name) }) catch return ParseError.OutOfMemory;
+                pending_param_name = allocator.dupe(u8, token[0 .. token.len - 1]) catch return ParseError.OutOfMemory;
+                pending_is_annotated = true;
+            } else {
+                current_list.append(allocator, .{ .name = name, .is_row_variable = stack_effect_mod.isRowVariable(name) }) catch return ParseError.OutOfMemory;
+                pending_param_name = allocator.dupe(u8, token) catch return ParseError.OutOfMemory;
+                pending_is_annotated = false;
+            }
         } else if (token.len > 0 and token[token.len - 1] == ':') {
-            // Flush previous pending parameter (if any)
-            if (pending_param_name) |name| {
-                current_list.append(allocator, .{ .name = name, .is_row_variable = stack_effect_mod.isRowVariable(name) }) catch return ParseError.OutOfMemory;
-            }
-            // This is a parameter name with annotation (strip the colon)
             pending_param_name = allocator.dupe(u8, token[0 .. token.len - 1]) catch return ParseError.OutOfMemory;
+            pending_is_annotated = true;
         } else {
-            // Flush previous pending parameter (if any)
-            if (pending_param_name) |name| {
-                current_list.append(allocator, .{ .name = name, .is_row_variable = stack_effect_mod.isRowVariable(name) }) catch return ParseError.OutOfMemory;
-            }
-            // Regular parameter name
             pending_param_name = allocator.dupe(u8, token) catch return ParseError.OutOfMemory;
+            pending_is_annotated = false;
         }
     }
 
@@ -970,15 +1075,15 @@ test "parse top level with stack effect" {
     var tokenizer = Tokenizer.init("foo: ( n -- n ) [ 1 ]");
     const instrs = try parseTopLevel(arena.allocator(), &tokenizer, null);
 
-    try std.testing.expectEqual(@as(usize, 3), instrs.len);
+    try std.testing.expectEqual(@as(usize, 2), instrs.len);
     try std.testing.expectEqualStrings("foo", instrs[0].op.push_literal.symbol);
 
-    const effect = instrs[1].op.push_literal.stack_effect;
-    try std.testing.expectEqual(@as(usize, 1), effect.inputs.len);
-    try std.testing.expectEqual(@as(usize, 1), effect.outputs.len);
-    try std.testing.expectEqualStrings("n", effect.inputs[0].name);
-
-    try std.testing.expectEqual(@as(usize, 1), instrs[2].op.push_literal.quotation.instructions.len);
+    const quot = instrs[1].op.push_literal.quotation;
+    try std.testing.expect(quot.effect != null);
+    try std.testing.expectEqual(@as(usize, 1), quot.effect.?.inputs.len);
+    try std.testing.expectEqual(@as(usize, 1), quot.effect.?.outputs.len);
+    try std.testing.expectEqualStrings("n", quot.effect.?.inputs[0].name);
+    try std.testing.expectEqual(@as(usize, 1), quot.instructions.len);
 }
 
 test "parse top level with comments" {
