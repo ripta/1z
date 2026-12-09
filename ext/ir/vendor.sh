@@ -12,7 +12,7 @@ git clone --depth 1 "$REPO" "$UPSTREAM"
 IR_COMMIT=$(git -C "$UPSTREAM" rev-parse HEAD)
 echo "Commit: $IR_COMMIT"
 
-mkdir -p "$DEST/generated" "$DEST/dynasm"
+mkdir -p "$DEST/generated/x64" "$DEST/generated/x86" "$DEST/dynasm"
 
 # Headers
 for f in ir.h ir_private.h ir_builder.h ir_fold.h ir_elf.h ir_x86.h ir_aarch64.h; do
@@ -46,8 +46,13 @@ cc -o "$TMPDIR/minilua-$$" "$DEST/dynasm/minilua.c" -lm
 echo "Generating ir_emit_aarch64.h..."
 "$TMPDIR/minilua-$$" "$DEST/dynasm/dynasm.lua" -M -o "$DEST/generated/ir_emit_aarch64.h" "$DEST/ir_aarch64.dasc"
 
-echo "Generating ir_emit_x86.h..."
-"$TMPDIR/minilua-$$" "$DEST/dynasm/dynasm.lua" -M -o "$DEST/generated/ir_emit_x86.h" "$DEST/ir_x86.dasc"
+# DynASM picks the x86 architecture from `.if X64` at generation time, so x86_64 and 32-bit x86
+# each get their own encoder. Without -D X64 the x86_64 build would emit 32-bit instructions.
+echo "Generating x64/ir_emit_x86.h..."
+"$TMPDIR/minilua-$$" "$DEST/dynasm/dynasm.lua" -M -D X64 -o "$DEST/generated/x64/ir_emit_x86.h" "$DEST/ir_x86.dasc"
+
+echo "Generating x86/ir_emit_x86.h..."
+"$TMPDIR/minilua-$$" "$DEST/dynasm/dynasm.lua" -M -o "$DEST/generated/x86/ir_emit_x86.h" "$DEST/ir_x86.dasc"
 
 echo "Building gen_ir_fold_hash..."
 cc -o "$TMPDIR/gen_ir_fold_hash-$$" "$DEST/gen_ir_fold_hash.c" -I "$DEST" -lm

@@ -27,7 +27,8 @@ cc -o /tmp/minilua dynasm/minilua.c -lm
 
 # Generate DynASM output
 /tmp/minilua dynasm/dynasm.lua -M -o generated/ir_emit_aarch64.h ir_aarch64.dasc
-/tmp/minilua dynasm/dynasm.lua -M -o generated/ir_emit_x86.h ir_x86.dasc
+/tmp/minilua dynasm/dynasm.lua -M -D X64 -o generated/x64/ir_emit_x86.h ir_x86.dasc
+/tmp/minilua dynasm/dynasm.lua -M -o generated/x86/ir_emit_x86.h ir_x86.dasc
 
 # Build and run fold hash generator
 cc -o /tmp/gen_ir_fold_hash gen_ir_fold_hash.c -I . -lm
