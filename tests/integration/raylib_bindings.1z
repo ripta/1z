@@ -1,0 +1,32 @@
+use "testing" ;
+use "ffi" ;
+use "raylib/types" ;
+
+"Color struct" test-section
+
+255 0 128 200 make-Color
+dup Color? "make-Color creates a Color" assert-true
+dup r>> 255 "Color r>>" assert=
+dup g>> 0 "Color g>>" assert=
+dup b>> 128 "Color b>>" assert=
+dup a>> 200 "Color a>>" assert=
+drop
+
+"raylib symbol resolution" test-section
+
+\ raylib is optional, so this prints the same output whether or not it is installed.
+[
+  [ "raylib" lib-open ] try
+  dup result:ok? [
+    unwrap-or-throw
+    dup "InitWindow" lib-symbol resource?
+    over "CloseWindow" lib-symbol resource? and
+    over "ClearBackground" lib-symbol resource? and
+    over "DrawRectangle" lib-symbol resource? and
+    over "IsKeyPressed" lib-symbol resource? and
+    over "SetTargetFPS" lib-symbol resource? and
+    swap resource-close
+  ] [
+    drop t
+  ] if
+] call "raylib symbols resolve when the library is installed" assert-true

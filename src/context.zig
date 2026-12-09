@@ -1891,9 +1891,15 @@ pub const Context = struct {
     fn inferQuotationDeltaImpl(self: *Context, quot: Quotation, depth: u32, enclosing_effect: ?*const StackEffect) ?i64 {
         if (depth >= MAX_INFERENCE_DEPTH) return null;
 
+        // This runs on every call of a word with a quotation parameter, so the shadow stack starts
+        // in a stack buffer. Heap allocations here dominated loop-heavy programs in Debug builds,
+        // where the debug allocator captures a stack trace for each one.
+        var shadow_fallback = std.heap.stackFallback(32 * @sizeOf(SlotType), self.allocator);
+        const shadow_alloc = shadow_fallback.get();
+
         var delta: i64 = 0;
         var shadow = std.ArrayListUnmanaged(SlotType){};
-        defer shadow.deinit(self.allocator);
+        defer shadow.deinit(shadow_alloc);
 
         if (enclosing_effect) |eff| {
             for (eff.inputs) |param| {
@@ -1902,7 +1908,7 @@ pub const Context = struct {
                     .{ .known = qe }
                 else
                     .unknown;
-                shadow.append(self.allocator, slot) catch {};
+                shadow.append(shadow_alloc, slot) catch {};
             }
         }
 
@@ -1923,7 +1929,7 @@ pub const Context = struct {
                         },
                         else => .unknown,
                     };
-                    shadow.append(self.allocator, slot) catch {
+                    shadow.append(shadow_alloc, slot) catch {
                         shadow.clearRetainingCapacity();
                     };
                 },
@@ -1932,12 +1938,12 @@ pub const Context = struct {
                         if (self.lookupWord(name)) |word| {
                             if (word.stack_effect) |word_effect| {
                                 const word_delta = word_effect.concreteDelta();
-                                if (applyShuffleShadow(&shadow, self.allocator, shuffle)) {
+                                if (applyShuffleShadow(&shadow, shadow_alloc, shuffle)) {
                                     delta += word_delta;
                                     continue;
                                 }
                                 delta += word_delta;
-                                self.adjustShadowStack(&shadow, word_delta);
+                                adjustShadowStack(&shadow, shadow_alloc, word_delta);
                                 continue;
                             }
                         }
@@ -1948,7 +1954,7 @@ pub const Context = struct {
                             if (self.resolveTransparentDelta(word, &shadow)) |resolved| {
                                 delta += resolved.delta;
                                 if (word.stack_effect) |word_effect| {
-                                    self.adjustShadowForTransparent(&shadow, word_effect, resolved.quot_delta);
+                                    adjustShadowForTransparent(&shadow, shadow_alloc, word_effect, resolved.quot_delta);
                                 }
                             } else {
                                 return null;
@@ -1957,14 +1963,14 @@ pub const Context = struct {
                             if (!word_effect.hasBalancedRowVariables()) {
                                 if (self.resolveUnbalancedDelta(word_effect, &shadow)) |resolved_delta| {
                                     delta += resolved_delta;
-                                    self.adjustShadowStack(&shadow, resolved_delta);
+                                    adjustShadowStack(&shadow, shadow_alloc, resolved_delta);
                                 } else {
                                     return null;
                                 }
                             } else {
                                 const word_delta = word_effect.concreteDelta();
                                 delta += word_delta;
-                                self.adjustShadowStack(&shadow, word_delta);
+                                adjustShadowStack(&shadow, shadow_alloc, word_delta);
                             }
                         } else {
                             return null;
@@ -2088,14 +2094,14 @@ pub const Context = struct {
         return null;
     }
 
-    fn adjustShadowStack(self: *Context, shadow: *std.ArrayListUnmanaged(SlotType), delta: i64) void {
+    fn adjustShadowStack(shadow: *std.ArrayListUnmanaged(SlotType), allocator: Allocator, delta: i64) void {
         if (delta < 0) {
             const to_remove: usize = @intCast(@min(-delta, @as(i64, @intCast(shadow.items.len))));
             shadow.shrinkRetainingCapacity(shadow.items.len - to_remove);
         } else if (delta > 0) {
             const to_add: usize = @intCast(delta);
             for (0..to_add) |_| {
-                shadow.append(self.allocator, .unknown) catch {
+                shadow.append(allocator, .unknown) catch {
                     shadow.clearRetainingCapacity();
                     return;
                 };
@@ -2103,7 +2109,7 @@ pub const Context = struct {
         }
     }
 
-    fn adjustShadowForTransparent(self: *Context, shadow: *std.ArrayListUnmanaged(SlotType), effect: StackEffect, quot_delta: i64) void {
+    fn adjustShadowForTransparent(shadow: *std.ArrayListUnmanaged(SlotType), allocator: Allocator, effect: StackEffect, quot_delta: i64) void {
         const StackEffectMod = @import("stack_effect.zig");
         const concrete_inputs = effect.concreteInputCount();
         const concrete_outputs = effect.concreteOutputCount();
@@ -2111,7 +2117,7 @@ pub const Context = struct {
 
         if (pass_throughs.len == 0) {
             const total_delta = -@as(i64, @intCast(concrete_inputs)) + @as(i64, @intCast(concrete_outputs)) + quot_delta;
-            self.adjustShadowStack(shadow, total_delta);
+            adjustShadowStack(shadow, allocator, total_delta);
             return;
         }
 
@@ -2134,7 +2140,7 @@ pub const Context = struct {
         } else if (quot_delta > 0) {
             const to_add: usize = @intCast(quot_delta);
             for (0..to_add) |_| {
-                shadow.append(self.allocator, .unknown) catch {
+                shadow.append(allocator, .unknown) catch {
                     shadow.clearRetainingCapacity();
                     return;
                 };
@@ -2153,7 +2159,7 @@ pub const Context = struct {
                 }
             }
 
-            shadow.append(self.allocator, slot) catch {
+            shadow.append(allocator, slot) catch {
                 shadow.clearRetainingCapacity();
                 return;
             };

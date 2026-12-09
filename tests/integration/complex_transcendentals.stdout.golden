@@ -1,0 +1,75 @@
+=== exp: pure real ===
+PASS: exp(1+0i) real ~ e
+PASS: exp(1+0i) imag ~ 0
+PASS: exp(0+0i) real = 1
+PASS: exp(0+0i) imag = 0
+=== exp: Euler's formula ===
+PASS: exp(i*pi) real ~ -1
+PASS: exp(i*pi) imag ~ 0
+=== exp: general complex ===
+PASS: exp(1+i) real
+PASS: exp(1+i) imag
+=== log: basic ===
+PASS: log(1+0i) real ~ 0
+PASS: log(1+0i) imag ~ 0
+=== log: of e ===
+PASS: log(e+0i) real ~ 1
+PASS: log(e+0i) imag ~ 0
+=== log: branch cut ===
+PASS: log(-1) real ~ 0
+PASS: log(-1) imag ~ pi
+=== log: general complex ===
+PASS: log(i) real ~ 0
+PASS: log(i) imag ~ pi/2
+=== sqrt: positive real ===
+PASS: sqrt(4+0i) real ~ 2
+PASS: sqrt(4+0i) imag ~ 0
+=== sqrt: branch cut ===
+PASS: sqrt(-1) real ~ 0
+PASS: sqrt(-1) imag ~ 1
+=== sqrt: general complex ===
+PASS: sqrt(i) real ~ sqrt(2)/2
+PASS: sqrt(i) imag ~ sqrt(2)/2
+=== sqrt: round-trip ===
+PASS: sqrt round-trip real
+PASS: sqrt round-trip imag
+=== exp-log: round-trip ===
+PASS: exp(log(z)) round-trip real
+PASS: exp(log(z)) round-trip imag
+=== sin: pure real ===
+PASS: sin(0) real ~ 0
+PASS: sin(0) imag ~ 0
+PASS: sin(pi) real ~ 0
+PASS: sin(pi) imag ~ 0
+=== sin: pure imaginary ===
+PASS: sin(i) real ~ 0
+PASS: sin(i) imag ~ sinh(1)
+=== sin: general complex ===
+PASS: sin(1+i) real
+PASS: sin(1+i) imag
+=== cos: pure real ===
+PASS: cos(0) real ~ 1
+PASS: cos(0) imag ~ 0
+=== cos: pure imaginary ===
+PASS: cos(i) real ~ cosh(1)
+PASS: cos(i) imag ~ 0
+=== cos: general complex ===
+PASS: cos(1+i) real
+PASS: cos(1+i) imag
+=== sin-cos: identity ===
+PASS: sin^2+cos^2 real ~ 1
+PASS: sin^2+cos^2 imag ~ 0
+=== pow: integer power ===
+PASS: z^2 real ~ z*z real
+PASS: z^2 imag ~ z*z imag
+=== pow: fractional power ===
+PASS: z^0.5 real ~ sqrt(z) real
+PASS: z^0.5 imag ~ sqrt(z) imag
+=== pow: complex exponent ===
+PASS: i^i real ~ e^(-pi/2)
+PASS: i^i imag ~ 0
+=== pow: mixed types ===
+PASS: float^complex real
+PASS: float^complex imag
+PASS: complex^fixnum real
+PASS: complex^fixnum imag

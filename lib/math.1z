@@ -8,9 +8,9 @@ tau: ( -- f ) [ 6.283185307179586 ] ;
 e: ( -- f ) [ 2.718281828459045 ] ;
 
 \\ Sine.
-sin: ( n -- f ) [ native.sin ] ;
+sin: generic ( n -- f ) [ native.sin ] ;
 \\ Cosine.
-cos: ( n -- f ) [ native.cos ] ;
+cos: generic ( n -- f ) [ native.cos ] ;
 \\ Tangent.
 tan: ( n -- f ) [ native.tan ] ;
 \\ Arcsine.
@@ -23,18 +23,18 @@ atan: ( n -- f ) [ native.atan ] ;
 atan2: ( y x -- f ) [ native.atan2 ] ;
 
 \\ Natural exponential (e^n).
-exp: ( n -- f ) [ native.exp ] ;
+exp: generic ( n -- f ) [ native.exp ] ;
 \\ Natural logarithm.
-log: ( n -- f ) [ native.log ] ;
+log: generic ( n -- f ) [ native.log ] ;
 \\ Base-2 logarithm.
 log2: ( n -- f ) [ native.log2 ] ;
 \\ Base-10 logarithm.
 log10: ( n -- f ) [ native.log10 ] ;
 
 \\ Square root.
-sqrt: ( n -- f ) [ native.sqrt ] ;
+sqrt: generic ( n -- f ) [ native.sqrt ] ;
 \\ Exponentiation.
-pow: ( base exp -- f ) [ native.pow ] ;
+pow: generic ( base exp -- f ) [ native.pow ] ;
 
 \\ Round toward negative infinity.
 floor: ( n -- f ) [ native.floor ] ;
