@@ -2,10 +2,10 @@
 ** This file has been pre-processed with DynASM.
 ** https://luajit.org/dynasm.html
 ** DynASM version 1.5.0, DynASM x64 version 1.5.0
-** DO NOT EDIT! The original file is in "ir_x86.dasc".
+** DO NOT EDIT! The original file is in "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc".
 */
 
-#line 1 "ir_x86.dasc"
+#line 1 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 /*
  * IR - Lightweight JIT Compilation Framework
  * (x86/x86_64 native code generator based on DynAsm)
@@ -18,7 +18,7 @@
 #if DASM_VERSION != 10500
 #error "Version mismatch between DynASM and included encoding engine"
 #endif
-#line 10 "ir_x86.dasc"
+#line 10 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.else
 //|.arch x86
 //|.endif
@@ -1452,7 +1452,7 @@ static const unsigned char dasm_actions[29126] = {
   237,255
 };
 
-#line 15 "ir_x86.dasc"
+#line 15 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.globals ir_lb
 enum {
   ir_lbdouble_neg_const,
@@ -1464,14 +1464,14 @@ enum {
   ir_lbu2f_const,
   ir_lb_MAX
 };
-#line 16 "ir_x86.dasc"
+#line 16 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.section code, cold_code, rodata, jmp_table
 #define DASM_SECTION_CODE	0
 #define DASM_SECTION_COLD_CODE	1
 #define DASM_SECTION_RODATA	2
 #define DASM_SECTION_JMP_TABLE	3
 #define DASM_MAXSECTION		4
-#line 17 "ir_x86.dasc"
+#line 17 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 
 //|.define IR_LOOP_ALIGNMENT, 16
 
@@ -2731,6 +2731,7 @@ int ir_get_target_constraints(ir_ctx *ctx, ir_ref ref, ir_target_constraints *co
 	int flags = IR_USE_MUST_BE_IN_REG | IR_OP1_MUST_BE_IN_REG | IR_OP2_MUST_BE_IN_REG | IR_OP3_MUST_BE_IN_REG;
 	const ir_proto_t *proto;
 	const ir_call_conv_dsc *cc;
+	ir_ref next;
 
 	constraints->def_reg = IR_REG_NONE;
 	constraints->hints_count = 0;
@@ -2803,9 +2804,11 @@ int ir_get_target_constraints(ir_ctx *ctx, ir_ref ref, ir_target_constraints *co
 			flags = IR_DEF_REUSES_OP1_REG | IR_USE_MUST_BE_IN_REG | IR_OP1_SHOULD_BE_IN_REG | IR_OP2_MUST_BE_IN_REG;
 op2_const:
 			insn = &ctx->ir_base[ref];
-			if (IR_IS_CONST_REF(insn->op2) && insn->op1 != insn->op2) {
-				constraints->tmp_regs[n] = IR_TMP_REG(2, insn->type, IR_LOAD_SUB_REF, IR_DEF_SUB_REF);
-				n++;
+			if (IR_IS_CONST_REF(insn->op2)) {
+				if (insn->op1 != insn->op2) {
+					constraints->tmp_regs[n] = IR_TMP_REG(2, insn->type, IR_LOAD_SUB_REF, IR_DEF_SUB_REF);
+					n++;
+				}
 			} else if (ir_rule(ctx, insn->op2) == IR_STATIC_ALLOCA) {
 				constraints->tmp_regs[n] = IR_TMP_REG(2, IR_ADDR, IR_LOAD_SUB_REF, IR_DEF_SUB_REF);
 				n = 1;
@@ -3124,7 +3127,7 @@ get_arg_hints:
 			break;
 		case IR_PARAM:
 			constraints->def_reg = ir_get_param_reg(ctx, ref);
-			flags = 0;
+			flags = (constraints->def_reg != IR_REG_NONE) ? IR_USE_SHOULD_BE_IN_REG : 0;
 			break;
 		case IR_PI:
 		case IR_PHI:
@@ -3170,6 +3173,10 @@ get_arg_hints:
 			break;
 		case IR_SNAPSHOT:
 			flags = 0;
+			next = ir_next_control(ctx, ref);
+			if (ctx->ir_base[next].op == IR_GUARD || ctx->ir_base[next].op == IR_GUARD_NOT) {
+				flags = IR_EXTEND_INPUTS_TO_NEXT;
+			}
 			break;
 		case IR_VA_START:
 			flags = IR_OP2_MUST_BE_IN_REG;
@@ -4536,10 +4543,6 @@ store_int:
 			if (!IR_IS_CONST_REF(insn->op2) && (ctx->use_lists[insn->op2].count == 1 || all_usages_are_fusable(ctx, insn->op2))) {
 				op2_insn = &ctx->ir_base[insn->op2];
 				if (op2_insn->op >= IR_EQ && op2_insn->op <= IR_UNORDERED) {
-					// TODO: register allocator may clobber operands of CMP before they are used in the GUARD_CMP
-//???				 && (insn->op2 == ref - 1 ||
-//???				     (insn->op2 == ctx->prev_ref[ref] - 1
-//???				   && ctx->ir_base[ctx->prev_ref[ref]].op == IR_SNAPSHOT))) {
 					if (IR_IS_TYPE_INT(ctx->ir_base[op2_insn->op1].type)) {
 						if (IR_IS_CONST_REF(op2_insn->op2)
 						 && !IR_IS_SYM_CONST(ctx->ir_base[op2_insn->op2].op)
@@ -4720,6 +4723,12 @@ store_int:
 			return IR_FUSED | IR_ARGVAL;
 		case IR_NOP:
 			return IR_SKIPPED | IR_NOP;
+		case IR_ASM:
+		case IR_ASM_OUT:
+		case IR_ASM_GOTO:
+			fprintf(stderr, "ERROR: IR_ASM is not implemented yet\n");
+			exit(1);
+			return IR_SKIPPED | IR_NOP;
 		default:
 			break;
 	}
@@ -4820,19 +4829,19 @@ static void ir_emit_mov_imm_int(ir_ctx *ctx, ir_type type, ir_reg reg, int64_t v
 		if (IR_IS_UNSIGNED_32BIT(val)) {
 			//|	mov Rd(reg), (uint32_t)val // zero extended load
 			dasm_put(Dst, 0, (reg), (uint32_t)val);
-#line 3364 "ir_x86.dasc"
+#line 3373 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else if (IR_IS_SIGNED_32BIT(val)) {
 			//|	mov Rq(reg), (int32_t)val // sign extended load
 			dasm_put(Dst, 6, (reg), (int32_t)val);
-#line 3366 "ir_x86.dasc"
+#line 3375 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else if (type == IR_ADDR && IR_MAY_USE_32BIT_ADDR(ctx->code_buffer, (intptr_t)val)) {
 			//|	lea Ra(reg), [&val]
 			dasm_put(Dst, 13, (reg), (ptrdiff_t)(val));
-#line 3368 "ir_x86.dasc"
+#line 3377 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			//|	mov64 Ra(reg), val
 			dasm_put(Dst, 20, (reg), (unsigned int)(val), (unsigned int)((val)>>32));
-#line 3370 "ir_x86.dasc"
+#line 3379 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 //|.endif
 	} else {
@@ -4861,7 +4870,7 @@ static void ir_emit_mov_imm_int(ir_ctx *ctx, ir_type type, ir_reg reg, int64_t v
 		//|.endif
 			}
 		//|} MACRO ASM_REG_IMM_OP (4)
-#line 3374 "ir_x86.dasc"
+#line 3383 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 }
 
@@ -4897,7 +4906,7 @@ static void ir_emit_load_imm_int(ir_ctx *ctx, ir_type type, ir_reg reg, int64_t 
 		//|.endif
 			}
 		//|} MACRO ASM_REG_REG_OP (4)
-#line 3385 "ir_x86.dasc"
+#line 3394 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		ir_emit_mov_imm_int(ctx, type, reg, val);
 	}
@@ -5192,7 +5201,7 @@ static void ir_emit_load_mem_int(ir_ctx *ctx, ir_type type, ir_reg reg, ir_mem m
 		} while (0);
 	//|} MACRO ASM_EXPAND_OP2_MEM (5)
 	//|} MACRO ASM_REG_MEM_OP (4)
-#line 3396 "ir_x86.dasc"
+#line 3405 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 }
 
 static void ir_emit_load_imm_fp(ir_ctx *ctx, ir_type type, ir_reg reg, ir_ref src)
@@ -5206,21 +5215,21 @@ static void ir_emit_load_imm_fp(ir_ctx *ctx, ir_type type, ir_reg reg, ir_ref sr
 		if (ctx->mflags & IR_X86_AVX) {
 			//|	vxorps xmm(reg-IR_REG_FP_FIRST), xmm(reg-IR_REG_FP_FIRST), xmm(reg-IR_REG_FP_FIRST)
 			dasm_put(Dst, 374, (reg-IR_REG_FP_FIRST), (reg-IR_REG_FP_FIRST), (reg-IR_REG_FP_FIRST));
-#line 3408 "ir_x86.dasc"
+#line 3417 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			//|	xorps xmm(reg-IR_REG_FP_FIRST), xmm(reg-IR_REG_FP_FIRST)
 			dasm_put(Dst, 386, (reg-IR_REG_FP_FIRST), (reg-IR_REG_FP_FIRST));
-#line 3410 "ir_x86.dasc"
+#line 3419 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	} else if (type == IR_DOUBLE && insn->val.u64 == 0) {
 		if (ctx->mflags & IR_X86_AVX) {
 			//|	vxorpd xmm(reg-IR_REG_FP_FIRST), xmm(reg-IR_REG_FP_FIRST), xmm(reg-IR_REG_FP_FIRST)
 			dasm_put(Dst, 395, (reg-IR_REG_FP_FIRST), (reg-IR_REG_FP_FIRST), (reg-IR_REG_FP_FIRST));
-#line 3414 "ir_x86.dasc"
+#line 3423 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			//|	xorpd xmm(reg-IR_REG_FP_FIRST), xmm(reg-IR_REG_FP_FIRST)
 			dasm_put(Dst, 407, (reg-IR_REG_FP_FIRST), (reg-IR_REG_FP_FIRST));
-#line 3416 "ir_x86.dasc"
+#line 3425 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	} else {
 		label = ir_get_const_label(ctx, src);
@@ -5252,7 +5261,7 @@ static void ir_emit_load_imm_fp(ir_ctx *ctx, ir_type type, ir_reg reg, ir_ref sr
 		//|} MACRO ASM_SSE2_REG_TXT_OP (4)
 			}
 		//|} MACRO ASM_FP_REG_TXT_OP (4)
-#line 3420 "ir_x86.dasc"
+#line 3429 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 }
 
@@ -5555,7 +5564,7 @@ static void ir_emit_load_mem_fp(ir_ctx *ctx, ir_type type, ir_reg reg, ir_mem me
 	//|} MACRO ASM_SSE2_REG_MEM_OP (4)
 		}
 	//|} MACRO ASM_FP_REG_MEM_OP (4)
-#line 3429 "ir_x86.dasc"
+#line 3438 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 }
 
 static void ir_emit_load_mem(ir_ctx *ctx, ir_type type, ir_reg reg, ir_mem mem)
@@ -5595,11 +5604,11 @@ static void ir_load_local_addr(ir_ctx *ctx, ir_reg reg, ir_ref src)
 	if (offset == 0) {
 		//| mov Ra(reg), Ra(base)
 		dasm_put(Dst, 945, (base), (reg));
-#line 3467 "ir_x86.dasc"
+#line 3476 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		//| lea Ra(reg), [Ra(base)+offset]
 		dasm_put(Dst, 953, (reg), (base), offset);
-#line 3469 "ir_x86.dasc"
+#line 3478 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 }
 
@@ -5634,7 +5643,7 @@ static void ir_emit_load_label_addr(ir_ctx *ctx, ir_reg reg, ir_insn *label)
 	b = ir_skip_empty_target_blocks(ctx, b);
 	//|	lea Ra(reg), aword [=>b]
 	dasm_put(Dst, 963, (reg), b);
-#line 3502 "ir_x86.dasc"
+#line 3511 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 }
 
 static void ir_emit_load(ir_ctx *ctx, ir_type type, ir_reg reg, ir_ref src)
@@ -5653,7 +5662,7 @@ static void ir_emit_load(ir_ctx *ctx, ir_type type, ir_reg reg, ir_ref src)
 
 				//|	lea Ra(reg), aword [=>label]
 				dasm_put(Dst, 963, (reg), label);
-#line 3519 "ir_x86.dasc"
+#line 3528 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else if (insn->op == IR_LABEL) {
 				ir_emit_load_label_addr(ctx, reg, insn);
 			} else {
@@ -5958,7 +5967,7 @@ static void ir_emit_store_mem_int(ir_ctx *ctx, ir_type type, ir_mem mem, ir_reg 
 		} while (0);
 	//|} MACRO ASM_EXPAND_OP1_MEM (5)
 	//|} MACRO ASM_MEM_REG_OP (4)
-#line 3540 "ir_x86.dasc"
+#line 3549 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 }
 
 static void ir_emit_store_mem_fp(ir_ctx *ctx, ir_type type, ir_mem mem, ir_reg reg)
@@ -6210,7 +6219,7 @@ static void ir_emit_store_mem_fp(ir_ctx *ctx, ir_type type, ir_mem mem, ir_reg r
 		} while (0);
 	//|} MACRO ASM_EXPAND_OP1_MEM (5)
 	//|} MACRO ASM_FP_MEM_REG_OP (4)
-#line 3548 "ir_x86.dasc"
+#line 3557 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 }
 
 static void ir_emit_store_mem_imm(ir_ctx *ctx, ir_type type, ir_mem mem, int32_t imm)
@@ -6502,7 +6511,7 @@ static void ir_emit_store_mem_imm(ir_ctx *ctx, ir_type type, ir_mem mem, int32_t
 		} while (0);
 	//|} MACRO ASM_EXPAND_OP1_MEM (5)
 	//|} MACRO ASM_MEM_IMM_OP (4)
-#line 3556 "ir_x86.dasc"
+#line 3565 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 }
 
 static void ir_emit_store_mem_int_const(ir_ctx *ctx, ir_type type, ir_mem mem, ir_ref src, ir_reg tmp_reg, bool is_arg)
@@ -6520,7 +6529,7 @@ static void ir_emit_store_mem_int_const(ir_ctx *ctx, ir_type type, ir_mem mem, i
 		//|	lea Ra(tmp_reg), aword [=>label]
 dasm_put(Dst, 963, (tmp_reg), label);
 		ir_emit_store_mem_int(ctx, type, mem, tmp_reg);
-#line 3572 "ir_x86.dasc"
+#line 3581 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.else
 		//|	ASM_TMEM_TXT_OP mov, aword, mem, =>label
 //|.endif
@@ -6613,7 +6622,7 @@ static void ir_emit_mov(ir_ctx *ctx, ir_type type, ir_reg dst, ir_reg src)
 	//|.endif
 		}
 	//|} MACRO ASM_REG_REG_OP (4)
-#line 3640 "ir_x86.dasc"
+#line 3649 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 }
 
 #define IR_HAVE_SWAP_INT
@@ -6648,7 +6657,7 @@ static void ir_emit_swap(ir_ctx *ctx, ir_type type, ir_reg dst, ir_reg src)
 	//|.endif
 		}
 	//|} MACRO ASM_REG_REG_OP (4)
-#line 3650 "ir_x86.dasc"
+#line 3659 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 }
 
 static void ir_emit_mov_ext(ir_ctx *ctx, ir_type type, ir_reg dst, ir_reg src)
@@ -6682,32 +6691,32 @@ static void ir_emit_mov_ext(ir_ctx *ctx, ir_type type, ir_reg dst, ir_reg src)
 		//|.endif
 			}
 		//|} MACRO ASM_REG_REG_OP (4)
-#line 3659 "ir_x86.dasc"
+#line 3668 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else if (ir_type_size[type] == 2) {
 		if (IR_IS_TYPE_SIGNED(type)) {
 			if (dst == IR_REG_RAX && src == IR_REG_RAX) {
 				//|	cwde
 				dasm_put(Dst, 2190);
-#line 3663 "ir_x86.dasc"
+#line 3672 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	movsx Rd(dst), Rw(src)
 				dasm_put(Dst, 2192, (dst), (src));
-#line 3665 "ir_x86.dasc"
+#line 3674 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else {
 			//|	movzx Rd(dst), Rw(src)
 			dasm_put(Dst, 2201, (dst), (src));
-#line 3668 "ir_x86.dasc"
+#line 3677 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	} else /* if (ir_type_size[type] == 1) */ {
 		if (IR_IS_TYPE_SIGNED(type)) {
 			//|	movsx Rd(dst), Rb(src)
 			dasm_put(Dst, 2210, (dst), (src));
-#line 3672 "ir_x86.dasc"
+#line 3681 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			//|	movzx Rd(dst), Rb(src)
 			dasm_put(Dst, 2219, (dst), (src));
-#line 3674 "ir_x86.dasc"
+#line 3683 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	}
 }
@@ -6745,7 +6754,7 @@ static void ir_emit_fp_mov(ir_ctx *ctx, ir_type type, ir_reg dst, ir_reg src)
 	//|} MACRO ASM_SSE2_REG_REG_OP (4)
 		}
 	//|} MACRO ASM_FP_REG_REG_OP (4)
-#line 3684 "ir_x86.dasc"
+#line 3693 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 }
 
 static ir_mem ir_fuse_addr_const(ir_ctx *ctx, ir_ref ref)
@@ -7111,7 +7120,7 @@ static void ir_emit_load_ex(ir_ctx *ctx, ir_type type, ir_reg reg, ir_ref src, i
 
 				//|	lea Ra(reg), aword [=>label]
 				dasm_put(Dst, 963, (reg), label);
-#line 4048 "ir_x86.dasc"
+#line 4057 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else if (insn->op == IR_LABEL) {
 				ir_emit_load_label_addr(ctx, reg, insn);
 			} else {
@@ -7144,7 +7153,7 @@ static void ir_emit_prologue(ir_ctx *ctx)
 		//|	push Ra(IR_REG_RBP)
 		//|	mov Ra(IR_REG_RBP), Ra(IR_REG_RSP)
 		dasm_put(Dst, 2258, (IR_REG_RBP), (IR_REG_RSP), (IR_REG_RBP));
-#line 4079 "ir_x86.dasc"
+#line 4088 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 	if (IR_REGSET_INTERSECTION((ir_regset)ctx->used_preserved_regs, IR_REGSET_GP)) {
 		int i;
@@ -7155,7 +7164,7 @@ static void ir_emit_prologue(ir_ctx *ctx)
 				offset -= sizeof(void*);
 				//|	push Ra(i)
 				dasm_put(Dst, 2270, (i));
-#line 4088 "ir_x86.dasc"
+#line 4097 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		}
 	}
@@ -7165,7 +7174,7 @@ static void ir_emit_prologue(ir_ctx *ctx)
 		} else if (offset) {
 			//|	sub Ra(IR_REG_RSP), offset
 			dasm_put(Dst, 2275, (IR_REG_RSP), offset);
-#line 4096 "ir_x86.dasc"
+#line 4105 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	}
 	if (IR_REGSET_INTERSECTION((ir_regset)ctx->used_preserved_regs, IR_REGSET_FP)) {
@@ -7185,11 +7194,11 @@ static void ir_emit_prologue(ir_ctx *ctx)
 				if (ctx->mflags & IR_X86_AVX) {
 					//|	vmovsd qword [Ra(fp)+offset], xmm(i-IR_REG_FP_FIRST)
 					dasm_put(Dst, 1322, (i-IR_REG_FP_FIRST), (fp), offset);
-#line 4114 "ir_x86.dasc"
+#line 4123 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	movsd qword [Ra(fp)+offset], xmm(i-IR_REG_FP_FIRST)
 					dasm_put(Dst, 1335, (i-IR_REG_FP_FIRST), (fp), offset);
-#line 4116 "ir_x86.dasc"
+#line 4125 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			}
 		}
@@ -7214,7 +7223,7 @@ static void ir_emit_prologue(ir_ctx *ctx)
 			while (offset < cc->shadow_store_size && n < cc->int_param_regs_count) {
 				//|	mov [Ra(fp)+shadow_store+offset], Ra(cc->int_param_regs[n])
 				dasm_put(Dst, 1016, (cc->int_param_regs[n]), (fp), shadow_store+offset);
-#line 4139 "ir_x86.dasc"
+#line 4148 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				n++;
 				offset += sizeof(void*);
 			}
@@ -7243,7 +7252,7 @@ static void ir_emit_prologue(ir_ctx *ctx)
 				for (i = ctx->gp_reg_params; i < cc->int_param_regs_count; i++) {
 					//|	mov qword [Ra(fp)+offset], Rq(cc->int_param_regs[i])
 					dasm_put(Dst, 1016, (cc->int_param_regs[i]), (fp), offset);
-#line 4166 "ir_x86.dasc"
+#line 4175 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					offset += sizeof(void*);
 				}
 			}
@@ -7251,18 +7260,18 @@ static void ir_emit_prologue(ir_ctx *ctx)
 				//|	test al, al
 				//|	je	>1
 				dasm_put(Dst, 2282);
-#line 4172 "ir_x86.dasc"
+#line 4181 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				/* skip named args */
 				offset += 16 * ctx->fp_reg_params;
 				for (i = ctx->fp_reg_params; i < cc->fp_param_regs_count; i++) {
 					//|	movaps [Ra(fp)+offset], xmm(cc->fp_param_regs[i]-IR_REG_FP_FIRST)
 					dasm_put(Dst, 2289, (cc->fp_param_regs[i]-IR_REG_FP_FIRST), (fp), offset);
-#line 4176 "ir_x86.dasc"
+#line 4185 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					offset += 16;
 				}
 				//|1:
 				dasm_put(Dst, 2300);
-#line 4179 "ir_x86.dasc"
+#line 4188 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 //|.endif
 #endif
@@ -7297,11 +7306,11 @@ static void ir_emit_epilogue(ir_ctx *ctx)
 					if (ctx->mflags & IR_X86_AVX) {
 						//|	vmovsd xmm(i-IR_REG_FP_FIRST), qword [Ra(fp)+offset]
 						dasm_put(Dst, 475, (i-IR_REG_FP_FIRST), (fp), offset);
-#line 4212 "ir_x86.dasc"
+#line 4221 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					} else {
 						//|	movsd xmm(i-IR_REG_FP_FIRST), qword [Ra(fp)+offset]
 						dasm_put(Dst, 713, (i-IR_REG_FP_FIRST), (fp), offset);
-#line 4214 "ir_x86.dasc"
+#line 4223 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					}
 				}
 			}
@@ -7331,36 +7340,36 @@ static void ir_emit_epilogue(ir_ctx *ctx)
 		if (ctx->flags & IR_USE_FRAME_POINTER) {
 			//|	lea Ra(IR_REG_RSP), [Ra(IR_REG_RBP)+offset]
 			dasm_put(Dst, 953, (IR_REG_RSP), (IR_REG_RBP), offset);
-#line 4242 "ir_x86.dasc"
+#line 4251 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else if (offset) {
 			//|	add Ra(IR_REG_RSP), offset
 			dasm_put(Dst, 2303, (IR_REG_RSP), offset);
-#line 4244 "ir_x86.dasc"
+#line 4253 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 		for (i = IR_REG_GP_LAST; i >= IR_REG_GP_FIRST; i--) {
 			if (IR_REGSET_IN(used_preserved_regs, i)) {
 				//|	pop Ra(i)
 				dasm_put(Dst, 2310, (i));
-#line 4248 "ir_x86.dasc"
+#line 4257 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		}
 		if (ctx->flags & IR_USE_FRAME_POINTER) {
 			//|	pop Ra(IR_REG_RBP)
 			dasm_put(Dst, 2310, (IR_REG_RBP));
-#line 4252 "ir_x86.dasc"
+#line 4261 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	} else if (ctx->flags & IR_USE_FRAME_POINTER) {
 		//|	mov Ra(IR_REG_RSP), Ra(IR_REG_RBP)
 		//|	pop Ra(IR_REG_RBP)
 		dasm_put(Dst, 2315, (IR_REG_RBP), (IR_REG_RSP), (IR_REG_RBP));
-#line 4256 "ir_x86.dasc"
+#line 4265 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else if (ctx->stack_frame_size + ctx->call_stack_size) {
 		if (ctx->fixed_stack_red_zone) {
 			IR_ASSERT(ctx->stack_frame_size + ctx->call_stack_size <= ctx->fixed_stack_red_zone);
 		} else {
 			//|	add Ra(IR_REG_RSP), (ctx->stack_frame_size + ctx->call_stack_size)
 			dasm_put(Dst, 2303, (IR_REG_RSP), (ctx->stack_frame_size + ctx->call_stack_size));
-#line 4261 "ir_x86.dasc"
+#line 4270 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	}
 }
@@ -7430,7 +7439,7 @@ static void ir_emit_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP (4)
-#line 4306 "ir_x86.dasc"
+#line 4315 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_SUB:
 			case IR_SUB_OV:
@@ -7459,7 +7468,7 @@ static void ir_emit_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP (4)
-#line 4310 "ir_x86.dasc"
+#line 4319 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MUL:
 			case IR_MUL_OV:
@@ -7484,7 +7493,7 @@ static void ir_emit_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_MUL (4)
-#line 4314 "ir_x86.dasc"
+#line 4323 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_OR:
 				//|	ASM_REG_REG_OP or, type, def_reg, op2_reg
@@ -7512,7 +7521,7 @@ static void ir_emit_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP (4)
-#line 4317 "ir_x86.dasc"
+#line 4326 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_AND:
 				//|	ASM_REG_REG_OP and, type, def_reg, op2_reg
@@ -7540,7 +7549,7 @@ static void ir_emit_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP (4)
-#line 4320 "ir_x86.dasc"
+#line 4329 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_XOR:
 				//|	ASM_REG_REG_OP xor, type, def_reg, op2_reg
@@ -7568,7 +7577,7 @@ static void ir_emit_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP (4)
-#line 4323 "ir_x86.dasc"
+#line 4332 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	} else if (IR_IS_CONST_REF(op2)) {
@@ -7604,7 +7613,7 @@ static void ir_emit_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_IMM_OP (4)
-#line 4334 "ir_x86.dasc"
+#line 4343 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_SUB:
 			case IR_SUB_OV:
@@ -7633,7 +7642,7 @@ static void ir_emit_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_IMM_OP (4)
-#line 4338 "ir_x86.dasc"
+#line 4347 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MUL:
 			case IR_MUL_OV:
@@ -7658,7 +7667,7 @@ static void ir_emit_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_IMM_MUL (4)
-#line 4342 "ir_x86.dasc"
+#line 4351 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_OR:
 				//|	ASM_REG_IMM_OP or, type, def_reg, val
@@ -7686,7 +7695,7 @@ static void ir_emit_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_IMM_OP (4)
-#line 4345 "ir_x86.dasc"
+#line 4354 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_AND:
 				//|	ASM_REG_IMM_OP and, type, def_reg, val
@@ -7714,7 +7723,7 @@ static void ir_emit_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_IMM_OP (4)
-#line 4348 "ir_x86.dasc"
+#line 4357 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_XOR:
 				//|	ASM_REG_IMM_OP xor, type, def_reg, val
@@ -7742,7 +7751,7 @@ static void ir_emit_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_IMM_OP (4)
-#line 4351 "ir_x86.dasc"
+#line 4360 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	} else {
@@ -8042,7 +8051,7 @@ static void ir_emit_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP2_MEM (5)
 				//|} MACRO ASM_REG_MEM_OP (4)
-#line 4367 "ir_x86.dasc"
+#line 4376 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_SUB:
 			case IR_SUB_OV:
@@ -8330,7 +8339,7 @@ static void ir_emit_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP2_MEM (5)
 				//|} MACRO ASM_REG_MEM_OP (4)
-#line 4371 "ir_x86.dasc"
+#line 4380 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MUL:
 			case IR_MUL_OV:
@@ -8578,7 +8587,7 @@ static void ir_emit_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP2_MEM (5)
 				//|} MACRO ASM_REG_MEM_MUL (4)
-#line 4375 "ir_x86.dasc"
+#line 4384 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_OR:
 				//|	ASM_REG_MEM_OP or, type, def_reg, mem
@@ -8865,7 +8874,7 @@ static void ir_emit_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP2_MEM (5)
 				//|} MACRO ASM_REG_MEM_OP (4)
-#line 4378 "ir_x86.dasc"
+#line 4387 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_AND:
 				//|	ASM_REG_MEM_OP and, type, def_reg, mem
@@ -9152,7 +9161,7 @@ static void ir_emit_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP2_MEM (5)
 				//|} MACRO ASM_REG_MEM_OP (4)
-#line 4381 "ir_x86.dasc"
+#line 4390 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_XOR:
 				//|	ASM_REG_MEM_OP xor, type, def_reg, mem
@@ -9439,7 +9448,7 @@ static void ir_emit_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP2_MEM (5)
 				//|} MACRO ASM_REG_MEM_OP (4)
-#line 4384 "ir_x86.dasc"
+#line 4393 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	}
@@ -9473,19 +9482,19 @@ static void ir_emit_imul3(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			case 2:
 				//|	imul Rw(def_reg), Rw(op1_reg), val
 				dasm_put(Dst, 2490, (def_reg), (op1_reg), val);
-#line 4416 "ir_x86.dasc"
+#line 4425 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case 4:
 				//|	imul Rd(def_reg), Rd(op1_reg), val
 				dasm_put(Dst, 2500, (def_reg), (op1_reg), val);
-#line 4419 "ir_x86.dasc"
+#line 4428 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 //|.if X64
 			case 8:
 //|				imul Rq(def_reg), Rq(op1_reg), val
 dasm_put(Dst, 2509, (def_reg), (op1_reg), val);
 				break;
-#line 4424 "ir_x86.dasc"
+#line 4433 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 		}
 	} else {
@@ -9740,7 +9749,7 @@ dasm_put(Dst, 2509, (def_reg), (op1_reg), val);
 			} while (0);
 		//|} MACRO ASM_EXPAND_OP2_MEM_3 (6)
 		//|} MACRO ASM_REG_MEM_TXT_MUL (5)
-#line 4435 "ir_x86.dasc"
+#line 4444 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
 		ir_emit_store(ctx, type, def, def_reg);
@@ -9808,7 +9817,7 @@ static void ir_emit_min_max_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 	//|.endif
 		}
 	//|} MACRO ASM_REG_REG_OP (4)
-#line 4478 "ir_x86.dasc"
+#line 4487 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	if (insn->op == IR_MIN) {
 		if (IR_IS_TYPE_SIGNED(type)) {
 			//|	ASM_REG_REG_OP2 cmovg, type, def_reg, op2_reg
@@ -9833,7 +9842,7 @@ static void ir_emit_min_max_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_REG_OP2 (4)
-#line 4481 "ir_x86.dasc"
+#line 4490 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			//|	ASM_REG_REG_OP2 cmova, type, def_reg, op2_reg
 			//|{ MACRO ASM_REG_REG_OP2 (4)
@@ -9857,7 +9866,7 @@ static void ir_emit_min_max_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_REG_OP2 (4)
-#line 4483 "ir_x86.dasc"
+#line 4492 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	} else {
 		IR_ASSERT(insn->op == IR_MAX);
@@ -9884,7 +9893,7 @@ static void ir_emit_min_max_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_REG_OP2 (4)
-#line 4488 "ir_x86.dasc"
+#line 4497 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			//|	ASM_REG_REG_OP2 cmovb, type, def_reg, op2_reg
 			//|{ MACRO ASM_REG_REG_OP2 (4)
@@ -9908,7 +9917,7 @@ static void ir_emit_min_max_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_REG_OP2 (4)
-#line 4490 "ir_x86.dasc"
+#line 4499 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	}
 
@@ -9929,11 +9938,11 @@ static void ir_emit_overflow(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 	if (IR_IS_TYPE_SIGNED(type)) {
 		//|	seto Rb(def_reg)
 		dasm_put(Dst, 4830, (def_reg));
-#line 4509 "ir_x86.dasc"
+#line 4518 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		//|	setc Rb(def_reg)
 		dasm_put(Dst, 4837, (def_reg));
-#line 4511 "ir_x86.dasc"
+#line 4520 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
 		ir_emit_store(ctx, insn->type, def, def_reg);
@@ -9962,27 +9971,27 @@ static void ir_emit_overflow_and_branch(ir_ctx *ctx, uint32_t b, ir_ref def, ir_
 		if (reverse) {
 			//|	jno =>true_block
 			dasm_put(Dst, 4844, true_block);
-#line 4538 "ir_x86.dasc"
+#line 4547 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			//|	jo =>true_block
 			dasm_put(Dst, 4848, true_block);
-#line 4540 "ir_x86.dasc"
+#line 4549 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	} else {
 		if (reverse) {
 			//|	jnc =>true_block
 			dasm_put(Dst, 4852, true_block);
-#line 4544 "ir_x86.dasc"
+#line 4553 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			//|	jc =>true_block
 			dasm_put(Dst, 4856, true_block);
-#line 4546 "ir_x86.dasc"
+#line 4555 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	}
 	if (false_block) {
 		//|	jmp =>false_block
 		dasm_put(Dst, 4860, false_block);
-#line 4550 "ir_x86.dasc"
+#line 4559 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 }
 
@@ -10295,7 +10304,7 @@ static void ir_emit_mem_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP1_MEM (5)
 				//|} MACRO ASM_MEM_IMM_OP (4)
-#line 4579 "ir_x86.dasc"
+#line 4588 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_SUB:
 			case IR_SUB_OV:
@@ -10583,7 +10592,7 @@ static void ir_emit_mem_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP1_MEM (5)
 				//|} MACRO ASM_MEM_IMM_OP (4)
-#line 4583 "ir_x86.dasc"
+#line 4592 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_OR:
 				//|	ASM_MEM_IMM_OP or, type, mem, val
@@ -10870,7 +10879,7 @@ static void ir_emit_mem_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP1_MEM (5)
 				//|} MACRO ASM_MEM_IMM_OP (4)
-#line 4586 "ir_x86.dasc"
+#line 4595 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_AND:
 				//|	ASM_MEM_IMM_OP and, type, mem, val
@@ -11157,7 +11166,7 @@ static void ir_emit_mem_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP1_MEM (5)
 				//|} MACRO ASM_MEM_IMM_OP (4)
-#line 4589 "ir_x86.dasc"
+#line 4598 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_XOR:
 				//|	ASM_MEM_IMM_OP xor, type, mem, val
@@ -11444,7 +11453,7 @@ static void ir_emit_mem_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP1_MEM (5)
 				//|} MACRO ASM_MEM_IMM_OP (4)
-#line 4592 "ir_x86.dasc"
+#line 4601 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	} else {
@@ -11741,7 +11750,7 @@ static void ir_emit_mem_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP1_MEM (5)
 				//|} MACRO ASM_MEM_REG_OP (4)
-#line 4605 "ir_x86.dasc"
+#line 4614 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_SUB:
 			case IR_SUB_OV:
@@ -12029,7 +12038,7 @@ static void ir_emit_mem_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP1_MEM (5)
 				//|} MACRO ASM_MEM_REG_OP (4)
-#line 4609 "ir_x86.dasc"
+#line 4618 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_OR:
 				//|	ASM_MEM_REG_OP or, type, mem, op2_reg
@@ -12316,7 +12325,7 @@ static void ir_emit_mem_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP1_MEM (5)
 				//|} MACRO ASM_MEM_REG_OP (4)
-#line 4612 "ir_x86.dasc"
+#line 4621 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_AND:
 				//|	ASM_MEM_REG_OP and, type, mem, op2_reg
@@ -12603,7 +12612,7 @@ static void ir_emit_mem_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP1_MEM (5)
 				//|} MACRO ASM_MEM_REG_OP (4)
-#line 4615 "ir_x86.dasc"
+#line 4624 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_XOR:
 				//|	ASM_MEM_REG_OP xor, type, mem, op2_reg
@@ -12890,7 +12899,7 @@ static void ir_emit_mem_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP1_MEM (5)
 				//|} MACRO ASM_MEM_REG_OP (4)
-#line 4618 "ir_x86.dasc"
+#line 4627 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	}
@@ -12941,7 +12950,7 @@ static void ir_emit_reg_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_IMM_OP (4)
-#line 4644 "ir_x86.dasc"
+#line 4653 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_SUB:
 				//|	ASM_REG_IMM_OP sub, type, reg, val
@@ -12969,7 +12978,7 @@ static void ir_emit_reg_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_IMM_OP (4)
-#line 4647 "ir_x86.dasc"
+#line 4656 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_OR:
 				//|	ASM_REG_IMM_OP or, type, reg, val
@@ -12997,7 +13006,7 @@ static void ir_emit_reg_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_IMM_OP (4)
-#line 4650 "ir_x86.dasc"
+#line 4659 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_AND:
 				//|	ASM_REG_IMM_OP and, type, reg, val
@@ -13025,7 +13034,7 @@ static void ir_emit_reg_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_IMM_OP (4)
-#line 4653 "ir_x86.dasc"
+#line 4662 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_XOR:
 				//|	ASM_REG_IMM_OP xor, type, reg, val
@@ -13053,7 +13062,7 @@ static void ir_emit_reg_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_IMM_OP (4)
-#line 4656 "ir_x86.dasc"
+#line 4665 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	} else {
@@ -13090,7 +13099,7 @@ static void ir_emit_reg_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP (4)
-#line 4668 "ir_x86.dasc"
+#line 4677 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_SUB:
 				//|	ASM_REG_REG_OP sub, type, reg, op2_reg
@@ -13118,7 +13127,7 @@ static void ir_emit_reg_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP (4)
-#line 4671 "ir_x86.dasc"
+#line 4680 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_OR:
 				//|	ASM_REG_REG_OP or, type, reg, op2_reg
@@ -13146,7 +13155,7 @@ static void ir_emit_reg_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP (4)
-#line 4674 "ir_x86.dasc"
+#line 4683 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_AND:
 				//|	ASM_REG_REG_OP and, type, reg, op2_reg
@@ -13174,7 +13183,7 @@ static void ir_emit_reg_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP (4)
-#line 4677 "ir_x86.dasc"
+#line 4686 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_XOR:
 				//|	ASM_REG_REG_OP xor, type, reg, op2_reg
@@ -13202,7 +13211,7 @@ static void ir_emit_reg_binop_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP (4)
-#line 4680 "ir_x86.dasc"
+#line 4689 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	}
@@ -13261,7 +13270,7 @@ static void ir_emit_mul_div_mod_pwr2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_REG_OP (4)
-#line 4714 "ir_x86.dasc"
+#line 4723 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			//|	ASM_REG_IMM_OP shl, type, def_reg, shift
 			//|{ MACRO ASM_REG_IMM_OP (4)
@@ -13288,7 +13297,7 @@ static void ir_emit_mul_div_mod_pwr2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_IMM_OP (4)
-#line 4716 "ir_x86.dasc"
+#line 4725 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	} else if (insn->op == IR_DIV) {
 		uint32_t shift = IR_LOG2(ctx->ir_base[insn->op2].val.u64);
@@ -13318,7 +13327,7 @@ static void ir_emit_mul_div_mod_pwr2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|.endif
 			}
 		//|} MACRO ASM_REG_IMM_OP (4)
-#line 4721 "ir_x86.dasc"
+#line 4730 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		IR_ASSERT(insn->op == IR_MOD);
 		uint64_t mask = ctx->ir_base[insn->op2].val.u64 - 1;
@@ -13354,7 +13363,7 @@ static void ir_emit_mul_div_mod_pwr2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_REG_OP (4)
-#line 4732 "ir_x86.dasc"
+#line 4741 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 //|.endif
 			//|	ASM_REG_IMM_OP and, type, def_reg, mask
@@ -13382,7 +13391,7 @@ static void ir_emit_mul_div_mod_pwr2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_IMM_OP (4)
-#line 4735 "ir_x86.dasc"
+#line 4744 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.if X64
 		}
 //|.endif
@@ -13441,7 +13450,7 @@ static void ir_emit_bit_op(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|.endif
 			}
 		//|} MACRO ASM_REG16_IMM_OP (4)
-#line 4772 "ir_x86.dasc"
+#line 4781 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		IR_ASSERT(insn->op == IR_AND);
 		uint32_t bit = IR_LOG2(~ctx->ir_base[insn->op2].val.u64);
@@ -13468,7 +13477,7 @@ static void ir_emit_bit_op(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|.endif
 			}
 		//|} MACRO ASM_REG16_IMM_OP (4)
-#line 4777 "ir_x86.dasc"
+#line 4786 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
 		ir_emit_store(ctx, type, def, def_reg);
@@ -13526,11 +13535,11 @@ static void ir_emit_sdiv_pwr2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_IMM_OP (4)
-#line 4809 "ir_x86.dasc"
+#line 4818 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			//|	add Rq(def_reg), Rq(op1_reg)
 dasm_put(Dst, 2344, (op1_reg), (def_reg));
 		} else {
-#line 4811 "ir_x86.dasc"
+#line 4820 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 			//|	mov Rd(def_reg), Rd(op1_reg)
 			//|	ASM_REG_IMM_OP shr, type, def_reg, (ir_type_size[type]*8-1)
@@ -13559,12 +13568,12 @@ dasm_put(Dst, 2344, (op1_reg), (def_reg));
 			//|.endif
 				}
 			//|} MACRO ASM_REG_IMM_OP (4)
-#line 4814 "ir_x86.dasc"
+#line 4823 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			//|	add Rd(def_reg), Rd(op1_reg)
 //|.if X64
 dasm_put(Dst, 2336, (op1_reg), (def_reg));
 		}
-#line 4817 "ir_x86.dasc"
+#line 4826 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 	} else {
 //|.if X64
@@ -13577,18 +13586,18 @@ dasm_put(Dst, 2336, (op1_reg), (def_reg));
 				//|	lea Rq(def_reg), [Rq(op1_reg)+Rq(op2_reg)]
 dasm_put(Dst, 8413, (def_reg), (op2_reg), (op1_reg), 0);
 			} else {
-#line 4828 "ir_x86.dasc"
+#line 4837 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				//|	lea Rq(def_reg), [Rq(op1_reg)+(int32_t)offset]
 dasm_put(Dst, 953, (def_reg), (op1_reg), (int32_t)offset);
 			}
-#line 4830 "ir_x86.dasc"
+#line 4839 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 //|.endif
 			//|	lea Rd(def_reg), [Rd(op1_reg)+(int32_t)offset]
 //|.if X64
 dasm_put(Dst, 8426, (def_reg), (op1_reg), (int32_t)offset);
 		}
-#line 4835 "ir_x86.dasc"
+#line 4844 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 		//|	ASM_REG_REG_OP test, type, op1_reg, op1_reg
 		//|{ MACRO ASM_REG_REG_OP (4)
@@ -13615,7 +13624,7 @@ dasm_put(Dst, 8426, (def_reg), (op1_reg), (int32_t)offset);
 		//|.endif
 			}
 		//|} MACRO ASM_REG_REG_OP (4)
-#line 4837 "ir_x86.dasc"
+#line 4846 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		//|	ASM_REG_REG_OP2 cmovns, type, def_reg, op1_reg
 		//|{ MACRO ASM_REG_REG_OP2 (4)
 			switch (ir_type_size[type]) {
@@ -13638,7 +13647,7 @@ dasm_put(Dst, 8426, (def_reg), (op1_reg), (int32_t)offset);
 		//|.endif
 			}
 		//|} MACRO ASM_REG_REG_OP2 (4)
-#line 4838 "ir_x86.dasc"
+#line 4847 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 	//|	ASM_REG_IMM_OP sar, type, def_reg, shift
 	//|{ MACRO ASM_REG_IMM_OP (4)
@@ -13665,7 +13674,7 @@ dasm_put(Dst, 8426, (def_reg), (op1_reg), (int32_t)offset);
 	//|.endif
 		}
 	//|} MACRO ASM_REG_IMM_OP (4)
-#line 4840 "ir_x86.dasc"
+#line 4849 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
 		ir_emit_store(ctx, type, def, def_reg);
@@ -13731,7 +13740,7 @@ static void ir_emit_smod_pwr2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|.endif
 			}
 		//|} MACRO ASM_REG_IMM_OP (4)
-#line 4881 "ir_x86.dasc"
+#line 4890 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		//|	ASM_REG_IMM_OP sar, type, tmp_reg, (ir_type_size[type]*8-1)
 		//|{ MACRO ASM_REG_IMM_OP (4)
@@ -13758,7 +13767,7 @@ static void ir_emit_smod_pwr2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|.endif
 			}
 		//|} MACRO ASM_REG_IMM_OP (4)
-#line 4883 "ir_x86.dasc"
+#line 4892 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		//|	ASM_REG_IMM_OP shr, type, tmp_reg, (ir_type_size[type]*8-shift)
 		//|{ MACRO ASM_REG_IMM_OP (4)
 			switch (ir_type_size[type]) {
@@ -13784,7 +13793,7 @@ static void ir_emit_smod_pwr2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|.endif
 			}
 		//|} MACRO ASM_REG_IMM_OP (4)
-#line 4884 "ir_x86.dasc"
+#line 4893 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 	//|	ASM_REG_REG_OP add, type, def_reg, tmp_reg
 	//|{ MACRO ASM_REG_REG_OP (4)
@@ -13811,7 +13820,7 @@ static void ir_emit_smod_pwr2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 	//|.endif
 		}
 	//|} MACRO ASM_REG_REG_OP (4)
-#line 4886 "ir_x86.dasc"
+#line 4895 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 
 //|.if X64
 	if (ir_type_size[type] == 8 && ctx->regs[def][2] != IR_REG_NONE) {
@@ -13844,7 +13853,7 @@ static void ir_emit_smod_pwr2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|.endif
 			}
 		//|} MACRO ASM_REG_REG_OP (4)
-#line 4894 "ir_x86.dasc"
+#line 4903 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 //|.endif
 		//|	ASM_REG_IMM_OP and, type, def_reg, mask
@@ -13872,7 +13881,7 @@ static void ir_emit_smod_pwr2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|.endif
 			}
 		//|} MACRO ASM_REG_IMM_OP (4)
-#line 4897 "ir_x86.dasc"
+#line 4906 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.if X64
 	}
 //|.endif
@@ -13902,7 +13911,7 @@ static void ir_emit_smod_pwr2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 	//|.endif
 		}
 	//|} MACRO ASM_REG_REG_OP (4)
-#line 4902 "ir_x86.dasc"
+#line 4911 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
 		ir_emit_store(ctx, type, def, def_reg);
@@ -14213,7 +14222,7 @@ static void ir_emit_mem_mul_div_mod_pwr2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			} while (0);
 		//|} MACRO ASM_EXPAND_OP1_MEM (5)
 		//|} MACRO ASM_MEM_IMM_OP (4)
-#line 4929 "ir_x86.dasc"
+#line 4938 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else if (op_insn->op == IR_DIV) {
 		uint32_t shift = IR_LOG2(ctx->ir_base[op_insn->op2].val.u64);
 		//|	ASM_MEM_IMM_OP shr, type, mem, shift
@@ -14500,7 +14509,7 @@ static void ir_emit_mem_mul_div_mod_pwr2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			} while (0);
 		//|} MACRO ASM_EXPAND_OP1_MEM (5)
 		//|} MACRO ASM_MEM_IMM_OP (4)
-#line 4932 "ir_x86.dasc"
+#line 4941 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		IR_ASSERT(op_insn->op == IR_MOD);
 		uint64_t mask = ctx->ir_base[op_insn->op2].val.u64 - 1;
@@ -14789,7 +14798,7 @@ static void ir_emit_mem_mul_div_mod_pwr2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			} while (0);
 		//|} MACRO ASM_EXPAND_OP1_MEM (5)
 		//|} MACRO ASM_MEM_IMM_OP (4)
-#line 4937 "ir_x86.dasc"
+#line 4946 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 }
 
@@ -14858,7 +14867,7 @@ static void ir_emit_shift(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_TXT_OP (4)
-#line 4981 "ir_x86.dasc"
+#line 4990 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_SHR:
 			//|	ASM_REG_TXT_OP shr, insn->type, def_reg, cl
@@ -14886,7 +14895,7 @@ static void ir_emit_shift(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_TXT_OP (4)
-#line 4984 "ir_x86.dasc"
+#line 4993 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_SAR:
 			//|	ASM_REG_TXT_OP sar, insn->type, def_reg, cl
@@ -14914,7 +14923,7 @@ static void ir_emit_shift(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_TXT_OP (4)
-#line 4987 "ir_x86.dasc"
+#line 4996 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_ROL:
 			//|	ASM_REG_TXT_OP rol, insn->type, def_reg, cl
@@ -14942,7 +14951,7 @@ static void ir_emit_shift(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_TXT_OP (4)
-#line 4990 "ir_x86.dasc"
+#line 4999 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_ROR:
 			//|	ASM_REG_TXT_OP ror, insn->type, def_reg, cl
@@ -14970,7 +14979,7 @@ static void ir_emit_shift(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_TXT_OP (4)
-#line 4993 "ir_x86.dasc"
+#line 5002 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 	}
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
@@ -15294,7 +15303,7 @@ static void ir_emit_mem_shift(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				} while (0);
 			//|} MACRO ASM_EXPAND_OP1_MEM (5)
 			//|} MACRO ASM_MEM_TXT_OP (4)
-#line 5033 "ir_x86.dasc"
+#line 5042 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_SHR:
 			//|	ASM_MEM_TXT_OP shr, type, mem, cl
@@ -15581,7 +15590,7 @@ static void ir_emit_mem_shift(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				} while (0);
 			//|} MACRO ASM_EXPAND_OP1_MEM (5)
 			//|} MACRO ASM_MEM_TXT_OP (4)
-#line 5036 "ir_x86.dasc"
+#line 5045 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_SAR:
 			//|	ASM_MEM_TXT_OP sar, type, mem, cl
@@ -15868,7 +15877,7 @@ static void ir_emit_mem_shift(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				} while (0);
 			//|} MACRO ASM_EXPAND_OP1_MEM (5)
 			//|} MACRO ASM_MEM_TXT_OP (4)
-#line 5039 "ir_x86.dasc"
+#line 5048 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_ROL:
 			//|	ASM_MEM_TXT_OP rol, type, mem, cl
@@ -16155,7 +16164,7 @@ static void ir_emit_mem_shift(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				} while (0);
 			//|} MACRO ASM_EXPAND_OP1_MEM (5)
 			//|} MACRO ASM_MEM_TXT_OP (4)
-#line 5042 "ir_x86.dasc"
+#line 5051 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_ROR:
 			//|	ASM_MEM_TXT_OP ror, type, mem, cl
@@ -16442,7 +16451,7 @@ static void ir_emit_mem_shift(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				} while (0);
 			//|} MACRO ASM_EXPAND_OP1_MEM (5)
 			//|} MACRO ASM_MEM_TXT_OP (4)
-#line 5045 "ir_x86.dasc"
+#line 5054 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 	}
 }
@@ -16502,7 +16511,7 @@ static void ir_emit_shift_const(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_IMM_OP (4)
-#line 5080 "ir_x86.dasc"
+#line 5089 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_SHR:
 			//|	ASM_REG_IMM_OP shr, insn->type, def_reg, shift
@@ -16530,7 +16539,7 @@ static void ir_emit_shift_const(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_IMM_OP (4)
-#line 5083 "ir_x86.dasc"
+#line 5092 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_SAR:
 			//|	ASM_REG_IMM_OP sar, insn->type, def_reg, shift
@@ -16558,7 +16567,7 @@ static void ir_emit_shift_const(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_IMM_OP (4)
-#line 5086 "ir_x86.dasc"
+#line 5095 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_ROL:
 			//|	ASM_REG_IMM_OP rol, insn->type, def_reg, shift
@@ -16586,7 +16595,7 @@ static void ir_emit_shift_const(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_IMM_OP (4)
-#line 5089 "ir_x86.dasc"
+#line 5098 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_ROR:
 			//|	ASM_REG_IMM_OP ror, insn->type, def_reg, shift
@@ -16614,7 +16623,7 @@ static void ir_emit_shift_const(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_IMM_OP (4)
-#line 5092 "ir_x86.dasc"
+#line 5101 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 	}
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
@@ -16930,7 +16939,7 @@ static void ir_emit_mem_shift_const(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				} while (0);
 			//|} MACRO ASM_EXPAND_OP1_MEM (5)
 			//|} MACRO ASM_MEM_IMM_OP (4)
-#line 5124 "ir_x86.dasc"
+#line 5133 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_SHR:
 			//|	ASM_MEM_IMM_OP shr, type, mem, shift
@@ -17217,7 +17226,7 @@ static void ir_emit_mem_shift_const(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				} while (0);
 			//|} MACRO ASM_EXPAND_OP1_MEM (5)
 			//|} MACRO ASM_MEM_IMM_OP (4)
-#line 5127 "ir_x86.dasc"
+#line 5136 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_SAR:
 			//|	ASM_MEM_IMM_OP sar, type, mem, shift
@@ -17504,7 +17513,7 @@ static void ir_emit_mem_shift_const(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				} while (0);
 			//|} MACRO ASM_EXPAND_OP1_MEM (5)
 			//|} MACRO ASM_MEM_IMM_OP (4)
-#line 5130 "ir_x86.dasc"
+#line 5139 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_ROL:
 			//|	ASM_MEM_IMM_OP rol, type, mem, shift
@@ -17791,7 +17800,7 @@ static void ir_emit_mem_shift_const(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				} while (0);
 			//|} MACRO ASM_EXPAND_OP1_MEM (5)
 			//|} MACRO ASM_MEM_IMM_OP (4)
-#line 5133 "ir_x86.dasc"
+#line 5142 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_ROR:
 			//|	ASM_MEM_IMM_OP ror, type, mem, shift
@@ -18078,7 +18087,7 @@ static void ir_emit_mem_shift_const(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				} while (0);
 			//|} MACRO ASM_EXPAND_OP1_MEM (5)
 			//|} MACRO ASM_MEM_IMM_OP (4)
-#line 5136 "ir_x86.dasc"
+#line 5145 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 	}
 }
@@ -18131,7 +18140,7 @@ static void ir_emit_op_int(ir_ctx *ctx, ir_ref def, ir_insn *insn, uint32_t rule
 		//|.endif
 			}
 		//|} MACRO ASM_REG_OP (3)
-#line 5164 "ir_x86.dasc"
+#line 5173 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else if (rule == IR_DEC) {
 		//|	ASM_REG_OP dec, insn->type, def_reg
 		//|{ MACRO ASM_REG_OP (3)
@@ -18158,7 +18167,7 @@ static void ir_emit_op_int(ir_ctx *ctx, ir_ref def, ir_insn *insn, uint32_t rule
 		//|.endif
 			}
 		//|} MACRO ASM_REG_OP (3)
-#line 5166 "ir_x86.dasc"
+#line 5175 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else if (insn->op == IR_NOT) {
 		//|	ASM_REG_OP not, insn->type, def_reg
 		//|{ MACRO ASM_REG_OP (3)
@@ -18185,7 +18194,7 @@ static void ir_emit_op_int(ir_ctx *ctx, ir_ref def, ir_insn *insn, uint32_t rule
 		//|.endif
 			}
 		//|} MACRO ASM_REG_OP (3)
-#line 5168 "ir_x86.dasc"
+#line 5177 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else if (insn->op == IR_NEG) {
 		//|	ASM_REG_OP neg, insn->type, def_reg
 		//|{ MACRO ASM_REG_OP (3)
@@ -18212,7 +18221,7 @@ static void ir_emit_op_int(ir_ctx *ctx, ir_ref def, ir_insn *insn, uint32_t rule
 		//|.endif
 			}
 		//|} MACRO ASM_REG_OP (3)
-#line 5170 "ir_x86.dasc"
+#line 5179 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		IR_ASSERT(insn->op == IR_BSWAP);
 		switch (ir_type_size[insn->type]) {
@@ -18221,7 +18230,7 @@ static void ir_emit_op_int(ir_ctx *ctx, ir_ref def, ir_insn *insn, uint32_t rule
 			case 4:
 				//|	bswap Rd(def_reg)
 				dasm_put(Dst, 11400, (def_reg));
-#line 5177 "ir_x86.dasc"
+#line 5186 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case 8:
 				IR_ASSERT(sizeof(void*) == 8);
@@ -18229,7 +18238,7 @@ static void ir_emit_op_int(ir_ctx *ctx, ir_ref def, ir_insn *insn, uint32_t rule
 				//|	bswap Rq(def_reg)
 //|.endif
 dasm_put(Dst, 11406, (def_reg));
-#line 5183 "ir_x86.dasc"
+#line 5192 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	}
@@ -18262,45 +18271,45 @@ static void ir_emit_bit_count(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					if (ctx->mflags & IR_X86_BMI1) {
 						//|	lzcnt Rw(def_reg), Rw(op1_reg)
 						dasm_put(Dst, 11412, (def_reg), (op1_reg));
-#line 5214 "ir_x86.dasc"
+#line 5223 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					} else {
 						//|	bsr Rw(def_reg), Rw(op1_reg)
 						//|	xor Rw(def_reg), 0xf
 						dasm_put(Dst, 11424, (def_reg), (op1_reg), (def_reg));
-#line 5217 "ir_x86.dasc"
+#line 5226 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					}
 				} else if (insn->op == IR_CTTZ) {
 					if (ctx->mflags & IR_X86_BMI1) {
 						//|	tzcnt Rw(def_reg), Rw(op1_reg)
 						dasm_put(Dst, 11442, (def_reg), (op1_reg));
-#line 5221 "ir_x86.dasc"
+#line 5230 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					} else {
 						//|	bsf Rw(def_reg), Rw(op1_reg)
 						dasm_put(Dst, 11454, (def_reg), (op1_reg));
-#line 5223 "ir_x86.dasc"
+#line 5232 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					}
 				} else {
 					IR_ASSERT(insn->op == IR_CTPOP);
 					//|	popcnt Rw(def_reg), Rw(op1_reg)
 					dasm_put(Dst, 11464, (def_reg), (op1_reg));
-#line 5227 "ir_x86.dasc"
+#line 5236 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				break;
 			case 1:
 				//|   movzx Rd(op1_reg), Rb(op1_reg)
 				dasm_put(Dst, 2219, (op1_reg), (op1_reg));
-#line 5231 "ir_x86.dasc"
+#line 5240 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				if (insn->op == IR_CTLZ) {
 					if (ctx->mflags & IR_X86_BMI1) {
 						//|	lzcnt Rd(def_reg), Rd(op1_reg)
 						//|	sub Rd(def_reg), 24
 						dasm_put(Dst, 11476, (def_reg), (op1_reg), (def_reg));
-#line 5235 "ir_x86.dasc"
+#line 5244 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					} else {
 						//|	bsr Rd(def_reg), Rd(op1_reg)
 						//|	xor Rw(def_reg), 0x7
 						dasm_put(Dst, 11493, (def_reg), (op1_reg), (def_reg));
-#line 5238 "ir_x86.dasc"
+#line 5247 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					}
 					break;
 				}
@@ -18310,28 +18319,28 @@ static void ir_emit_bit_count(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					if (ctx->mflags & IR_X86_BMI1) {
 						//|	lzcnt Rd(def_reg), Rd(op1_reg)
 						dasm_put(Dst, 11413, (def_reg), (op1_reg));
-#line 5246 "ir_x86.dasc"
+#line 5255 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					} else {
 						//|	bsr Rd(def_reg), Rd(op1_reg)
 						//|	xor Rw(def_reg), 0x1f
 						dasm_put(Dst, 11510, (def_reg), (op1_reg), (def_reg));
-#line 5249 "ir_x86.dasc"
+#line 5258 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					}
 				} else if (insn->op == IR_CTTZ) {
 					if (ctx->mflags & IR_X86_BMI1) {
 						//|	tzcnt Rd(def_reg), Rd(op1_reg)
 						dasm_put(Dst, 11443, (def_reg), (op1_reg));
-#line 5253 "ir_x86.dasc"
+#line 5262 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					} else {
 						//|	bsf Rd(def_reg), Rd(op1_reg)
 						dasm_put(Dst, 11445, (def_reg), (op1_reg));
-#line 5255 "ir_x86.dasc"
+#line 5264 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					}
 				} else {
 					IR_ASSERT(insn->op == IR_CTPOP);
 					//|	popcnt Rd(def_reg), Rd(op1_reg)
 					dasm_put(Dst, 11465, (def_reg), (op1_reg));
-#line 5259 "ir_x86.dasc"
+#line 5268 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				break;
 //|.if X64
@@ -18340,28 +18349,28 @@ static void ir_emit_bit_count(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					if (ctx->mflags & IR_X86_BMI1) {
 						//|	lzcnt Rq(def_reg), Rq(op1_reg)
 						dasm_put(Dst, 11527, (def_reg), (op1_reg));
-#line 5266 "ir_x86.dasc"
+#line 5275 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					} else {
 						//|	bsr Rq(def_reg), Rq(op1_reg)
 						//|	xor Rw(def_reg), 0x3f
 						dasm_put(Dst, 11538, (def_reg), (op1_reg), (def_reg));
-#line 5269 "ir_x86.dasc"
+#line 5278 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					}
 				} else if (insn->op == IR_CTTZ) {
 					if (ctx->mflags & IR_X86_BMI1) {
 						//|	tzcnt Rq(def_reg), Rq(op1_reg)
 						dasm_put(Dst, 11555, (def_reg), (op1_reg));
-#line 5273 "ir_x86.dasc"
+#line 5282 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					} else {
 						//|	bsf Rq(def_reg), Rq(op1_reg)
 						dasm_put(Dst, 11557, (def_reg), (op1_reg));
-#line 5275 "ir_x86.dasc"
+#line 5284 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					}
 				} else {
 					IR_ASSERT(insn->op == IR_CTPOP);
 					//|	popcnt Rq(def_reg), Rq(op1_reg)
 					dasm_put(Dst, 11566, (def_reg), (op1_reg));
-#line 5279 "ir_x86.dasc"
+#line 5288 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				break;
 //|.endif
@@ -18431,7 +18440,7 @@ static void ir_emit_bit_count(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 								}
 							} while (0);
 						//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 5298 "ir_x86.dasc"
+#line 5307 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					} else {
 						//|	ASM_TXT_TMEM_OP bsr, Rw(def_reg), word, mem
 						//|{ MACRO ASM_TXT_TMEM_OP (4)
@@ -18484,10 +18493,10 @@ static void ir_emit_bit_count(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 								}
 							} while (0);
 						//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 5300 "ir_x86.dasc"
+#line 5309 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						//|	xor Rw(def_reg), 0xf
 						dasm_put(Dst, 11433, (def_reg));
-#line 5301 "ir_x86.dasc"
+#line 5310 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					}
 				} else if (insn->op == IR_CTTZ) {
 					if (ctx->mflags & IR_X86_BMI1) {
@@ -18542,7 +18551,7 @@ static void ir_emit_bit_count(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 								}
 							} while (0);
 						//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 5305 "ir_x86.dasc"
+#line 5314 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					} else {
 						//|	ASM_TXT_TMEM_OP bsf, Rw(def_reg), word, mem
 						//|{ MACRO ASM_TXT_TMEM_OP (4)
@@ -18595,7 +18604,7 @@ static void ir_emit_bit_count(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 								}
 							} while (0);
 						//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 5307 "ir_x86.dasc"
+#line 5316 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					}
 				} else {
 					//|	ASM_TXT_TMEM_OP popcnt, Rw(def_reg), word, mem
@@ -18649,7 +18658,7 @@ static void ir_emit_bit_count(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 5310 "ir_x86.dasc"
+#line 5319 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				break;
 			case 4:
@@ -18706,7 +18715,7 @@ static void ir_emit_bit_count(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 								}
 							} while (0);
 						//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 5316 "ir_x86.dasc"
+#line 5325 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					} else {
 						//|	ASM_TXT_TMEM_OP bsr, Rd(def_reg), dword, mem
 						//|{ MACRO ASM_TXT_TMEM_OP (4)
@@ -18759,10 +18768,10 @@ static void ir_emit_bit_count(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 								}
 							} while (0);
 						//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 5318 "ir_x86.dasc"
+#line 5327 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						//|	xor Rw(def_reg), 0x1f
 						dasm_put(Dst, 11518, (def_reg));
-#line 5319 "ir_x86.dasc"
+#line 5328 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					}
 				} else if (insn->op == IR_CTTZ) {
 					if (ctx->mflags & IR_X86_BMI1) {
@@ -18817,7 +18826,7 @@ static void ir_emit_bit_count(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 								}
 							} while (0);
 						//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 5323 "ir_x86.dasc"
+#line 5332 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					} else {
 						//|	ASM_TXT_TMEM_OP bsf, Rd(def_reg), dword, mem
 						//|{ MACRO ASM_TXT_TMEM_OP (4)
@@ -18870,7 +18879,7 @@ static void ir_emit_bit_count(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 								}
 							} while (0);
 						//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 5325 "ir_x86.dasc"
+#line 5334 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					}
 				} else {
 					//|	ASM_TXT_TMEM_OP popcnt, Rd(def_reg), dword, mem
@@ -18924,7 +18933,7 @@ static void ir_emit_bit_count(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 5328 "ir_x86.dasc"
+#line 5337 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				break;
 //|.if X64
@@ -18982,7 +18991,7 @@ static void ir_emit_bit_count(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 								}
 							} while (0);
 						//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 5335 "ir_x86.dasc"
+#line 5344 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					} else {
 						//|	ASM_TXT_TMEM_OP bsr, Rq(def_reg), qword, mem
 						//|{ MACRO ASM_TXT_TMEM_OP (4)
@@ -19035,10 +19044,10 @@ static void ir_emit_bit_count(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 								}
 							} while (0);
 						//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 5337 "ir_x86.dasc"
+#line 5346 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						//|	xor Rw(def_reg), 0x3f
 						dasm_put(Dst, 11546, (def_reg));
-#line 5338 "ir_x86.dasc"
+#line 5347 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					}
 				} else if (insn->op == IR_CTTZ) {
 					if (ctx->mflags & IR_X86_BMI1) {
@@ -19093,7 +19102,7 @@ static void ir_emit_bit_count(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 								}
 							} while (0);
 						//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 5342 "ir_x86.dasc"
+#line 5351 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					} else {
 						//|	ASM_TXT_TMEM_OP bsf, Rq(def_reg), qword, mem
 						//|{ MACRO ASM_TXT_TMEM_OP (4)
@@ -19146,7 +19155,7 @@ static void ir_emit_bit_count(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 								}
 							} while (0);
 						//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 5344 "ir_x86.dasc"
+#line 5353 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					}
 				} else {
 					//|	ASM_TXT_TMEM_OP popcnt, Rq(def_reg), qword, mem
@@ -19200,7 +19209,7 @@ static void ir_emit_bit_count(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 5347 "ir_x86.dasc"
+#line 5356 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				break;
 //|.endif
@@ -19231,11 +19240,11 @@ static void ir_emit_ctpop(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		if (ir_type_size[insn->type] == 1) {
 			//|	movzx Rd(def_reg), Rb(def_reg)
 			dasm_put(Dst, 2219, (def_reg), (def_reg));
-#line 5376 "ir_x86.dasc"
+#line 5385 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else if (ir_type_size[insn->type] == 2) {
 			//|	movzx Rd(def_reg), Rw(def_reg)
 			dasm_put(Dst, 2201, (def_reg), (def_reg));
-#line 5378 "ir_x86.dasc"
+#line 5387 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	} else {
 		if (IR_REG_SPILLED(op1_reg)) {
@@ -19248,24 +19257,24 @@ static void ir_emit_ctpop(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			case 1:
 				//|	movzx Rd(def_reg), Rb(op1_reg)
 				dasm_put(Dst, 2219, (def_reg), (op1_reg));
-#line 5389 "ir_x86.dasc"
+#line 5398 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case 2:
 				//|	movzx Rd(def_reg), Rw(op1_reg)
 				dasm_put(Dst, 2201, (def_reg), (op1_reg));
-#line 5392 "ir_x86.dasc"
+#line 5401 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case 4:
 				//|	mov Rd(def_reg), Rd(op1_reg)
 				dasm_put(Dst, 2157, (op1_reg), (def_reg));
-#line 5395 "ir_x86.dasc"
+#line 5404 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 //|.if X64
 			case 8:
 				//|	mov Rq(def_reg), Rq(op1_reg)
 dasm_put(Dst, 945, (op1_reg), (def_reg));
 				break;
-#line 5400 "ir_x86.dasc"
+#line 5409 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 		}
 	}
@@ -19287,7 +19296,7 @@ dasm_put(Dst, 945, (op1_reg), (def_reg));
 			//|	add Rd(def_reg), Rd(tmp_reg)
 			//|	and Rd(def_reg), 0x0f
 			dasm_put(Dst, 12602, (def_reg), (tmp_reg), (def_reg), (def_reg), (def_reg), (tmp_reg), (tmp_reg), (def_reg), (def_reg), (tmp_reg), (tmp_reg), (def_reg), (tmp_reg), (tmp_reg), (def_reg), (def_reg), (tmp_reg), (def_reg), (def_reg));
-#line 5420 "ir_x86.dasc"
+#line 5429 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case 2:
 			//|	mov Rd(tmp_reg), Rd(def_reg)
@@ -19305,12 +19314,12 @@ dasm_put(Dst, 945, (op1_reg), (def_reg));
 			//|	and Rd(def_reg), 0x0f0f
 			//|	mov	Rd(tmp_reg), Rd(def_reg)
 			dasm_put(Dst, 12686, (def_reg), (tmp_reg), (def_reg), (def_reg), (def_reg), (tmp_reg), (tmp_reg), (def_reg), (def_reg), (tmp_reg), (tmp_reg), (def_reg), (tmp_reg), (tmp_reg), (def_reg), (def_reg), (tmp_reg), (def_reg), (def_reg));
-#line 5436 "ir_x86.dasc"
+#line 5445 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			//|	shr Rd(tmp_reg), 8
 			//|	and Rd(def_reg), 0x0f
 			//|	add Rd(def_reg), Rd(tmp_reg)
 			dasm_put(Dst, 12782, (def_reg), (tmp_reg), (tmp_reg), (def_reg), (tmp_reg), (def_reg));
-#line 5439 "ir_x86.dasc"
+#line 5448 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case 4:
 			//|	mov Rd(tmp_reg), Rd(def_reg)
@@ -19328,10 +19337,10 @@ dasm_put(Dst, 945, (op1_reg), (def_reg));
 			//|	and Rd(def_reg), 0x0f0f0f0f
 			//|	imul Rd(def_reg), 0x01010101
 			dasm_put(Dst, 12809, (def_reg), (tmp_reg), (def_reg), (def_reg), (def_reg), (tmp_reg), (tmp_reg), (def_reg), (def_reg), (tmp_reg), (tmp_reg), (def_reg), (tmp_reg), (tmp_reg), (def_reg), (def_reg), (tmp_reg), (def_reg), (def_reg));
-#line 5455 "ir_x86.dasc"
+#line 5464 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			//|	shr Rd(def_reg), 24
 			dasm_put(Dst, 12905, (def_reg), (def_reg), (def_reg));
-#line 5456 "ir_x86.dasc"
+#line 5465 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 //|.if X64
 		case 8:
@@ -19348,7 +19357,7 @@ dasm_put(Dst, 945, (op1_reg), (def_reg));
 			//|	and Rq(tmp_reg), Rq(const_reg)
 			//|	add Rq(tmp_reg), Rq(def_reg)
 			dasm_put(Dst, 12923, (def_reg), (tmp_reg), (def_reg), (const_reg), (unsigned int)(0x5555555555555555), (unsigned int)((0x5555555555555555)>>32), (const_reg), (def_reg), (def_reg), (tmp_reg), (tmp_reg), (def_reg), (const_reg), (unsigned int)(0x3333333333333333), (unsigned int)((0x3333333333333333)>>32), (const_reg), (def_reg), (tmp_reg), (const_reg), (tmp_reg));
-#line 5471 "ir_x86.dasc"
+#line 5480 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			//|	mov Rq(def_reg), Rq(tmp_reg)
 			//|	shr Rq(def_reg), 4
 			//|	add Rq(def_reg), Rq(tmp_reg)
@@ -19359,7 +19368,7 @@ dasm_put(Dst, 945, (op1_reg), (def_reg));
 			//|	shr Rq(def_reg), 56
 dasm_put(Dst, 12989, (def_reg), (tmp_reg), (tmp_reg), (def_reg), (def_reg), (tmp_reg), (def_reg), (const_reg), (unsigned int)(0x0f0f0f0f0f0f0f0f), (unsigned int)((0x0f0f0f0f0f0f0f0f)>>32), (const_reg), (def_reg), (const_reg), (unsigned int)(0x0101010101010101), (unsigned int)((0x0101010101010101)>>32), (def_reg), (const_reg), (def_reg));
 			break;
-#line 5480 "ir_x86.dasc"
+#line 5489 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 	}
 
@@ -19668,7 +19677,7 @@ static void ir_emit_mem_op_int(ir_ctx *ctx, ir_ref def, ir_insn *insn, uint32_t 
 			} while (0);
 		//|} MACRO ASM_EXPAND_OP_MEM (4)
 		//|} MACRO ASM_MEM_OP (3)
-#line 5505 "ir_x86.dasc"
+#line 5514 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else if (rule == IR_MEM_DEC) {
 		//|	ASM_MEM_OP dec, type, mem
 		//|{ MACRO ASM_MEM_OP (3)
@@ -19954,7 +19963,7 @@ static void ir_emit_mem_op_int(ir_ctx *ctx, ir_ref def, ir_insn *insn, uint32_t 
 			} while (0);
 		//|} MACRO ASM_EXPAND_OP_MEM (4)
 		//|} MACRO ASM_MEM_OP (3)
-#line 5507 "ir_x86.dasc"
+#line 5516 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else if (op_insn->op == IR_NOT) {
 		//|	ASM_MEM_OP not, type, mem
 		//|{ MACRO ASM_MEM_OP (3)
@@ -20240,7 +20249,7 @@ static void ir_emit_mem_op_int(ir_ctx *ctx, ir_ref def, ir_insn *insn, uint32_t 
 			} while (0);
 		//|} MACRO ASM_EXPAND_OP_MEM (4)
 		//|} MACRO ASM_MEM_OP (3)
-#line 5509 "ir_x86.dasc"
+#line 5518 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		IR_ASSERT(op_insn->op == IR_NEG);
 		//|	ASM_MEM_OP neg, type, mem
@@ -20527,7 +20536,7 @@ static void ir_emit_mem_op_int(ir_ctx *ctx, ir_ref def, ir_insn *insn, uint32_t 
 			} while (0);
 		//|} MACRO ASM_EXPAND_OP_MEM (4)
 		//|} MACRO ASM_MEM_OP (3)
-#line 5512 "ir_x86.dasc"
+#line 5521 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 }
 
@@ -20575,7 +20584,7 @@ static void ir_emit_abs_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 	//|.endif
 		}
 	//|} MACRO ASM_REG_OP (3)
-#line 5535 "ir_x86.dasc"
+#line 5544 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	//|	ASM_REG_REG_OP2, cmovs, type, def_reg, op1_reg
 	//|{ MACRO ASM_REG_REG_OP2 (4)
 		switch (ir_type_size[type]) {
@@ -20598,7 +20607,7 @@ static void ir_emit_abs_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 	//|.endif
 		}
 	//|} MACRO ASM_REG_REG_OP2 (4)
-#line 5536 "ir_x86.dasc"
+#line 5545 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
 		ir_emit_store(ctx, type, def, def_reg);
 	}
@@ -20623,12 +20632,12 @@ static void ir_emit_bool_not(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 	if (def_reg != op1_reg) {
 		//|	mov Rb(def_reg), Rb(op1_reg)
 		dasm_put(Dst, 2148, (op1_reg), (def_reg));
-#line 5559 "ir_x86.dasc"
+#line 5568 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 
 	//|	xor Rb(def_reg), 1
 	dasm_put(Dst, 14189, (def_reg));
-#line 5562 "ir_x86.dasc"
+#line 5571 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
 		ir_emit_store(ctx, type, def, def_reg);
@@ -20677,7 +20686,7 @@ static void ir_emit_bool_not_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|.endif
 			}
 		//|} MACRO ASM_REG_REG_OP (4)
-#line 5586 "ir_x86.dasc"
+#line 5595 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		ir_mem mem = ir_ref_spill_slot(ctx, op1);
 
@@ -20965,11 +20974,11 @@ static void ir_emit_bool_not_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			} while (0);
 		//|} MACRO ASM_EXPAND_OP1_MEM (5)
 		//|} MACRO ASM_MEM_IMM_OP (4)
-#line 5590 "ir_x86.dasc"
+#line 5599 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 	//|	sete Rb(def_reg)
 	dasm_put(Dst, 14571, (def_reg));
-#line 5592 "ir_x86.dasc"
+#line 5601 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
 		ir_emit_store(ctx, type, def, def_reg);
@@ -21039,7 +21048,7 @@ static void ir_emit_mul_div_mod(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_OP (3)
-#line 5637 "ir_x86.dasc"
+#line 5646 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				if (ir_rule(ctx, op2) & IR_FUSED) {
 					mem = ir_fuse_load(ctx, def, op2);
@@ -21330,7 +21339,7 @@ static void ir_emit_mul_div_mod(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP_MEM (4)
 				//|} MACRO ASM_MEM_OP (3)
-#line 5644 "ir_x86.dasc"
+#line 5653 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else {
 			if (op2_reg != IR_REG_NONE) {
@@ -21359,7 +21368,7 @@ static void ir_emit_mul_div_mod(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_OP (3)
-#line 5648 "ir_x86.dasc"
+#line 5657 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				if (ir_rule(ctx, op2) & IR_FUSED) {
 					mem = ir_fuse_load(ctx, def, op2);
@@ -21650,7 +21659,7 @@ static void ir_emit_mul_div_mod(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP_MEM (4)
 				//|} MACRO ASM_MEM_OP (3)
-#line 5655 "ir_x86.dasc"
+#line 5664 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		}
 	} else {
@@ -21658,19 +21667,19 @@ static void ir_emit_mul_div_mod(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			if (ir_type_size[type] == 8) {
 				//|	cqo
 				dasm_put(Dst, 15182);
-#line 5661 "ir_x86.dasc"
+#line 5670 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else if (ir_type_size[type] == 4) {
 				//|	cdq
 				dasm_put(Dst, 15183);
-#line 5663 "ir_x86.dasc"
+#line 5672 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else if (ir_type_size[type] == 2) {
 				//|	cwd
 				dasm_put(Dst, 15185);
-#line 5665 "ir_x86.dasc"
+#line 5674 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	cbw
 				dasm_put(Dst, 15188);
-#line 5667 "ir_x86.dasc"
+#line 5676 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			if (op2_reg != IR_REG_NONE) {
 				//|	ASM_REG_OP idiv, type, op2_reg
@@ -21698,7 +21707,7 @@ static void ir_emit_mul_div_mod(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_OP (3)
-#line 5670 "ir_x86.dasc"
+#line 5679 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				if (ir_rule(ctx, op2) & IR_FUSED) {
 					mem = ir_fuse_load(ctx, def, op2);
@@ -21989,13 +21998,13 @@ static void ir_emit_mul_div_mod(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP_MEM (4)
 				//|} MACRO ASM_MEM_OP (3)
-#line 5677 "ir_x86.dasc"
+#line 5686 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else {
 			if (ir_type_size[type] == 1) {
 				//|	movzx ax, al
 				dasm_put(Dst, 15496);
-#line 5681 "ir_x86.dasc"
+#line 5690 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	ASM_REG_REG_OP xor, type, IR_REG_RDX, IR_REG_RDX
 				//|{ MACRO ASM_REG_REG_OP (4)
@@ -22022,7 +22031,7 @@ static void ir_emit_mul_div_mod(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP (4)
-#line 5683 "ir_x86.dasc"
+#line 5692 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			if (op2_reg != IR_REG_NONE) {
 				//|	ASM_REG_OP div, type, op2_reg
@@ -22050,7 +22059,7 @@ static void ir_emit_mul_div_mod(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_OP (3)
-#line 5686 "ir_x86.dasc"
+#line 5695 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				if (ir_rule(ctx, op2) & IR_FUSED) {
 					mem = ir_fuse_load(ctx, def, op2);
@@ -22341,7 +22350,7 @@ static void ir_emit_mul_div_mod(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP_MEM (4)
 				//|} MACRO ASM_MEM_OP (3)
-#line 5693 "ir_x86.dasc"
+#line 5702 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		}
 	}
@@ -22363,11 +22372,11 @@ static void ir_emit_mul_div_mod(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			if (def_reg != IR_REG_NONE) {
 				//|	mov al, ah
 				dasm_put(Dst, 15806);
-#line 5713 "ir_x86.dasc"
+#line 5722 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				if (def_reg != IR_REG_RAX) {
 					//|	mov Rb(def_reg), al
 					dasm_put(Dst, 15809, (def_reg));
-#line 5715 "ir_x86.dasc"
+#line 5724 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				if (IR_REG_SPILLED(ctx->regs[def][0])) {
 					ir_emit_store(ctx, type, def, def_reg);
@@ -22379,7 +22388,7 @@ static void ir_emit_mul_div_mod(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 //?????
 				//|	mov byte [Ra(fp)+offset], ah
 				dasm_put(Dst, 15815, (fp), offset);
-#line 5725 "ir_x86.dasc"
+#line 5734 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else {
 			if (def_reg != IR_REG_NONE) {
@@ -22403,12 +22412,12 @@ static void ir_rodata(ir_ctx *ctx)
 
 	//|.rodata
 	dasm_put(Dst, 15823);
-#line 5747 "ir_x86.dasc"
+#line 5756 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	if (!data->rodata_label) {
 		int label = data->rodata_label = ctx->cfg_blocks_count + ctx->consts_count + 2;
 		//|=>label:
 		dasm_put(Dst, 15825, label);
-#line 5750 "ir_x86.dasc"
+#line 5759 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 }
 
@@ -22444,16 +22453,16 @@ static void ir_emit_op_fp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.dword 0, 0x80000000, 0, 0
 				//|.code
 				dasm_put(Dst, 15827);
-#line 5784 "ir_x86.dasc"
+#line 5793 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			if (ctx->mflags & IR_X86_AVX) {
 				//|	vxorpd xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), [->double_neg_const]
 				dasm_put(Dst, 15849, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST));
-#line 5787 "ir_x86.dasc"
+#line 5796 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	xorpd xmm(def_reg-IR_REG_FP_FIRST), [->double_neg_const]
 				dasm_put(Dst, 15861, (def_reg-IR_REG_FP_FIRST));
-#line 5789 "ir_x86.dasc"
+#line 5798 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else {
 			IR_ASSERT(insn->type == IR_FLOAT);
@@ -22465,16 +22474,16 @@ static void ir_emit_op_fp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.dword 0x80000000, 0, 0, 0
 				//|.code
 				dasm_put(Dst, 15871);
-#line 5799 "ir_x86.dasc"
+#line 5808 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			if (ctx->mflags & IR_X86_AVX) {
 				//|	vxorps xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), [->float_neg_const]
 				dasm_put(Dst, 15893, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST));
-#line 5802 "ir_x86.dasc"
+#line 5811 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	xorps xmm(def_reg-IR_REG_FP_FIRST), [->float_neg_const]
 				dasm_put(Dst, 15905, (def_reg-IR_REG_FP_FIRST));
-#line 5804 "ir_x86.dasc"
+#line 5813 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		}
 	} else {
@@ -22488,16 +22497,16 @@ static void ir_emit_op_fp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.dword 0xffffffff, 0x7fffffff, 0, 0
 				//|.code
 				dasm_put(Dst, 15914);
-#line 5816 "ir_x86.dasc"
+#line 5825 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			if (ctx->mflags & IR_X86_AVX) {
 				//|	vandpd xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), [->double_abs_const]
 				dasm_put(Dst, 15943, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST));
-#line 5819 "ir_x86.dasc"
+#line 5828 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	andpd xmm(def_reg-IR_REG_FP_FIRST), [->double_abs_const]
 				dasm_put(Dst, 15955, (def_reg-IR_REG_FP_FIRST));
-#line 5821 "ir_x86.dasc"
+#line 5830 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else {
 			IR_ASSERT(insn->type == IR_FLOAT);
@@ -22509,16 +22518,16 @@ static void ir_emit_op_fp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.dword 0x7fffffff, 0, 0, 0
 				//|.code
 				dasm_put(Dst, 15965);
-#line 5831 "ir_x86.dasc"
+#line 5840 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			if (ctx->mflags & IR_X86_AVX) {
 				//|	vandps xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), [->float_abs_const]
 				dasm_put(Dst, 15990, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST));
-#line 5834 "ir_x86.dasc"
+#line 5843 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	andps xmm(def_reg-IR_REG_FP_FIRST), [->float_abs_const]
 				dasm_put(Dst, 16002, (def_reg-IR_REG_FP_FIRST));
-#line 5836 "ir_x86.dasc"
+#line 5845 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		}
 	}
@@ -22576,7 +22585,7 @@ static void ir_emit_binop_sse2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 16022, (def_reg-IR_REG_FP_FIRST), (op2_reg-IR_REG_FP_FIRST));
 					}
 				//|} MACRO ASM_SSE2_REG_REG_OP (4)
-#line 5883 "ir_x86.dasc"
+#line 5892 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_SUB:
 				//|	ASM_SSE2_REG_REG_OP subs, type, def_reg, op2_reg
@@ -22590,7 +22599,7 @@ static void ir_emit_binop_sse2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 16044, (def_reg-IR_REG_FP_FIRST), (op2_reg-IR_REG_FP_FIRST));
 					}
 				//|} MACRO ASM_SSE2_REG_REG_OP (4)
-#line 5886 "ir_x86.dasc"
+#line 5895 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MUL:
 				//|	ASM_SSE2_REG_REG_OP muls, type, def_reg, op2_reg
@@ -22604,7 +22613,7 @@ static void ir_emit_binop_sse2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 16066, (def_reg-IR_REG_FP_FIRST), (op2_reg-IR_REG_FP_FIRST));
 					}
 				//|} MACRO ASM_SSE2_REG_REG_OP (4)
-#line 5889 "ir_x86.dasc"
+#line 5898 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_DIV:
 				//|	ASM_SSE2_REG_REG_OP divs, type, def_reg, op2_reg
@@ -22618,7 +22627,7 @@ static void ir_emit_binop_sse2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 16088, (def_reg-IR_REG_FP_FIRST), (op2_reg-IR_REG_FP_FIRST));
 					}
 				//|} MACRO ASM_SSE2_REG_REG_OP (4)
-#line 5892 "ir_x86.dasc"
+#line 5901 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MIN:
 				//|	ASM_SSE2_REG_REG_OP mins, type, def_reg, op2_reg
@@ -22632,7 +22641,7 @@ static void ir_emit_binop_sse2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 16110, (def_reg-IR_REG_FP_FIRST), (op2_reg-IR_REG_FP_FIRST));
 					}
 				//|} MACRO ASM_SSE2_REG_REG_OP (4)
-#line 5895 "ir_x86.dasc"
+#line 5904 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MAX:
 				//|	ASM_SSE2_REG_REG_OP maxs, type, def_reg, op2_reg
@@ -22646,7 +22655,7 @@ static void ir_emit_binop_sse2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 16132, (def_reg-IR_REG_FP_FIRST), (op2_reg-IR_REG_FP_FIRST));
 					}
 				//|} MACRO ASM_SSE2_REG_REG_OP (4)
-#line 5898 "ir_x86.dasc"
+#line 5907 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	} else if (IR_IS_CONST_REF(op2)) {
@@ -22667,7 +22676,7 @@ static void ir_emit_binop_sse2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 16153, (def_reg-IR_REG_FP_FIRST), label);
 					}
 				//|} MACRO ASM_SSE2_REG_TXT_OP (4)
-#line 5908 "ir_x86.dasc"
+#line 5917 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_SUB:
 				//|	ASM_SSE2_REG_TXT_OP subs, type, def_reg, [=>label]
@@ -22681,7 +22690,7 @@ static void ir_emit_binop_sse2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 16173, (def_reg-IR_REG_FP_FIRST), label);
 					}
 				//|} MACRO ASM_SSE2_REG_TXT_OP (4)
-#line 5911 "ir_x86.dasc"
+#line 5920 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MUL:
 				//|	ASM_SSE2_REG_TXT_OP muls, type, def_reg, [=>label]
@@ -22695,7 +22704,7 @@ static void ir_emit_binop_sse2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 16193, (def_reg-IR_REG_FP_FIRST), label);
 					}
 				//|} MACRO ASM_SSE2_REG_TXT_OP (4)
-#line 5914 "ir_x86.dasc"
+#line 5923 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_DIV:
 				//|	ASM_SSE2_REG_TXT_OP divs, type, def_reg, [=>label]
@@ -22709,7 +22718,7 @@ static void ir_emit_binop_sse2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 16213, (def_reg-IR_REG_FP_FIRST), label);
 					}
 				//|} MACRO ASM_SSE2_REG_TXT_OP (4)
-#line 5917 "ir_x86.dasc"
+#line 5926 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MIN:
 				//|	ASM_SSE2_REG_TXT_OP mins, type, def_reg, [=>label]
@@ -22723,7 +22732,7 @@ static void ir_emit_binop_sse2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 16233, (def_reg-IR_REG_FP_FIRST), label);
 					}
 				//|} MACRO ASM_SSE2_REG_TXT_OP (4)
-#line 5920 "ir_x86.dasc"
+#line 5929 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MAX:
 				//|	ASM_SSE2_REG_TXT_OP maxs, type, def_reg, [=>label]
@@ -22737,7 +22746,7 @@ static void ir_emit_binop_sse2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 16253, (def_reg-IR_REG_FP_FIRST), label);
 					}
 				//|} MACRO ASM_SSE2_REG_TXT_OP (4)
-#line 5923 "ir_x86.dasc"
+#line 5932 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	} else {
@@ -22896,7 +22905,7 @@ static void ir_emit_binop_sse2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP2_MEM (5)
 				//|} MACRO ASM_SSE2_REG_MEM_OP (4)
-#line 5938 "ir_x86.dasc"
+#line 5947 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_SUB:
 				//|	ASM_SSE2_REG_MEM_OP subs, type, def_reg, mem
@@ -23043,7 +23052,7 @@ static void ir_emit_binop_sse2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP2_MEM (5)
 				//|} MACRO ASM_SSE2_REG_MEM_OP (4)
-#line 5941 "ir_x86.dasc"
+#line 5950 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MUL:
 				//|	ASM_SSE2_REG_MEM_OP muls, type, def_reg, mem
@@ -23190,7 +23199,7 @@ static void ir_emit_binop_sse2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP2_MEM (5)
 				//|} MACRO ASM_SSE2_REG_MEM_OP (4)
-#line 5944 "ir_x86.dasc"
+#line 5953 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_DIV:
 				//|	ASM_SSE2_REG_MEM_OP divs, type, def_reg, mem
@@ -23337,7 +23346,7 @@ static void ir_emit_binop_sse2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP2_MEM (5)
 				//|} MACRO ASM_SSE2_REG_MEM_OP (4)
-#line 5947 "ir_x86.dasc"
+#line 5956 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MIN:
 				//|	ASM_SSE2_REG_MEM_OP mins, type, def_reg, mem
@@ -23484,7 +23493,7 @@ static void ir_emit_binop_sse2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP2_MEM (5)
 				//|} MACRO ASM_SSE2_REG_MEM_OP (4)
-#line 5950 "ir_x86.dasc"
+#line 5959 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MAX:
 				//|	ASM_SSE2_REG_MEM_OP maxs, type, def_reg, mem
@@ -23631,7 +23640,7 @@ static void ir_emit_binop_sse2(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP2_MEM (5)
 				//|} MACRO ASM_SSE2_REG_MEM_OP (4)
-#line 5953 "ir_x86.dasc"
+#line 5962 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	}
@@ -23679,7 +23688,7 @@ static void ir_emit_binop_avx(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 17799, (op1_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (op2_reg-IR_REG_FP_FIRST));
 					}
 				//|} MACRO ASM_AVX_REG_REG_REG_OP (5)
-#line 5990 "ir_x86.dasc"
+#line 5999 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_SUB:
 				//|	ASM_AVX_REG_REG_REG_OP vsubs, type, def_reg, op1_reg, op2_reg
@@ -23693,7 +23702,7 @@ static void ir_emit_binop_avx(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 17823, (op1_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (op2_reg-IR_REG_FP_FIRST));
 					}
 				//|} MACRO ASM_AVX_REG_REG_REG_OP (5)
-#line 5993 "ir_x86.dasc"
+#line 6002 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MUL:
 				//|	ASM_AVX_REG_REG_REG_OP vmuls, type, def_reg, op1_reg, op2_reg
@@ -23707,7 +23716,7 @@ static void ir_emit_binop_avx(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 17847, (op1_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (op2_reg-IR_REG_FP_FIRST));
 					}
 				//|} MACRO ASM_AVX_REG_REG_REG_OP (5)
-#line 5996 "ir_x86.dasc"
+#line 6005 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_DIV:
 				//|	ASM_AVX_REG_REG_REG_OP vdivs, type, def_reg, op1_reg, op2_reg
@@ -23721,7 +23730,7 @@ static void ir_emit_binop_avx(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 17871, (op1_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (op2_reg-IR_REG_FP_FIRST));
 					}
 				//|} MACRO ASM_AVX_REG_REG_REG_OP (5)
-#line 5999 "ir_x86.dasc"
+#line 6008 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MIN:
 				//|	ASM_AVX_REG_REG_REG_OP vmins, type, def_reg, op1_reg, op2_reg
@@ -23735,7 +23744,7 @@ static void ir_emit_binop_avx(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 17895, (op1_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (op2_reg-IR_REG_FP_FIRST));
 					}
 				//|} MACRO ASM_AVX_REG_REG_REG_OP (5)
-#line 6002 "ir_x86.dasc"
+#line 6011 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MAX:
 				//|	ASM_AVX_REG_REG_REG_OP vmaxs, type, def_reg, op1_reg, op2_reg
@@ -23749,7 +23758,7 @@ static void ir_emit_binop_avx(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 17919, (op1_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (op2_reg-IR_REG_FP_FIRST));
 					}
 				//|} MACRO ASM_AVX_REG_REG_REG_OP (5)
-#line 6005 "ir_x86.dasc"
+#line 6014 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	} else if (IR_IS_CONST_REF(op2)) {
@@ -23770,7 +23779,7 @@ static void ir_emit_binop_avx(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 17942, (op1_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), label);
 					}
 				//|} MACRO ASM_AVX_REG_REG_TXT_OP (5)
-#line 6015 "ir_x86.dasc"
+#line 6024 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_SUB:
 				//|	ASM_AVX_REG_REG_TXT_OP vsubs, type, def_reg, op1_reg, [=>label]
@@ -23784,7 +23793,7 @@ static void ir_emit_binop_avx(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 17964, (op1_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), label);
 					}
 				//|} MACRO ASM_AVX_REG_REG_TXT_OP (5)
-#line 6018 "ir_x86.dasc"
+#line 6027 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MUL:
 				//|	ASM_AVX_REG_REG_TXT_OP vmuls, type, def_reg, op1_reg, [=>label]
@@ -23798,7 +23807,7 @@ static void ir_emit_binop_avx(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 17986, (op1_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), label);
 					}
 				//|} MACRO ASM_AVX_REG_REG_TXT_OP (5)
-#line 6021 "ir_x86.dasc"
+#line 6030 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_DIV:
 				//|	ASM_AVX_REG_REG_TXT_OP vdivs, type, def_reg, op1_reg, [=>label]
@@ -23812,7 +23821,7 @@ static void ir_emit_binop_avx(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 18008, (op1_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), label);
 					}
 				//|} MACRO ASM_AVX_REG_REG_TXT_OP (5)
-#line 6024 "ir_x86.dasc"
+#line 6033 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MIN:
 				//|	ASM_AVX_REG_REG_TXT_OP vmins, type, def_reg, op1_reg, [=>label]
@@ -23826,7 +23835,7 @@ static void ir_emit_binop_avx(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 18030, (op1_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), label);
 					}
 				//|} MACRO ASM_AVX_REG_REG_TXT_OP (5)
-#line 6027 "ir_x86.dasc"
+#line 6036 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MAX:
 				//|	ASM_AVX_REG_REG_TXT_OP vmaxs, type, def_reg, op1_reg, [=>label]
@@ -23840,7 +23849,7 @@ static void ir_emit_binop_avx(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				dasm_put(Dst, 18052, (op1_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), label);
 					}
 				//|} MACRO ASM_AVX_REG_REG_TXT_OP (5)
-#line 6030 "ir_x86.dasc"
+#line 6039 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	} else {
@@ -23999,7 +24008,7 @@ static void ir_emit_binop_avx(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP3_MEM (6)
 				//|} MACRO ASM_AVX_REG_REG_MEM_OP (5)
-#line 6045 "ir_x86.dasc"
+#line 6054 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_SUB:
 				//|	ASM_AVX_REG_REG_MEM_OP vsubs, type, def_reg, op1_reg, mem
@@ -24146,7 +24155,7 @@ static void ir_emit_binop_avx(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP3_MEM (6)
 				//|} MACRO ASM_AVX_REG_REG_MEM_OP (5)
-#line 6048 "ir_x86.dasc"
+#line 6057 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MUL:
 				//|	ASM_AVX_REG_REG_MEM_OP vmuls, type, def_reg, op1_reg, mem
@@ -24293,7 +24302,7 @@ static void ir_emit_binop_avx(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP3_MEM (6)
 				//|} MACRO ASM_AVX_REG_REG_MEM_OP (5)
-#line 6051 "ir_x86.dasc"
+#line 6060 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_DIV:
 				//|	ASM_AVX_REG_REG_MEM_OP vdivs, type, def_reg, op1_reg, mem
@@ -24440,7 +24449,7 @@ static void ir_emit_binop_avx(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP3_MEM (6)
 				//|} MACRO ASM_AVX_REG_REG_MEM_OP (5)
-#line 6054 "ir_x86.dasc"
+#line 6063 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MIN:
 				//|	ASM_AVX_REG_REG_MEM_OP vmins, type, def_reg, op1_reg, mem
@@ -24587,7 +24596,7 @@ static void ir_emit_binop_avx(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP3_MEM (6)
 				//|} MACRO ASM_AVX_REG_REG_MEM_OP (5)
-#line 6057 "ir_x86.dasc"
+#line 6066 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_MAX:
 				//|	ASM_AVX_REG_REG_MEM_OP vmaxs, type, def_reg, op1_reg, mem
@@ -24734,7 +24743,7 @@ static void ir_emit_binop_avx(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					} while (0);
 				//|} MACRO ASM_EXPAND_OP3_MEM (6)
 				//|} MACRO ASM_AVX_REG_REG_MEM_OP (5)
-#line 6060 "ir_x86.dasc"
+#line 6069 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	}
@@ -24775,7 +24784,7 @@ static void ir_emit_cmp_int_common(ir_ctx *ctx, ir_type type, ir_ref root, ir_in
 			//|.endif
 				}
 			//|} MACRO ASM_REG_REG_OP (4)
-#line 6076 "ir_x86.dasc"
+#line 6085 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else if (IR_IS_CONST_REF(op2) && !IR_IS_SYM_CONST(ctx->ir_base[op2].op) && ctx->ir_base[op2].val.u64 == 0) {
 			//|	ASM_REG_REG_OP test, type, op1_reg, op1_reg
 			//|{ MACRO ASM_REG_REG_OP (4)
@@ -24802,7 +24811,7 @@ static void ir_emit_cmp_int_common(ir_ctx *ctx, ir_type type, ir_ref root, ir_in
 			//|.endif
 				}
 			//|} MACRO ASM_REG_REG_OP (4)
-#line 6078 "ir_x86.dasc"
+#line 6087 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else if (IR_IS_CONST_REF(op2)) {
 			int32_t val = ir_fuse_imm(ctx, op2);
 			//|	ASM_REG_IMM_OP cmp, type, op1_reg, val
@@ -24830,7 +24839,7 @@ static void ir_emit_cmp_int_common(ir_ctx *ctx, ir_type type, ir_ref root, ir_in
 			//|.endif
 				}
 			//|} MACRO ASM_REG_IMM_OP (4)
-#line 6081 "ir_x86.dasc"
+#line 6090 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			ir_mem mem;
 
@@ -25123,7 +25132,7 @@ static void ir_emit_cmp_int_common(ir_ctx *ctx, ir_type type, ir_ref root, ir_in
 				} while (0);
 			//|} MACRO ASM_EXPAND_OP2_MEM (5)
 			//|} MACRO ASM_REG_MEM_OP (4)
-#line 6090 "ir_x86.dasc"
+#line 6099 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	} else if (IR_IS_CONST_REF(op1)) {
 		IR_ASSERT(0);
@@ -25420,7 +25429,7 @@ static void ir_emit_cmp_int_common(ir_ctx *ctx, ir_type type, ir_ref root, ir_in
 				} while (0);
 			//|} MACRO ASM_EXPAND_OP1_MEM (5)
 			//|} MACRO ASM_MEM_REG_OP (4)
-#line 6103 "ir_x86.dasc"
+#line 6112 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			int32_t val = ir_fuse_imm(ctx, op2);
 			//|	ASM_MEM_IMM_OP cmp, type, mem, val
@@ -25707,7 +25716,7 @@ static void ir_emit_cmp_int_common(ir_ctx *ctx, ir_type type, ir_ref root, ir_in
 				} while (0);
 			//|} MACRO ASM_EXPAND_OP1_MEM (5)
 			//|} MACRO ASM_MEM_IMM_OP (4)
-#line 6106 "ir_x86.dasc"
+#line 6115 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	}
 }
@@ -25752,64 +25761,64 @@ static void _ir_emit_setcc_int(ir_ctx *ctx, uint8_t op, ir_reg def_reg, bool aft
 		case IR_EQ:
 			//|	sete Rb(def_reg)
 			dasm_put(Dst, 14571, (def_reg));
-#line 6149 "ir_x86.dasc"
+#line 6158 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_NE:
 			//|	setne Rb(def_reg)
 			dasm_put(Dst, 20535, (def_reg));
-#line 6152 "ir_x86.dasc"
+#line 6161 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_LT:
 			if (after_op) {
 				//|	sets Rb(def_reg)
 				dasm_put(Dst, 20542, (def_reg));
-#line 6156 "ir_x86.dasc"
+#line 6165 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	setl Rb(def_reg)
 				dasm_put(Dst, 20549, (def_reg));
-#line 6158 "ir_x86.dasc"
+#line 6167 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			break;
 		case IR_GE:
 			if (after_op) {
 				//|	setns Rb(def_reg)
 				dasm_put(Dst, 20556, (def_reg));
-#line 6163 "ir_x86.dasc"
+#line 6172 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	setge Rb(def_reg)
 				dasm_put(Dst, 20563, (def_reg));
-#line 6165 "ir_x86.dasc"
+#line 6174 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			break;
 		case IR_LE:
 			//|	setle Rb(def_reg)
 			dasm_put(Dst, 20570, (def_reg));
-#line 6169 "ir_x86.dasc"
+#line 6178 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_GT:
 			//|	setg Rb(def_reg)
 			dasm_put(Dst, 20577, (def_reg));
-#line 6172 "ir_x86.dasc"
+#line 6181 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_ULT:
 			//|	setb Rb(def_reg)
 			dasm_put(Dst, 4837, (def_reg));
-#line 6175 "ir_x86.dasc"
+#line 6184 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_UGE:
 			//|	setae Rb(def_reg)
 			dasm_put(Dst, 20584, (def_reg));
-#line 6178 "ir_x86.dasc"
+#line 6187 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_ULE:
 			//|	setbe Rb(def_reg)
 			dasm_put(Dst, 20591, (def_reg));
-#line 6181 "ir_x86.dasc"
+#line 6190 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_UGT:
 			//|	seta Rb(def_reg)
 			dasm_put(Dst, 20598, (def_reg));
-#line 6184 "ir_x86.dasc"
+#line 6193 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 	}
 }
@@ -25875,7 +25884,7 @@ static void _ir_emit_setcc_int_mem(ir_ctx *ctx, uint8_t op, ir_mem mem)
 					}
 				} while (0);
 			//|} MACRO ASM_TMEM_OP (3)
-#line 6199 "ir_x86.dasc"
+#line 6208 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_NE:
 			//|	ASM_TMEM_OP setne, byte, mem
@@ -25929,7 +25938,7 @@ static void _ir_emit_setcc_int_mem(ir_ctx *ctx, uint8_t op, ir_mem mem)
 					}
 				} while (0);
 			//|} MACRO ASM_TMEM_OP (3)
-#line 6202 "ir_x86.dasc"
+#line 6211 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_LT:
 			//|	ASM_TMEM_OP setl, byte, mem
@@ -25983,7 +25992,7 @@ static void _ir_emit_setcc_int_mem(ir_ctx *ctx, uint8_t op, ir_mem mem)
 					}
 				} while (0);
 			//|} MACRO ASM_TMEM_OP (3)
-#line 6205 "ir_x86.dasc"
+#line 6214 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_GE:
 			//|	ASM_TMEM_OP setge, byte, mem
@@ -26037,7 +26046,7 @@ static void _ir_emit_setcc_int_mem(ir_ctx *ctx, uint8_t op, ir_mem mem)
 					}
 				} while (0);
 			//|} MACRO ASM_TMEM_OP (3)
-#line 6208 "ir_x86.dasc"
+#line 6217 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_LE:
 			//|	ASM_TMEM_OP setle, byte, mem
@@ -26091,7 +26100,7 @@ static void _ir_emit_setcc_int_mem(ir_ctx *ctx, uint8_t op, ir_mem mem)
 					}
 				} while (0);
 			//|} MACRO ASM_TMEM_OP (3)
-#line 6211 "ir_x86.dasc"
+#line 6220 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_GT:
 			//|	ASM_TMEM_OP setg, byte, mem
@@ -26145,7 +26154,7 @@ static void _ir_emit_setcc_int_mem(ir_ctx *ctx, uint8_t op, ir_mem mem)
 					}
 				} while (0);
 			//|} MACRO ASM_TMEM_OP (3)
-#line 6214 "ir_x86.dasc"
+#line 6223 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_ULT:
 			//|	ASM_TMEM_OP setb, byte, mem
@@ -26199,7 +26208,7 @@ static void _ir_emit_setcc_int_mem(ir_ctx *ctx, uint8_t op, ir_mem mem)
 					}
 				} while (0);
 			//|} MACRO ASM_TMEM_OP (3)
-#line 6217 "ir_x86.dasc"
+#line 6226 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_UGE:
 			//|	ASM_TMEM_OP setae, byte, mem
@@ -26253,7 +26262,7 @@ static void _ir_emit_setcc_int_mem(ir_ctx *ctx, uint8_t op, ir_mem mem)
 					}
 				} while (0);
 			//|} MACRO ASM_TMEM_OP (3)
-#line 6220 "ir_x86.dasc"
+#line 6229 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_ULE:
 			//|	ASM_TMEM_OP setbe, byte, mem
@@ -26307,7 +26316,7 @@ static void _ir_emit_setcc_int_mem(ir_ctx *ctx, uint8_t op, ir_mem mem)
 					}
 				} while (0);
 			//|} MACRO ASM_TMEM_OP (3)
-#line 6223 "ir_x86.dasc"
+#line 6232 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_UGT:
 			//|	ASM_TMEM_OP seta, byte, mem
@@ -26361,7 +26370,7 @@ static void _ir_emit_setcc_int_mem(ir_ctx *ctx, uint8_t op, ir_mem mem)
 					}
 				} while (0);
 			//|} MACRO ASM_TMEM_OP (3)
-#line 6226 "ir_x86.dasc"
+#line 6235 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 	}
 }
@@ -26394,7 +26403,7 @@ static void ir_emit_cmp_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			/* always false */
 			//|	xor Ra(def_reg), Ra(def_reg)
 			dasm_put(Dst, 57, (def_reg), (def_reg));
-#line 6257 "ir_x86.dasc"
+#line 6266 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			if (IR_REG_SPILLED(ctx->regs[def][0])) {
 				ir_emit_store(ctx, insn->type, def, def_reg);
 			}
@@ -26426,7 +26435,7 @@ static void ir_emit_cmp_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_IMM_OP (4)
-#line 6264 "ir_x86.dasc"
+#line 6273 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			if (IR_REG_SPILLED(ctx->regs[def][0])) {
 				ir_emit_store(ctx, insn->type, def, def_reg);
 			}
@@ -26500,42 +26509,42 @@ static void ir_emit_test_int_common(ir_ctx *ctx, ir_ref root, ir_ref ref, ir_op 
 			//|.endif
 				}
 			//|} MACRO ASM_REG_REG_OP (4)
-#line 6313 "ir_x86.dasc"
+#line 6322 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else if (IR_IS_CONST_REF(op2)) {
 			int32_t val = ir_fuse_imm(ctx, op2);
 
 			if ((op == IR_EQ || op == IR_NE) && val == 0xff && (sizeof(void*) == 8 || op1_reg <= IR_REG_R3)) {
 				//|	test Rb(op1_reg), Rb(op1_reg)
 				dasm_put(Dst, 8436, (op1_reg), (op1_reg));
-#line 6318 "ir_x86.dasc"
+#line 6327 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else if ((op == IR_EQ || op == IR_NE) && val == 0xff00 && op1_reg <= IR_REG_R3) {
 				if (op1_reg == IR_REG_RAX) {
 					//|	test ah, ah
 					dasm_put(Dst, 21524);
-#line 6321 "ir_x86.dasc"
+#line 6330 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else if (op1_reg == IR_REG_RBX) {
 					//|	test bh, bh
 					dasm_put(Dst, 21527);
-#line 6323 "ir_x86.dasc"
+#line 6332 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else if (op1_reg == IR_REG_RCX) {
 					//|	test ch, ch
 					dasm_put(Dst, 21531);
-#line 6325 "ir_x86.dasc"
+#line 6334 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else if (op1_reg == IR_REG_RDX) {
 					//|	test dh, dh
 					dasm_put(Dst, 21535);
-#line 6327 "ir_x86.dasc"
+#line 6336 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					IR_ASSERT(0);
 				}
 			} else if ((op == IR_EQ || op == IR_NE) && val == 0xffff) {
 				//|	test Rw(op1_reg), Rw(op1_reg)
 				dasm_put(Dst, 8444, (op1_reg), (op1_reg));
-#line 6332 "ir_x86.dasc"
+#line 6341 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else if ((op == IR_EQ || op == IR_NE) && val == -1) {
 				//|	test Rd(op1_reg), Rd(op1_reg)
 				dasm_put(Dst, 8445, (op1_reg), (op1_reg));
-#line 6334 "ir_x86.dasc"
+#line 6343 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	ASM_REG_IMM_OP test, type, op1_reg, val
 				//|{ MACRO ASM_REG_IMM_OP (4)
@@ -26562,7 +26571,7 @@ static void ir_emit_test_int_common(ir_ctx *ctx, ir_ref root, ir_ref ref, ir_op 
 				//|.endif
 					}
 				//|} MACRO ASM_REG_IMM_OP (4)
-#line 6336 "ir_x86.dasc"
+#line 6345 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else {
 			ir_mem mem;
@@ -26856,7 +26865,7 @@ static void ir_emit_test_int_common(ir_ctx *ctx, ir_ref root, ir_ref ref, ir_op 
 				} while (0);
 			//|} MACRO ASM_EXPAND_OP2_MEM (5)
 			//|} MACRO ASM_REG_MEM_OP (4)
-#line 6346 "ir_x86.dasc"
+#line 6355 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	} else if (IR_IS_CONST_REF(op1)) {
 		IR_ASSERT(0);
@@ -27159,7 +27168,7 @@ static void ir_emit_test_int_common(ir_ctx *ctx, ir_ref root, ir_ref ref, ir_op 
 				} while (0);
 			//|} MACRO ASM_EXPAND_OP1_MEM (5)
 			//|} MACRO ASM_MEM_REG_OP (4)
-#line 6365 "ir_x86.dasc"
+#line 6374 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			IR_ASSERT(!IR_IS_CONST_REF(op1));
 			int32_t val = ir_fuse_imm(ctx, op2);
@@ -27447,7 +27456,7 @@ static void ir_emit_test_int_common(ir_ctx *ctx, ir_ref root, ir_ref ref, ir_op 
 				} while (0);
 			//|} MACRO ASM_EXPAND_OP1_MEM (5)
 			//|} MACRO ASM_MEM_IMM_OP (4)
-#line 6369 "ir_x86.dasc"
+#line 6378 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	}
 }
@@ -27544,7 +27553,7 @@ static ir_op ir_emit_cmp_fp_common(ir_ctx *ctx, ir_ref root, ir_ref cmp_ref, ir_
 		//|} MACRO ASM_SSE2_REG_REG_OP (4)
 			}
 		//|} MACRO ASM_FP_REG_REG_OP (4)
-#line 6438 "ir_x86.dasc"
+#line 6447 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else if (IR_IS_CONST_REF(op2)) {
 		int label = ir_get_const_label(ctx, op2);
 
@@ -27576,7 +27585,7 @@ static ir_op ir_emit_cmp_fp_common(ir_ctx *ctx, ir_ref root, ir_ref cmp_ref, ir_
 		//|} MACRO ASM_SSE2_REG_TXT_OP (4)
 			}
 		//|} MACRO ASM_FP_REG_TXT_OP (4)
-#line 6442 "ir_x86.dasc"
+#line 6451 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		ir_mem mem;
 
@@ -27879,7 +27888,7 @@ static ir_op ir_emit_cmp_fp_common(ir_ctx *ctx, ir_ref root, ir_ref cmp_ref, ir_
 		//|} MACRO ASM_SSE2_REG_MEM_OP (4)
 			}
 		//|} MACRO ASM_FP_REG_MEM_OP (4)
-#line 6451 "ir_x86.dasc"
+#line 6460 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 	return op;
 }
@@ -27901,72 +27910,72 @@ static void ir_emit_cmp_fp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|	mov Rd(tmp_reg), 0
 			//|	cmovne Rd(def_reg), Rd(tmp_reg)
 			dasm_put(Dst, 22698, (def_reg), (tmp_reg), (def_reg), (tmp_reg));
-#line 6471 "ir_x86.dasc"
+#line 6480 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_NE:
 			//|	setp Rb(def_reg)
 			//|	mov Rd(tmp_reg), 1
 			//|	cmovne Rd(def_reg), Rd(tmp_reg)
 			dasm_put(Dst, 22721, (def_reg), (tmp_reg), (def_reg), (tmp_reg));
-#line 6476 "ir_x86.dasc"
+#line 6485 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_LT:
 			//|	setnp Rb(def_reg)
 			//|	mov Rd(tmp_reg), 0
 			//|	cmovae Rd(def_reg), Rd(tmp_reg)
 			dasm_put(Dst, 22744, (def_reg), (tmp_reg), (def_reg), (tmp_reg));
-#line 6481 "ir_x86.dasc"
+#line 6490 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_GE:
 			//|	setae Rb(def_reg)
 			dasm_put(Dst, 20584, (def_reg));
-#line 6484 "ir_x86.dasc"
+#line 6493 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_LE:
 			//|	setnp Rb(def_reg)
 			//|	mov Rd(tmp_reg), 0
 			//|	cmova Rd(def_reg), Rd(tmp_reg)
 			dasm_put(Dst, 22767, (def_reg), (tmp_reg), (def_reg), (tmp_reg));
-#line 6489 "ir_x86.dasc"
+#line 6498 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_GT:
 			//|	seta Rb(def_reg)
 			dasm_put(Dst, 20598, (def_reg));
-#line 6492 "ir_x86.dasc"
+#line 6501 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_ULT:
 			//|	setb Rb(def_reg)
 			dasm_put(Dst, 4837, (def_reg));
-#line 6495 "ir_x86.dasc"
+#line 6504 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_UGE:
 			//|	setp Rb(def_reg)
 			//|	mov Rd(tmp_reg), 1
 			//|	cmovae Rd(def_reg), Rd(tmp_reg)
 			dasm_put(Dst, 22790, (def_reg), (tmp_reg), (def_reg), (tmp_reg));
-#line 6500 "ir_x86.dasc"
+#line 6509 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_ULE:
 			//|	setbe Rb(def_reg)
 			dasm_put(Dst, 20591, (def_reg));
-#line 6503 "ir_x86.dasc"
+#line 6512 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_UGT:
 			//|	setp Rb(def_reg)
 			//|	mov Rd(tmp_reg), 1
 			//|	cmova Rd(def_reg), Rd(tmp_reg)
 			dasm_put(Dst, 22813, (def_reg), (tmp_reg), (def_reg), (tmp_reg));
-#line 6508 "ir_x86.dasc"
+#line 6517 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_ORDERED:
 			//|	setnp Rb(def_reg)
 			dasm_put(Dst, 22836, (def_reg));
-#line 6511 "ir_x86.dasc"
+#line 6520 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_UNORDERED:
 			//|	setp Rb(def_reg)
 			dasm_put(Dst, 22843, (def_reg));
-#line 6514 "ir_x86.dasc"
+#line 6523 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 	}
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
@@ -27984,7 +27993,7 @@ static void ir_emit_jmp_true(ir_ctx *ctx, uint32_t b, ir_ref def, uint32_t next_
 	if (true_block != next_block) {
 		//|	jmp =>true_block
 		dasm_put(Dst, 4860, true_block);
-#line 6530 "ir_x86.dasc"
+#line 6539 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 }
 
@@ -27998,7 +28007,7 @@ static void ir_emit_jmp_false(ir_ctx *ctx, uint32_t b, ir_ref def, uint32_t next
 	if (false_block != next_block) {
 		//|	jmp =>false_block
 		dasm_put(Dst, 4860, false_block);
-#line 6542 "ir_x86.dasc"
+#line 6551 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 }
 
@@ -28029,64 +28038,64 @@ static void ir_emit_jcc(ir_ctx *ctx, uint32_t b, ir_ref def, ir_insn *insn, uint
 			case IR_EQ:
 				//|	je =>true_block
 				dasm_put(Dst, 22850, true_block);
-#line 6571 "ir_x86.dasc"
+#line 6580 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_NE:
 				//|	jne =>true_block
 				dasm_put(Dst, 22854, true_block);
-#line 6574 "ir_x86.dasc"
+#line 6583 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_LT:
 				if (after_op) {
 					//|	js =>true_block
 					dasm_put(Dst, 22858, true_block);
-#line 6578 "ir_x86.dasc"
+#line 6587 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	jl =>true_block
 					dasm_put(Dst, 22862, true_block);
-#line 6580 "ir_x86.dasc"
+#line 6589 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				break;
 			case IR_GE:
 				if (after_op) {
 					//|	jns =>true_block
 					dasm_put(Dst, 22866, true_block);
-#line 6585 "ir_x86.dasc"
+#line 6594 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	jge =>true_block
 					dasm_put(Dst, 22870, true_block);
-#line 6587 "ir_x86.dasc"
+#line 6596 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				break;
 			case IR_LE:
 				//|	jle =>true_block
 				dasm_put(Dst, 22874, true_block);
-#line 6591 "ir_x86.dasc"
+#line 6600 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_GT:
 				//|	jg =>true_block
 				dasm_put(Dst, 22878, true_block);
-#line 6594 "ir_x86.dasc"
+#line 6603 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_ULT:
 				//|	jb =>true_block
 				dasm_put(Dst, 4856, true_block);
-#line 6597 "ir_x86.dasc"
+#line 6606 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_UGE:
 				//|	jae =>true_block
 				dasm_put(Dst, 4852, true_block);
-#line 6600 "ir_x86.dasc"
+#line 6609 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_ULE:
 				//|	jbe =>true_block
 				dasm_put(Dst, 22882, true_block);
-#line 6603 "ir_x86.dasc"
+#line 6612 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_UGT:
 				//|	ja =>true_block
 				dasm_put(Dst, 22886, true_block);
-#line 6606 "ir_x86.dasc"
+#line 6615 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	} else {
@@ -28099,19 +28108,19 @@ static void ir_emit_jcc(ir_ctx *ctx, uint32_t b, ir_ref def, ir_insn *insn, uint
 					//|	je =>true_block
 					//|1:
 					dasm_put(Dst, 22890, true_block);
-#line 6617 "ir_x86.dasc"
+#line 6626 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	jp =>false_block
 					//|	je =>true_block
 					dasm_put(Dst, 22900, false_block, true_block);
-#line 6620 "ir_x86.dasc"
+#line 6629 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				break;
 			case IR_NE:
 				//|	jne =>true_block
 				//|	jp =>true_block
 				dasm_put(Dst, 22907, true_block, true_block);
-#line 6625 "ir_x86.dasc"
+#line 6634 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_LT:
 				if (!false_block) {
@@ -28119,18 +28128,18 @@ static void ir_emit_jcc(ir_ctx *ctx, uint32_t b, ir_ref def, ir_insn *insn, uint
 					//|	jb =>true_block
 					//|1:
 					dasm_put(Dst, 22914, true_block);
-#line 6631 "ir_x86.dasc"
+#line 6640 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	jp =>false_block
 					//|	jb =>true_block
 					dasm_put(Dst, 22924, false_block, true_block);
-#line 6634 "ir_x86.dasc"
+#line 6643 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				break;
 			case IR_GE:
 				//|	jae =>true_block
 				dasm_put(Dst, 4852, true_block);
-#line 6638 "ir_x86.dasc"
+#line 6647 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_LE:
 				if (!false_block) {
@@ -28138,57 +28147,57 @@ static void ir_emit_jcc(ir_ctx *ctx, uint32_t b, ir_ref def, ir_insn *insn, uint
 					//|	jbe =>true_block
 					//|1:
 					dasm_put(Dst, 22931, true_block);
-#line 6644 "ir_x86.dasc"
+#line 6653 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	jp =>false_block
 					//|	jbe =>true_block
 					dasm_put(Dst, 22941, false_block, true_block);
-#line 6647 "ir_x86.dasc"
+#line 6656 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				break;
 			case IR_GT:
 				//|	ja =>true_block
 				dasm_put(Dst, 22886, true_block);
-#line 6651 "ir_x86.dasc"
+#line 6660 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_ULT:
 				//|	jb =>true_block
 				dasm_put(Dst, 4856, true_block);
-#line 6654 "ir_x86.dasc"
+#line 6663 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_UGE:
 				//|	jp =>true_block
 				//|	jae =>true_block
 				dasm_put(Dst, 22948, true_block, true_block);
-#line 6658 "ir_x86.dasc"
+#line 6667 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_ULE:
 				//|	jbe =>true_block
 				dasm_put(Dst, 22882, true_block);
-#line 6661 "ir_x86.dasc"
+#line 6670 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_UGT:
 				//|	jp =>true_block
 				//|	ja =>true_block
 				dasm_put(Dst, 22955, true_block, true_block);
-#line 6665 "ir_x86.dasc"
+#line 6674 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_ORDERED:
 				//|	jnp =>true_block
 				dasm_put(Dst, 22962, true_block);
-#line 6668 "ir_x86.dasc"
+#line 6677 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_UNORDERED:
 				//|	jp =>true_block
 				dasm_put(Dst, 22910, true_block);
-#line 6671 "ir_x86.dasc"
+#line 6680 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	}
 	if (false_block) {
 		//|	jmp =>false_block
 		dasm_put(Dst, 4860, false_block);
-#line 6676 "ir_x86.dasc"
+#line 6685 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 }
 
@@ -28311,7 +28320,7 @@ static void ir_emit_if_int(ir_ctx *ctx, uint32_t b, ir_ref def, ir_insn *insn, u
 		//|.endif
 			}
 		//|} MACRO ASM_REG_REG_OP (4)
-#line 6774 "ir_x86.dasc"
+#line 6783 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else if (IR_IS_CONST_REF(insn->op2)) {
 		uint32_t true_block, false_block;
 
@@ -28320,13 +28329,13 @@ static void ir_emit_if_int(ir_ctx *ctx, uint32_t b, ir_ref def, ir_insn *insn, u
 			if (true_block != next_block) {
 				//|	jmp =>true_block
 				dasm_put(Dst, 4860, true_block);
-#line 6781 "ir_x86.dasc"
+#line 6790 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else {
 			if (false_block != next_block) {
 				//|	jmp =>false_block
 				dasm_put(Dst, 4860, false_block);
-#line 6785 "ir_x86.dasc"
+#line 6794 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		}
 		return;
@@ -28337,7 +28346,7 @@ static void ir_emit_if_int(ir_ctx *ctx, uint32_t b, ir_ref def, ir_insn *insn, u
 		if (true_block != next_block) {
 			//|	jmp =>true_block
 			dasm_put(Dst, 4860, true_block);
-#line 6794 "ir_x86.dasc"
+#line 6803 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 		return;
 	} else {
@@ -28632,7 +28641,7 @@ static void ir_emit_if_int(ir_ctx *ctx, uint32_t b, ir_ref def, ir_insn *insn, u
 			} while (0);
 		//|} MACRO ASM_EXPAND_OP1_MEM (5)
 		//|} MACRO ASM_MEM_IMM_OP (4)
-#line 6805 "ir_x86.dasc"
+#line 6814 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 	ir_emit_jcc(ctx, b, def, insn, next_block, IR_NE, 1, 0);
 }
@@ -28702,7 +28711,7 @@ static void ir_emit_cond(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_REG_OP (4)
-#line 6850 "ir_x86.dasc"
+#line 6859 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			ir_mem mem;
 
@@ -28996,7 +29005,7 @@ static void ir_emit_cond(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				} while (0);
 			//|} MACRO ASM_EXPAND_OP1_MEM (5)
 			//|} MACRO ASM_MEM_IMM_OP (4)
-#line 6860 "ir_x86.dasc"
+#line 6869 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 		if (IR_IS_TYPE_INT(type)) {
 			IR_ASSERT(op2_reg != IR_REG_NONE || op3_reg != IR_REG_NONE);
@@ -29025,7 +29034,7 @@ static void ir_emit_cond(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					//|.endif
 						}
 					//|} MACRO ASM_REG_REG_OP2 (4)
-#line 6867 "ir_x86.dasc"
+#line 6876 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					if (op2_reg != IR_REG_NONE) {
 						if (def_reg != op2_reg) {
@@ -29063,7 +29072,7 @@ static void ir_emit_cond(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					//|.endif
 						}
 					//|} MACRO ASM_REG_REG_OP2 (4)
-#line 6883 "ir_x86.dasc"
+#line 6892 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			} else {
 				IR_ASSERT(op2_reg != IR_REG_NONE && op2_reg != def_reg);
@@ -29095,7 +29104,7 @@ static void ir_emit_cond(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP2 (4)
-#line 6893 "ir_x86.dasc"
+#line 6902 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 
 			if (IR_REG_SPILLED(ctx->regs[def][0])) {
@@ -29105,7 +29114,7 @@ static void ir_emit_cond(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		}
 		//|	je >2
 		dasm_put(Dst, 23004);
-#line 6901 "ir_x86.dasc"
+#line 6910 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		if (!data->double_zero_const) {
 			data->double_zero_const = 1;
@@ -29115,7 +29124,7 @@ static void ir_emit_cond(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.dword 0, 0
 			//|.code
 			dasm_put(Dst, 23009);
-#line 6909 "ir_x86.dasc"
+#line 6918 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 		//|	ASM_FP_REG_TXT_OP ucomis, op1_type, op1_reg, [->double_zero_const]
 		//|{ MACRO ASM_FP_REG_TXT_OP (4)
@@ -29145,12 +29154,12 @@ static void ir_emit_cond(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|} MACRO ASM_SSE2_REG_TXT_OP (4)
 			}
 		//|} MACRO ASM_FP_REG_TXT_OP (4)
-#line 6911 "ir_x86.dasc"
+#line 6920 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		//|	jp >1
 		//|	je >2
 		//|1:
 		dasm_put(Dst, 23053);
-#line 6914 "ir_x86.dasc"
+#line 6923 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 
 	if (op2_reg != IR_REG_NONE) {
@@ -29167,7 +29176,7 @@ static void ir_emit_cond(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 	//|	jmp >3
 	//|2:
 	dasm_put(Dst, 23064);
-#line 6929 "ir_x86.dasc"
+#line 6938 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	if (op3_reg != IR_REG_NONE) {
 		if (def_reg != op3_reg) {
 			if (IR_IS_TYPE_INT(type)) {
@@ -29181,7 +29190,7 @@ static void ir_emit_cond(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 	}
 	//|3:
 	dasm_put(Dst, 23071);
-#line 6941 "ir_x86.dasc"
+#line 6950 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
 		ir_emit_store(ctx, type, def, def_reg);
@@ -29279,7 +29288,7 @@ static void ir_emit_cond_test_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_REG_OP2 (4)
-#line 7017 "ir_x86.dasc"
+#line 7026 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			//|	ASM_REG_REG_OP2 cmove, type, def_reg, op3_reg
 			//|{ MACRO ASM_REG_REG_OP2 (4)
@@ -29303,13 +29312,13 @@ static void ir_emit_cond_test_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|.endif
 				}
 			//|} MACRO ASM_REG_REG_OP2 (4)
-#line 7019 "ir_x86.dasc"
+#line 7028 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	} else {
 		//|	jne >2
 		//|1:
 		dasm_put(Dst, 23074);
-#line 7023 "ir_x86.dasc"
+#line 7032 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 
 		if (op2_reg != IR_REG_NONE) {
 			if (def_reg != op2_reg) {
@@ -29325,7 +29334,7 @@ static void ir_emit_cond_test_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|	jmp >3
 		//|2:
 		dasm_put(Dst, 23064);
-#line 7037 "ir_x86.dasc"
+#line 7046 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		if (op3_reg != IR_REG_NONE) {
 			if (def_reg != op3_reg) {
 				if (IR_IS_TYPE_INT(type)) {
@@ -29339,7 +29348,7 @@ static void ir_emit_cond_test_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		}
 		//|3:
 		dasm_put(Dst, 23071);
-#line 7049 "ir_x86.dasc"
+#line 7058 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
@@ -29441,7 +29450,7 @@ static void ir_emit_cond_cmp_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP2 (4)
-#line 7129 "ir_x86.dasc"
+#line 7138 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_NE:
 				//|	ASM_REG_REG_OP2 cmove, type, def_reg, op3_reg
@@ -29466,7 +29475,7 @@ static void ir_emit_cond_cmp_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP2 (4)
-#line 7132 "ir_x86.dasc"
+#line 7141 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_LT:
 				//|	ASM_REG_REG_OP2 cmovge, type, def_reg, op3_reg
@@ -29491,7 +29500,7 @@ static void ir_emit_cond_cmp_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP2 (4)
-#line 7135 "ir_x86.dasc"
+#line 7144 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_GE:
 				//|	ASM_REG_REG_OP2 cmovl, type, def_reg, op3_reg
@@ -29516,7 +29525,7 @@ static void ir_emit_cond_cmp_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP2 (4)
-#line 7138 "ir_x86.dasc"
+#line 7147 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_LE:
 				//|	ASM_REG_REG_OP2 cmovg, type, def_reg, op3_reg
@@ -29541,7 +29550,7 @@ static void ir_emit_cond_cmp_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP2 (4)
-#line 7141 "ir_x86.dasc"
+#line 7150 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_GT:
 				//|	ASM_REG_REG_OP2 cmovle, type, def_reg, op3_reg
@@ -29566,7 +29575,7 @@ static void ir_emit_cond_cmp_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP2 (4)
-#line 7144 "ir_x86.dasc"
+#line 7153 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_ULT:
 				//|	ASM_REG_REG_OP2 cmovae, type, def_reg, op3_reg
@@ -29591,7 +29600,7 @@ static void ir_emit_cond_cmp_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP2 (4)
-#line 7147 "ir_x86.dasc"
+#line 7156 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_UGE:
 				//|	ASM_REG_REG_OP2 cmovb, type, def_reg, op3_reg
@@ -29616,7 +29625,7 @@ static void ir_emit_cond_cmp_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP2 (4)
-#line 7150 "ir_x86.dasc"
+#line 7159 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_ULE:
 				//|	ASM_REG_REG_OP2 cmova, type, def_reg, op3_reg
@@ -29641,7 +29650,7 @@ static void ir_emit_cond_cmp_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP2 (4)
-#line 7153 "ir_x86.dasc"
+#line 7162 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_UGT:
 				//|	ASM_REG_REG_OP2 cmovbe, type, def_reg, op3_reg
@@ -29666,7 +29675,7 @@ static void ir_emit_cond_cmp_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|.endif
 					}
 				//|} MACRO ASM_REG_REG_OP2 (4)
-#line 7156 "ir_x86.dasc"
+#line 7165 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	} else {
@@ -29676,57 +29685,57 @@ static void ir_emit_cond_cmp_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			case IR_EQ:
 				//|	jne >2
 				dasm_put(Dst, 23157);
-#line 7164 "ir_x86.dasc"
+#line 7173 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_NE:
 				//|	je >2
 				dasm_put(Dst, 23004);
-#line 7167 "ir_x86.dasc"
+#line 7176 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_LT:
 				//|	jge >2
 				dasm_put(Dst, 23162);
-#line 7170 "ir_x86.dasc"
+#line 7179 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_GE:
 				//|	jl >2
 				dasm_put(Dst, 23167);
-#line 7173 "ir_x86.dasc"
+#line 7182 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_LE:
 				//|	jg >2
 				dasm_put(Dst, 23172);
-#line 7176 "ir_x86.dasc"
+#line 7185 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_GT:
 				//|	jle >2
 				dasm_put(Dst, 23177);
-#line 7179 "ir_x86.dasc"
+#line 7188 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_ULT:
 				//|	jae >2
 				dasm_put(Dst, 23182);
-#line 7182 "ir_x86.dasc"
+#line 7191 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_UGE:
 				//|	jb >2
 				dasm_put(Dst, 23187);
-#line 7185 "ir_x86.dasc"
+#line 7194 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_ULE:
 				//|	ja >2
 				dasm_put(Dst, 23192);
-#line 7188 "ir_x86.dasc"
+#line 7197 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_UGT:
 				//|	jbe >2
 				dasm_put(Dst, 23197);
-#line 7191 "ir_x86.dasc"
+#line 7200 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 		//|1:
 		dasm_put(Dst, 2300);
-#line 7194 "ir_x86.dasc"
+#line 7203 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 
 		if (op2_reg != IR_REG_NONE) {
 			if (def_reg != op2_reg) {
@@ -29742,7 +29751,7 @@ static void ir_emit_cond_cmp_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|	jmp >3
 		//|2:
 		dasm_put(Dst, 23064);
-#line 7208 "ir_x86.dasc"
+#line 7217 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		if (op3_reg != IR_REG_NONE) {
 			if (def_reg != op3_reg) {
 				if (IR_IS_TYPE_INT(type)) {
@@ -29756,7 +29765,7 @@ static void ir_emit_cond_cmp_int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		}
 		//|3:
 		dasm_put(Dst, 23071);
-#line 7220 "ir_x86.dasc"
+#line 7229 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
@@ -29804,72 +29813,72 @@ static void ir_emit_cond_cmp_fp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|	jne >2
 			//|	jp >2
 			dasm_put(Dst, 23202);
-#line 7266 "ir_x86.dasc"
+#line 7275 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_NE:
 			//|	jp >1
 			//|	je >2
 			dasm_put(Dst, 23211);
-#line 7270 "ir_x86.dasc"
+#line 7279 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_LT:
 			//|	jp >2
 			//|	jae >2
 			dasm_put(Dst, 23220);
-#line 7274 "ir_x86.dasc"
+#line 7283 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_GE:
 			//|	jb >2
 			dasm_put(Dst, 23187);
-#line 7277 "ir_x86.dasc"
+#line 7286 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_LE:
 			//|	jp >2
 			//|	ja >2
 			dasm_put(Dst, 23229);
-#line 7281 "ir_x86.dasc"
+#line 7290 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_GT:
 			//|	jbe >2
 			dasm_put(Dst, 23197);
-#line 7284 "ir_x86.dasc"
+#line 7293 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_ULT:
 			//|	jae >2
 			dasm_put(Dst, 23182);
-#line 7287 "ir_x86.dasc"
+#line 7296 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_UGE:
 			//|	jp >1
 			//|	jb >2
 			dasm_put(Dst, 23238);
-#line 7291 "ir_x86.dasc"
+#line 7300 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_ULE:
 			//|	ja >2
 			dasm_put(Dst, 23192);
-#line 7294 "ir_x86.dasc"
+#line 7303 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_UGT:
 			//|	jp >1
 			//|	jbe >2
 			dasm_put(Dst, 23247);
-#line 7298 "ir_x86.dasc"
+#line 7307 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_ORDERED:
 			//|	jp >2
 			dasm_put(Dst, 23206);
-#line 7301 "ir_x86.dasc"
+#line 7310 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 		case IR_UNORDERED:
 			//|	jnp >2
 			dasm_put(Dst, 23256);
-#line 7304 "ir_x86.dasc"
+#line 7313 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			break;
 	}
 	//|1:
 	dasm_put(Dst, 2300);
-#line 7307 "ir_x86.dasc"
+#line 7316 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 
 	if (op2_reg != IR_REG_NONE) {
 		if (def_reg != op2_reg) {
@@ -29885,7 +29894,7 @@ static void ir_emit_cond_cmp_fp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 	//|	jmp >3
 	//|2:
 	dasm_put(Dst, 23064);
-#line 7321 "ir_x86.dasc"
+#line 7330 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	if (op3_reg != IR_REG_NONE) {
 		if (def_reg != op3_reg) {
 			if (IR_IS_TYPE_INT(type)) {
@@ -29899,7 +29908,7 @@ static void ir_emit_cond_cmp_fp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 	}
 	//|3:
 	dasm_put(Dst, 23071);
-#line 7333 "ir_x86.dasc"
+#line 7342 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
 		ir_emit_store(ctx, type, def, def_reg);
@@ -29916,11 +29925,11 @@ static void ir_emit_return_void(ir_ctx *ctx)
 	if (data->ra_data.cc->cleanup_stack_by_callee && ctx->param_stack_size) {
 		//|	ret ctx->param_stack_size
 		dasm_put(Dst, 23261, ctx->param_stack_size);
-#line 7348 "ir_x86.dasc"
+#line 7357 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		//|	ret
 		dasm_put(Dst, 23264);
-#line 7350 "ir_x86.dasc"
+#line 7359 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 }
 
@@ -29967,23 +29976,23 @@ static void ir_emit_return_fp(ir_ctx *ctx, ir_ref ref, ir_insn *insn)
 			if ((type == IR_FLOAT && value->val.f == 0.0) || (type == IR_DOUBLE && value->val.d == 0.0)) {
 				//|	fldz
 				dasm_put(Dst, 23266);
-#line 7395 "ir_x86.dasc"
+#line 7404 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else if ((type == IR_FLOAT && value->val.f == 1.0) || (type == IR_DOUBLE && value->val.d == 1.0)) {
 				//|	fld1
 				dasm_put(Dst, 23270);
-#line 7397 "ir_x86.dasc"
+#line 7406 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				int label = ir_get_const_label(ctx, insn->op2);
 
 				if (type == IR_DOUBLE) {
 					//|	fld qword [=>label]
 					dasm_put(Dst, 23273, label);
-#line 7402 "ir_x86.dasc"
+#line 7411 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					IR_ASSERT(type == IR_FLOAT);
 					//|	fld dword [=>label]
 					dasm_put(Dst, 23277, label);
-#line 7405 "ir_x86.dasc"
+#line 7414 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			}
 		} else if (op2_reg == IR_REG_NONE || IR_REG_SPILLED(op2_reg)) {
@@ -29993,12 +30002,12 @@ static void ir_emit_return_fp(ir_ctx *ctx, ir_ref ref, ir_insn *insn)
 			if (type == IR_DOUBLE) {
 				//|	fld qword [Ra(fp)+offset]
 				dasm_put(Dst, 23281, (fp), offset);
-#line 7413 "ir_x86.dasc"
+#line 7422 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				IR_ASSERT(type == IR_FLOAT);
 				//|	fld dword [Ra(fp)+offset]
 				dasm_put(Dst, 23289, (fp), offset);
-#line 7416 "ir_x86.dasc"
+#line 7425 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else {
 			int32_t offset = ctx->ret_slot;
@@ -30011,12 +30020,12 @@ static void ir_emit_return_fp(ir_ctx *ctx, ir_ref ref, ir_insn *insn)
 			if (type == IR_DOUBLE) {
 				//|	fld qword [Ra(fp)+offset]
 				dasm_put(Dst, 23281, (fp), offset);
-#line 7427 "ir_x86.dasc"
+#line 7436 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				IR_ASSERT(type == IR_FLOAT);
 				//|	fld dword [Ra(fp)+offset]
 				dasm_put(Dst, 23289, (fp), offset);
-#line 7430 "ir_x86.dasc"
+#line 7439 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		}
 	}
@@ -30049,16 +30058,16 @@ static void ir_emit_sext(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				if (def_reg == IR_REG_RAX && op1_reg == IR_REG_RAX) {
 					//|	cbw
 					dasm_put(Dst, 15188);
-#line 7461 "ir_x86.dasc"
+#line 7470 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	movsx Rw(def_reg), Rb(op1_reg)
 					dasm_put(Dst, 23297, (def_reg), (op1_reg));
-#line 7463 "ir_x86.dasc"
+#line 7472 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			} else if (ir_type_size[dst_type] == 4) {
 				//|	movsx Rd(def_reg), Rb(op1_reg)
 				dasm_put(Dst, 2210, (def_reg), (op1_reg));
-#line 7466 "ir_x86.dasc"
+#line 7475 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				IR_ASSERT(ir_type_size[dst_type] == 8);
 				IR_ASSERT(sizeof(void*) == 8);
@@ -30066,18 +30075,18 @@ static void ir_emit_sext(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|	movsx Rq(def_reg), Rb(op1_reg)
 //|.endif
 dasm_put(Dst, 23307, (def_reg), (op1_reg));
-#line 7472 "ir_x86.dasc"
+#line 7481 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else if (ir_type_size[src_type] == 2) {
 			if (ir_type_size[dst_type] == 4) {
 				if (def_reg == IR_REG_RAX && op1_reg == IR_REG_RAX) {
 					//|	cwde
 					dasm_put(Dst, 2190);
-#line 7477 "ir_x86.dasc"
+#line 7486 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	movsx Rd(def_reg), Rw(op1_reg)
 					dasm_put(Dst, 2192, (def_reg), (op1_reg));
-#line 7479 "ir_x86.dasc"
+#line 7488 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			} else {
 				IR_ASSERT(ir_type_size[dst_type] == 8);
@@ -30086,7 +30095,7 @@ dasm_put(Dst, 23307, (def_reg), (op1_reg));
 				//|	movsx Rq(def_reg), Rw(op1_reg)
 //|.endif
 dasm_put(Dst, 23316, (def_reg), (op1_reg));
-#line 7486 "ir_x86.dasc"
+#line 7495 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else {
 			IR_ASSERT(ir_type_size[src_type] == 4);
@@ -30096,11 +30105,11 @@ dasm_put(Dst, 23316, (def_reg), (op1_reg));
 			if (def_reg == IR_REG_RAX && op1_reg == IR_REG_RAX) {
 				//|	cdqe
 				dasm_put(Dst, 23325);
-#line 7494 "ir_x86.dasc"
+#line 7503 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	movsxd Rq(def_reg), Rd(op1_reg)
 				dasm_put(Dst, 23328, (def_reg), (op1_reg));
-#line 7496 "ir_x86.dasc"
+#line 7505 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 //|.endif
 		}
@@ -30180,7 +30189,7 @@ dasm_put(Dst, 23316, (def_reg), (op1_reg));
 						}
 					} while (0);
 				//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 7525 "ir_x86.dasc"
+#line 7534 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else if (ir_type_size[dst_type] == 4) {
 				//|	ASM_TXT_TMEM_OP movsx, Rd(def_reg), byte, mem
 				//|{ MACRO ASM_TXT_TMEM_OP (4)
@@ -30233,7 +30242,7 @@ dasm_put(Dst, 23316, (def_reg), (op1_reg));
 						}
 					} while (0);
 				//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 7527 "ir_x86.dasc"
+#line 7536 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				IR_ASSERT(ir_type_size[dst_type] == 8);
 				IR_ASSERT(sizeof(void*) == 8);
@@ -30289,7 +30298,7 @@ dasm_put(Dst, 23316, (def_reg), (op1_reg));
 						}
 					} while (0);
 				//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 7532 "ir_x86.dasc"
+#line 7541 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 			}
 		} else if (ir_type_size[src_type] == 2) {
@@ -30345,7 +30354,7 @@ dasm_put(Dst, 23316, (def_reg), (op1_reg));
 						}
 					} while (0);
 				//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 7537 "ir_x86.dasc"
+#line 7546 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				IR_ASSERT(ir_type_size[dst_type] == 8);
 				IR_ASSERT(sizeof(void*) == 8);
@@ -30401,7 +30410,7 @@ dasm_put(Dst, 23316, (def_reg), (op1_reg));
 						}
 					} while (0);
 				//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 7542 "ir_x86.dasc"
+#line 7551 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 			}
 		} else {
@@ -30460,7 +30469,7 @@ dasm_put(Dst, 23316, (def_reg), (op1_reg));
 					}
 				} while (0);
 			//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 7550 "ir_x86.dasc"
+#line 7559 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 		}
 	}
@@ -30492,11 +30501,11 @@ static void ir_emit_zext(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			if (ir_type_size[dst_type] == 2) {
 				//|	movzx Rw(def_reg), Rb(op1_reg)
 				dasm_put(Dst, 23881, (def_reg), (op1_reg));
-#line 7580 "ir_x86.dasc"
+#line 7589 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else if (ir_type_size[dst_type] == 4) {
 				//|	movzx Rd(def_reg), Rb(op1_reg)
 				dasm_put(Dst, 2219, (def_reg), (op1_reg));
-#line 7582 "ir_x86.dasc"
+#line 7591 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				IR_ASSERT(ir_type_size[dst_type] == 8);
 				IR_ASSERT(sizeof(void*) == 8);
@@ -30504,13 +30513,13 @@ static void ir_emit_zext(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|	movzx Rq(def_reg), Rb(op1_reg)
 //|.endif
 dasm_put(Dst, 23891, (def_reg), (op1_reg));
-#line 7588 "ir_x86.dasc"
+#line 7597 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else if (ir_type_size[src_type] == 2) {
 			if (ir_type_size[dst_type] == 4) {
 				//|	movzx Rd(def_reg), Rw(op1_reg)
 				dasm_put(Dst, 2201, (def_reg), (op1_reg));
-#line 7592 "ir_x86.dasc"
+#line 7601 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				IR_ASSERT(ir_type_size[dst_type] == 8);
 				IR_ASSERT(sizeof(void*) == 8);
@@ -30518,7 +30527,7 @@ dasm_put(Dst, 23891, (def_reg), (op1_reg));
 				//|	movzx Rq(def_reg), Rw(op1_reg)
 //|.endif
 dasm_put(Dst, 23900, (def_reg), (op1_reg));
-#line 7598 "ir_x86.dasc"
+#line 7607 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else {
 			IR_ASSERT(ir_type_size[src_type] == 4);
@@ -30529,7 +30538,7 @@ dasm_put(Dst, 23900, (def_reg), (op1_reg));
 			if (op1_reg != def_reg) {
 				//|	mov Rd(def_reg), Rd(op1_reg)
 				dasm_put(Dst, 2157, (op1_reg), (def_reg));
-#line 7607 "ir_x86.dasc"
+#line 7616 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 //|.endif
 		}
@@ -30609,7 +30618,7 @@ dasm_put(Dst, 23900, (def_reg), (op1_reg));
 						}
 					} while (0);
 				//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 7636 "ir_x86.dasc"
+#line 7645 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else if (ir_type_size[dst_type] == 4) {
 				//|	ASM_TXT_TMEM_OP movzx, Rd(def_reg), byte, mem
 				//|{ MACRO ASM_TXT_TMEM_OP (4)
@@ -30662,7 +30671,7 @@ dasm_put(Dst, 23900, (def_reg), (op1_reg));
 						}
 					} while (0);
 				//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 7638 "ir_x86.dasc"
+#line 7647 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				IR_ASSERT(ir_type_size[dst_type] == 8);
 				IR_ASSERT(sizeof(void*) == 8);
@@ -30718,7 +30727,7 @@ dasm_put(Dst, 23900, (def_reg), (op1_reg));
 						}
 					} while (0);
 				//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 7643 "ir_x86.dasc"
+#line 7652 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 			}
 		} else if (ir_type_size[src_type] == 2) {
@@ -30774,7 +30783,7 @@ dasm_put(Dst, 23900, (def_reg), (op1_reg));
 						}
 					} while (0);
 				//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 7648 "ir_x86.dasc"
+#line 7657 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				IR_ASSERT(ir_type_size[dst_type] == 8);
 				IR_ASSERT(sizeof(void*) == 8);
@@ -30830,7 +30839,7 @@ dasm_put(Dst, 23900, (def_reg), (op1_reg));
 						}
 					} while (0);
 				//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 7653 "ir_x86.dasc"
+#line 7662 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 			}
 		} else {
@@ -30888,7 +30897,7 @@ dasm_put(Dst, 23900, (def_reg), (op1_reg));
 					}
 				} while (0);
 			//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 7660 "ir_x86.dasc"
+#line 7669 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 		}
 	}
@@ -30923,7 +30932,7 @@ static void ir_emit_trunc(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				ir_emit_mov(ctx, src_type, def_reg, op1_reg);
 				//|	and	Rb(def_reg), 0xff
 				dasm_put(Dst, 24354, (def_reg));
-#line 7693 "ir_x86.dasc"
+#line 7702 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				ir_emit_mov(ctx, dst_type, def_reg, op1_reg);
 			}
@@ -30987,11 +30996,11 @@ static void ir_emit_bitcast(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				if (ctx->mflags & IR_X86_AVX) {
 					//|	vmovd Rq(def_reg), xmm(op1_reg-IR_REG_FP_FIRST)
 					dasm_put(Dst, 24362, (op1_reg-IR_REG_FP_FIRST), (def_reg));
-#line 7755 "ir_x86.dasc"
+#line 7764 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	movd Rq(def_reg), xmm(op1_reg-IR_REG_FP_FIRST)
 					dasm_put(Dst, 24373, (op1_reg-IR_REG_FP_FIRST), (def_reg));
-#line 7757 "ir_x86.dasc"
+#line 7766 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 //|.endif
 			} else {
@@ -30999,11 +31008,11 @@ static void ir_emit_bitcast(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				if (ctx->mflags & IR_X86_AVX) {
 					//|	vmovd Rd(def_reg), xmm(op1_reg-IR_REG_FP_FIRST)
 					dasm_put(Dst, 24383, (op1_reg-IR_REG_FP_FIRST), (def_reg));
-#line 7763 "ir_x86.dasc"
+#line 7772 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	movd Rd(def_reg), xmm(op1_reg-IR_REG_FP_FIRST)
 					dasm_put(Dst, 24393, (op1_reg-IR_REG_FP_FIRST), (def_reg));
-#line 7765 "ir_x86.dasc"
+#line 7774 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			}
 		} else if (IR_IS_CONST_REF(insn->op1)) {
@@ -31015,12 +31024,12 @@ static void ir_emit_bitcast(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|	mov64 Rq(def_reg), _insn->val.i64
 //|.endif
 dasm_put(Dst, 20, (def_reg), (unsigned int)(_insn->val.i64), (unsigned int)((_insn->val.i64)>>32));
-#line 7775 "ir_x86.dasc"
+#line 7784 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				IR_ASSERT(src_type == IR_FLOAT);
 				//|	mov Rd(def_reg), _insn->val.i32
 				dasm_put(Dst, 0, (def_reg), _insn->val.i32);
-#line 7778 "ir_x86.dasc"
+#line 7787 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else {
 			ir_mem mem;
@@ -31085,7 +31094,7 @@ dasm_put(Dst, 20, (def_reg), (unsigned int)(_insn->val.i64), (unsigned int)((_in
 						}
 					} while (0);
 				//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 7792 "ir_x86.dasc"
+#line 7801 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 			} else {
 				IR_ASSERT(src_type == IR_FLOAT);
@@ -31140,7 +31149,7 @@ dasm_put(Dst, 20, (def_reg), (unsigned int)(_insn->val.i64), (unsigned int)((_in
 						}
 					} while (0);
 				//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 7796 "ir_x86.dasc"
+#line 7805 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		}
 	} else if (IR_IS_TYPE_FP(dst_type)) {
@@ -31156,11 +31165,11 @@ dasm_put(Dst, 20, (def_reg), (unsigned int)(_insn->val.i64), (unsigned int)((_in
 				if (ctx->mflags & IR_X86_AVX) {
 					//|	vmovd xmm(def_reg-IR_REG_FP_FIRST), Rq(op1_reg)
 					dasm_put(Dst, 24403, (def_reg-IR_REG_FP_FIRST), (op1_reg));
-#line 7810 "ir_x86.dasc"
+#line 7819 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	movd xmm(def_reg-IR_REG_FP_FIRST), Rq(op1_reg)
 					dasm_put(Dst, 24414, (def_reg-IR_REG_FP_FIRST), (op1_reg));
-#line 7812 "ir_x86.dasc"
+#line 7821 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 //|.endif
 			} else {
@@ -31168,11 +31177,11 @@ dasm_put(Dst, 20, (def_reg), (unsigned int)(_insn->val.i64), (unsigned int)((_in
 				if (ctx->mflags & IR_X86_AVX) {
 					//|	vmovd xmm(def_reg-IR_REG_FP_FIRST), Rd(op1_reg)
 					dasm_put(Dst, 24424, (def_reg-IR_REG_FP_FIRST), (op1_reg));
-#line 7818 "ir_x86.dasc"
+#line 7827 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	movd xmm(def_reg-IR_REG_FP_FIRST), Rd(op1_reg)
 					dasm_put(Dst, 24434, (def_reg-IR_REG_FP_FIRST), (op1_reg));
-#line 7820 "ir_x86.dasc"
+#line 7829 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			}
 		} else if (IR_IS_CONST_REF(insn->op1)) {
@@ -31206,7 +31215,7 @@ dasm_put(Dst, 20, (def_reg), (unsigned int)(_insn->val.i64), (unsigned int)((_in
 			//|} MACRO ASM_SSE2_REG_TXT_OP (4)
 				}
 			//|} MACRO ASM_FP_REG_TXT_OP (4)
-#line 7826 "ir_x86.dasc"
+#line 7835 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			ir_mem mem;
 
@@ -31510,7 +31519,7 @@ dasm_put(Dst, 20, (def_reg), (unsigned int)(_insn->val.i64), (unsigned int)((_in
 			//|} MACRO ASM_SSE2_REG_MEM_OP (4)
 				}
 			//|} MACRO ASM_FP_REG_MEM_OP (4)
-#line 7836 "ir_x86.dasc"
+#line 7845 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	}
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
@@ -31559,11 +31568,11 @@ static void ir_emit_int2fp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			if (tmp_reg == op1_reg) {
 				//| add Rd(op1_reg), 0x80000000
 				dasm_put(Dst, 24444, (op1_reg));
-#line 7883 "ir_x86.dasc"
+#line 7892 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//| lea Rd(tmp_reg), dword [Rd(op1_reg)+0x80000000]
 				dasm_put(Dst, 24454, (tmp_reg), (op1_reg));
-#line 7885 "ir_x86.dasc"
+#line 7894 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				op1_reg = tmp_reg;
 			}
 		} else {
@@ -31572,32 +31581,32 @@ static void ir_emit_int2fp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|	js >1
 			//|.cold_code
 			dasm_put(Dst, 24466, (op1_reg), (op1_reg));
-#line 7892 "ir_x86.dasc"
+#line 7901 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			//|1:
 			dasm_put(Dst, 2300);
-#line 7893 "ir_x86.dasc"
+#line 7902 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			if (tmp_reg != op1_reg) {
 				//| mov Rq(tmp_reg), Rq(op1_reg)
 				dasm_put(Dst, 945, (op1_reg), (tmp_reg));
-#line 7895 "ir_x86.dasc"
+#line 7904 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			//|	shr	Rq(tmp_reg), 1
 			//|	adc Rq(tmp_reg), 0
 			dasm_put(Dst, 24479, (tmp_reg), (tmp_reg));
-#line 7898 "ir_x86.dasc"
+#line 7907 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			if (dst_type == IR_DOUBLE) {
 				if (ctx->mflags & IR_X86_AVX) {
 					//|	vxorps xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					//|	vcvtsi2sd xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), Rq(tmp_reg)
 					//|	vaddsd xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					dasm_put(Dst, 24491, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (tmp_reg), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST));
-#line 7903 "ir_x86.dasc"
+#line 7912 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	pxor xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					//|	cvtsi2sd xmm(def_reg-IR_REG_FP_FIRST), Rq(tmp_reg)
 					//|	addsd xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					dasm_put(Dst, 24526, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (tmp_reg), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST));
-#line 7907 "ir_x86.dasc"
+#line 7916 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			} else {
 				IR_ASSERT(dst_type == IR_FLOAT);
@@ -31606,19 +31615,19 @@ static void ir_emit_int2fp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					//|	vcvtsi2ss xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), Rq(tmp_reg)
 					//|	vaddss xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					dasm_put(Dst, 24557, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (tmp_reg), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST));
-#line 7914 "ir_x86.dasc"
+#line 7923 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	pxor xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					//|	cvtsi2ss xmm(def_reg-IR_REG_FP_FIRST), Rq(tmp_reg)
 					//|	addss xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					dasm_put(Dst, 24592, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (tmp_reg), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST));
-#line 7918 "ir_x86.dasc"
+#line 7927 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			}
 			//|	jmp >2
 			//|.code
 			dasm_put(Dst, 24623);
-#line 7922 "ir_x86.dasc"
+#line 7931 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 		}
 	}
@@ -31633,20 +31642,20 @@ static void ir_emit_int2fp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					//| movsx Rq(op1_reg), Rb(op1_reg)
 dasm_put(Dst, 23307, (op1_reg), (op1_reg));
 				} else {
-#line 7935 "ir_x86.dasc"
+#line 7944 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					//| movsx Rq(op1_reg), Rw(op1_reg)
 dasm_put(Dst, 23316, (op1_reg), (op1_reg));
 				}
-#line 7937 "ir_x86.dasc"
+#line 7946 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				src64 = 1;
 //|.else
-#line 7940 "ir_x86.dasc"
+#line 7949 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					//| movsx Rd(op1_reg), Rb(op1_reg)
-#line 7942 "ir_x86.dasc"
+#line 7951 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					//| cwde
-#line 7944 "ir_x86.dasc"
+#line 7953 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					//| movsx Rd(op1_reg), Rw(op1_reg)
-#line 7946 "ir_x86.dasc"
+#line 7955 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 			} else if (ir_type_size[src_type] > 4) {
 				src64 = 1;
@@ -31658,18 +31667,18 @@ dasm_put(Dst, 23316, (op1_reg), (op1_reg));
 					//| movzx Rq(op1_reg), Rb(op1_reg)
 dasm_put(Dst, 23891, (op1_reg), (op1_reg));
 				} else if (ir_type_size[src_type] == 2) {
-#line 7956 "ir_x86.dasc"
+#line 7965 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					//| movzx Rq(op1_reg), Rw(op1_reg)
 dasm_put(Dst, 23900, (op1_reg), (op1_reg));
 				}
-#line 7958 "ir_x86.dasc"
+#line 7967 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				src64 = 1;
 //|.else
-#line 7961 "ir_x86.dasc"
+#line 7970 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					//| movzx Rd(op1_reg), Rb(op1_reg)
-#line 7963 "ir_x86.dasc"
+#line 7972 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					//| movzx Rd(op1_reg), Rw(op1_reg)
-#line 7965 "ir_x86.dasc"
+#line 7974 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 			} else {
 				src64 = 1;
@@ -31681,12 +31690,12 @@ dasm_put(Dst, 23900, (op1_reg), (op1_reg));
 					//|	vxorps xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					//|	vcvtsi2sd xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), Rd(op1_reg)
 					dasm_put(Dst, 24629, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (op1_reg));
-#line 7975 "ir_x86.dasc"
+#line 7984 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	pxor xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					//|	cvtsi2sd xmm(def_reg-IR_REG_FP_FIRST), Rd(op1_reg)
 					dasm_put(Dst, 24652, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (op1_reg));
-#line 7978 "ir_x86.dasc"
+#line 7987 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			} else {
 				IR_ASSERT(dst_type == IR_FLOAT);
@@ -31694,12 +31703,12 @@ dasm_put(Dst, 23900, (op1_reg), (op1_reg));
 					//|	vxorps xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					//|	vcvtsi2ss xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), Rd(op1_reg)
 					dasm_put(Dst, 24673, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (op1_reg));
-#line 7984 "ir_x86.dasc"
+#line 7993 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	pxor xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					//|	cvtsi2ss xmm(def_reg-IR_REG_FP_FIRST), Rd(op1_reg)
 					dasm_put(Dst, 24696, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (op1_reg));
-#line 7987 "ir_x86.dasc"
+#line 7996 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			}
 		} else {
@@ -31710,12 +31719,12 @@ dasm_put(Dst, 23900, (op1_reg), (op1_reg));
 					//|	vxorps xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					//|	vcvtsi2sd xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), Rq(op1_reg)
 					dasm_put(Dst, 24717, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (op1_reg));
-#line 7996 "ir_x86.dasc"
+#line 8005 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	pxor xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					//|	cvtsi2sd xmm(def_reg-IR_REG_FP_FIRST), Rq(op1_reg)
 					dasm_put(Dst, 24741, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (op1_reg));
-#line 7999 "ir_x86.dasc"
+#line 8008 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			} else {
 				IR_ASSERT(dst_type == IR_FLOAT);
@@ -31723,19 +31732,19 @@ dasm_put(Dst, 23900, (op1_reg), (op1_reg));
 					//|	vxorps xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					//|	vcvtsi2ss xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), Rq(op1_reg)
 					dasm_put(Dst, 24762, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (op1_reg));
-#line 8005 "ir_x86.dasc"
+#line 8014 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	pxor xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					//|	cvtsi2ss xmm(def_reg-IR_REG_FP_FIRST), Rq(op1_reg)
 					dasm_put(Dst, 24786, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (op1_reg));
-#line 8008 "ir_x86.dasc"
+#line 8017 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			}
 //|.endif
 		}
 		//|2:
 		dasm_put(Dst, 23068);
-#line 8013 "ir_x86.dasc"
+#line 8022 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		if (sizeof(void*) == 4 && IR_IS_TYPE_UNSIGNED(src_type) && ir_type_size[src_type] >= sizeof(void*)) {
 			if (dst_type == IR_DOUBLE) {
 				uint32_t c = (sizeof(void*) == 4) ? 0x41e00000 : 0x43e00000;
@@ -31747,16 +31756,16 @@ dasm_put(Dst, 23900, (op1_reg), (op1_reg));
 					//|.dword 0, c
 					//|.code
 					dasm_put(Dst, 24807, c);
-#line 8023 "ir_x86.dasc"
+#line 8032 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				if (ctx->mflags & IR_X86_AVX) {
 					//|	vaddsd	xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), qword [->u2d_const]
 					dasm_put(Dst, 24818, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST));
-#line 8026 "ir_x86.dasc"
+#line 8035 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	addsd	xmm(def_reg-IR_REG_FP_FIRST), qword [->u2d_const]
 					dasm_put(Dst, 24830, (def_reg-IR_REG_FP_FIRST));
-#line 8028 "ir_x86.dasc"
+#line 8037 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			} else {
 				uint32_t c = (sizeof(void*) == 4) ? 0x4f000000 : 0x5f000000;
@@ -31768,16 +31777,16 @@ dasm_put(Dst, 23900, (op1_reg), (op1_reg));
 					//|.dword c
 					//|.code
 					dasm_put(Dst, 24841, c);
-#line 8038 "ir_x86.dasc"
+#line 8047 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				if (ctx->mflags & IR_X86_AVX) {
 					//|	vaddss	xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), dword [->u2f_const]
 					dasm_put(Dst, 24848, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST));
-#line 8041 "ir_x86.dasc"
+#line 8050 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	addss	xmm(def_reg-IR_REG_FP_FIRST), dword [->u2f_const]
 					dasm_put(Dst, 24860, (def_reg-IR_REG_FP_FIRST));
-#line 8043 "ir_x86.dasc"
+#line 8052 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			}
 		}
@@ -31849,7 +31858,7 @@ dasm_put(Dst, 23900, (op1_reg), (op1_reg));
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TXT_TMEM_OP (5)
-#line 8063 "ir_x86.dasc"
+#line 8072 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	pxor xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					//|	ASM_TXT_TMEM_OP cvtsi2sd, xmm(def_reg-IR_REG_FP_FIRST), dword, mem
@@ -31904,7 +31913,7 @@ dasm_put(Dst, 23900, (op1_reg), (op1_reg));
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 8066 "ir_x86.dasc"
+#line 8075 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			} else {
 				IR_ASSERT(dst_type == IR_FLOAT);
@@ -31962,7 +31971,7 @@ dasm_put(Dst, 23900, (op1_reg), (op1_reg));
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TXT_TMEM_OP (5)
-#line 8072 "ir_x86.dasc"
+#line 8081 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	pxor xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					//|	ASM_TXT_TMEM_OP cvtsi2ss, xmm(def_reg-IR_REG_FP_FIRST), dword, mem
@@ -32017,7 +32026,7 @@ dasm_put(Dst, 23900, (op1_reg), (op1_reg));
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 8075 "ir_x86.dasc"
+#line 8084 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			}
 		} else {
@@ -32078,7 +32087,7 @@ dasm_put(Dst, 23900, (op1_reg), (op1_reg));
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TXT_TMEM_OP (5)
-#line 8084 "ir_x86.dasc"
+#line 8093 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	pxor xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					//|	ASM_TXT_TMEM_OP cvtsi2sd, xmm(def_reg-IR_REG_FP_FIRST), qword, mem
@@ -32133,7 +32142,7 @@ dasm_put(Dst, 23900, (op1_reg), (op1_reg));
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 8087 "ir_x86.dasc"
+#line 8096 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			} else {
 				IR_ASSERT(dst_type == IR_FLOAT);
@@ -32191,7 +32200,7 @@ dasm_put(Dst, 23900, (op1_reg), (op1_reg));
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TXT_TMEM_OP (5)
-#line 8093 "ir_x86.dasc"
+#line 8102 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	pxor xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST)
 					//|	ASM_TXT_TMEM_OP cvtsi2ss, xmm(def_reg-IR_REG_FP_FIRST), qword, mem
@@ -32246,7 +32255,7 @@ dasm_put(Dst, 23900, (op1_reg), (op1_reg));
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 8096 "ir_x86.dasc"
+#line 8105 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			}
 //|.endif
@@ -32284,22 +32293,22 @@ static void ir_emit_fp2int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				if (ctx->mflags & IR_X86_AVX) {
 					//|	vcvttsd2si Rd(def_reg), xmm(op1_reg-IR_REG_FP_FIRST)
 					dasm_put(Dst, 25952, (def_reg), (op1_reg-IR_REG_FP_FIRST));
-#line 8132 "ir_x86.dasc"
+#line 8141 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	cvttsd2si Rd(def_reg), xmm(op1_reg-IR_REG_FP_FIRST)
 					dasm_put(Dst, 25962, (def_reg), (op1_reg-IR_REG_FP_FIRST));
-#line 8134 "ir_x86.dasc"
+#line 8143 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			} else {
 				IR_ASSERT(src_type == IR_FLOAT);
 				if (ctx->mflags & IR_X86_AVX) {
 					//|	vcvttss2si Rd(def_reg), xmm(op1_reg-IR_REG_FP_FIRST)
 					dasm_put(Dst, 25973, (def_reg), (op1_reg-IR_REG_FP_FIRST));
-#line 8139 "ir_x86.dasc"
+#line 8148 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	cvttss2si Rd(def_reg), xmm(op1_reg-IR_REG_FP_FIRST)
 					dasm_put(Dst, 25983, (def_reg), (op1_reg-IR_REG_FP_FIRST));
-#line 8141 "ir_x86.dasc"
+#line 8150 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			}
 		} else {
@@ -32309,22 +32318,22 @@ static void ir_emit_fp2int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				if (ctx->mflags & IR_X86_AVX) {
 					//|	vcvttsd2si Rq(def_reg), xmm(op1_reg-IR_REG_FP_FIRST)
 					dasm_put(Dst, 25994, (def_reg), (op1_reg-IR_REG_FP_FIRST));
-#line 8149 "ir_x86.dasc"
+#line 8158 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	cvttsd2si Rq(def_reg), xmm(op1_reg-IR_REG_FP_FIRST)
 					dasm_put(Dst, 26005, (def_reg), (op1_reg-IR_REG_FP_FIRST));
-#line 8151 "ir_x86.dasc"
+#line 8160 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			} else {
 				IR_ASSERT(src_type == IR_FLOAT);
 				if (ctx->mflags & IR_X86_AVX) {
 					//|	vcvttss2si Rq(def_reg), xmm(op1_reg-IR_REG_FP_FIRST)
 					dasm_put(Dst, 26016, (def_reg), (op1_reg-IR_REG_FP_FIRST));
-#line 8156 "ir_x86.dasc"
+#line 8165 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	cvttss2si Rq(def_reg), xmm(op1_reg-IR_REG_FP_FIRST)
 					dasm_put(Dst, 26027, (def_reg), (op1_reg-IR_REG_FP_FIRST));
-#line 8158 "ir_x86.dasc"
+#line 8167 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			}
 //|.endif
@@ -32337,22 +32346,22 @@ static void ir_emit_fp2int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				if (ctx->mflags & IR_X86_AVX) {
 					//|	vcvttsd2si Rd(def_reg), qword [=>label]
 					dasm_put(Dst, 26038, (def_reg), label);
-#line 8169 "ir_x86.dasc"
+#line 8178 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	cvttsd2si Rd(def_reg), qword [=>label]
 					dasm_put(Dst, 26047, (def_reg), label);
-#line 8171 "ir_x86.dasc"
+#line 8180 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			} else {
 				IR_ASSERT(src_type == IR_FLOAT);
 				if (ctx->mflags & IR_X86_AVX) {
 					//|	vcvttss2si Rd(def_reg), dword [=>label]
 					dasm_put(Dst, 26057, (def_reg), label);
-#line 8176 "ir_x86.dasc"
+#line 8185 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	cvttss2si Rd(def_reg), dword [=>label]
 					dasm_put(Dst, 26066, (def_reg), label);
-#line 8178 "ir_x86.dasc"
+#line 8187 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			}
 		} else {
@@ -32362,22 +32371,22 @@ static void ir_emit_fp2int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				if (ctx->mflags & IR_X86_AVX) {
 					//|	vcvttsd2si Rq(def_reg), qword [=>label]
 					dasm_put(Dst, 26076, (def_reg), label);
-#line 8186 "ir_x86.dasc"
+#line 8195 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	cvttsd2si Rq(def_reg), qword [=>label]
 					dasm_put(Dst, 26086, (def_reg), label);
-#line 8188 "ir_x86.dasc"
+#line 8197 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			} else {
 				IR_ASSERT(src_type == IR_FLOAT);
 				if (ctx->mflags & IR_X86_AVX) {
 					//|	vcvttss2si Rq(def_reg), dword [=>label]
 					dasm_put(Dst, 26096, (def_reg), label);
-#line 8193 "ir_x86.dasc"
+#line 8202 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	cvttss2si Rq(def_reg), dword [=>label]
 					dasm_put(Dst, 26106, (def_reg), label);
-#line 8195 "ir_x86.dasc"
+#line 8204 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			}
 //|.endif
@@ -32445,7 +32454,7 @@ static void ir_emit_fp2int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 8212 "ir_x86.dasc"
+#line 8221 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	ASM_TXT_TMEM_OP cvttsd2si, Rd(def_reg), qword, mem
 					//|{ MACRO ASM_TXT_TMEM_OP (4)
@@ -32498,7 +32507,7 @@ static void ir_emit_fp2int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 8214 "ir_x86.dasc"
+#line 8223 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			} else {
 				IR_ASSERT(src_type == IR_FLOAT);
@@ -32554,7 +32563,7 @@ static void ir_emit_fp2int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 8219 "ir_x86.dasc"
+#line 8228 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	ASM_TXT_TMEM_OP cvttss2si, Rd(def_reg), dword, mem
 					//|{ MACRO ASM_TXT_TMEM_OP (4)
@@ -32607,7 +32616,7 @@ static void ir_emit_fp2int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 8221 "ir_x86.dasc"
+#line 8230 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			}
 		} else {
@@ -32666,7 +32675,7 @@ static void ir_emit_fp2int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 8229 "ir_x86.dasc"
+#line 8238 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	ASM_TXT_TMEM_OP cvttsd2si, Rq(def_reg), qword, mem
 					//|{ MACRO ASM_TXT_TMEM_OP (4)
@@ -32719,7 +32728,7 @@ static void ir_emit_fp2int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 8231 "ir_x86.dasc"
+#line 8240 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			} else {
 				IR_ASSERT(src_type == IR_FLOAT);
@@ -32775,7 +32784,7 @@ static void ir_emit_fp2int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 8236 "ir_x86.dasc"
+#line 8245 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	ASM_TXT_TMEM_OP cvttss2si, Rq(def_reg), dword, mem
 					//|{ MACRO ASM_TXT_TMEM_OP (4)
@@ -32828,7 +32837,7 @@ static void ir_emit_fp2int(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 							}
 						} while (0);
 					//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 8238 "ir_x86.dasc"
+#line 8247 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			}
 //|.endif
@@ -32864,22 +32873,22 @@ static void ir_emit_fp2fp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			if (ctx->mflags & IR_X86_AVX) {
 				//|	vcvtsd2ss xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), xmm(op1_reg-IR_REG_FP_FIRST)
 				dasm_put(Dst, 27114, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (op1_reg-IR_REG_FP_FIRST));
-#line 8272 "ir_x86.dasc"
+#line 8281 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	cvtsd2ss xmm(def_reg-IR_REG_FP_FIRST), xmm(op1_reg-IR_REG_FP_FIRST)
 				dasm_put(Dst, 27126, (def_reg-IR_REG_FP_FIRST), (op1_reg-IR_REG_FP_FIRST));
-#line 8274 "ir_x86.dasc"
+#line 8283 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else {
 			IR_ASSERT(src_type == IR_FLOAT);
 			if (ctx->mflags & IR_X86_AVX) {
 				//|	vcvtss2sd xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), xmm(op1_reg-IR_REG_FP_FIRST)
 				dasm_put(Dst, 27137, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (op1_reg-IR_REG_FP_FIRST));
-#line 8279 "ir_x86.dasc"
+#line 8288 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	cvtss2sd xmm(def_reg-IR_REG_FP_FIRST), xmm(op1_reg-IR_REG_FP_FIRST)
 				dasm_put(Dst, 27149, (def_reg-IR_REG_FP_FIRST), (op1_reg-IR_REG_FP_FIRST));
-#line 8281 "ir_x86.dasc"
+#line 8290 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		}
 	} else if (IR_IS_CONST_REF(insn->op1)) {
@@ -32889,22 +32898,22 @@ static void ir_emit_fp2fp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			if (ctx->mflags & IR_X86_AVX) {
 				//|	vcvtsd2ss xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), qword [=>label]
 				dasm_put(Dst, 27160, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), label);
-#line 8289 "ir_x86.dasc"
+#line 8298 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	cvtsd2ss xmm(def_reg-IR_REG_FP_FIRST), qword [=>label]
 				dasm_put(Dst, 27171, (def_reg-IR_REG_FP_FIRST), label);
-#line 8291 "ir_x86.dasc"
+#line 8300 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else {
 			IR_ASSERT(src_type == IR_FLOAT);
 			if (ctx->mflags & IR_X86_AVX) {
 				//|	vcvtss2sd xmm(def_reg-IR_REG_FP_FIRST), xmm(def_reg-IR_REG_FP_FIRST), dword [=>label]
 				dasm_put(Dst, 27181, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), label);
-#line 8296 "ir_x86.dasc"
+#line 8305 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	cvtss2sd xmm(def_reg-IR_REG_FP_FIRST), dword [=>label]
 				dasm_put(Dst, 27192, (def_reg-IR_REG_FP_FIRST), label);
-#line 8298 "ir_x86.dasc"
+#line 8307 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		}
 	} else {
@@ -32969,7 +32978,7 @@ static void ir_emit_fp2fp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 						}
 					} while (0);
 				//|} MACRO ASM_TXT_TXT_TMEM_OP (5)
-#line 8312 "ir_x86.dasc"
+#line 8321 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	ASM_TXT_TMEM_OP cvtsd2ss, xmm(def_reg-IR_REG_FP_FIRST), qword, mem
 				//|{ MACRO ASM_TXT_TMEM_OP (4)
@@ -33022,7 +33031,7 @@ static void ir_emit_fp2fp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 						}
 					} while (0);
 				//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 8314 "ir_x86.dasc"
+#line 8323 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else {
 			IR_ASSERT(src_type == IR_FLOAT);
@@ -33078,7 +33087,7 @@ static void ir_emit_fp2fp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 						}
 					} while (0);
 				//|} MACRO ASM_TXT_TXT_TMEM_OP (5)
-#line 8319 "ir_x86.dasc"
+#line 8328 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	ASM_TXT_TMEM_OP cvtss2sd, xmm(def_reg-IR_REG_FP_FIRST), dword, mem
 				//|{ MACRO ASM_TXT_TMEM_OP (4)
@@ -33131,7 +33140,7 @@ static void ir_emit_fp2fp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 						}
 					} while (0);
 				//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 8321 "ir_x86.dasc"
+#line 8330 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		}
 	}
@@ -33211,11 +33220,11 @@ static void ir_emit_vaddr(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 	if (offset == 0) {
 		//|	mov Ra(def_reg), Ra(fp)
 		dasm_put(Dst, 945, (fp), (def_reg));
-#line 8399 "ir_x86.dasc"
+#line 8408 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		//|	lea Ra(def_reg), aword [Ra(fp)+offset]
 		dasm_put(Dst, 953, (def_reg), (fp), offset);
-#line 8401 "ir_x86.dasc"
+#line 8410 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
 		ir_emit_store(ctx, type, def, def_reg);
@@ -33624,7 +33633,7 @@ static void ir_emit_alloca(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|.endif
 			}
 		//|} MACRO ASM_REG_IMM_OP (4)
-#line 8785 "ir_x86.dasc"
+#line 8794 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		if (!(ctx->flags & IR_USE_FRAME_POINTER)) {
 			ctx->call_stack_size += size;
 		}
@@ -33673,7 +33682,7 @@ static void ir_emit_alloca(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|.endif
 			}
 		//|} MACRO ASM_REG_IMM_OP (4)
-#line 8809 "ir_x86.dasc"
+#line 8818 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		//|	ASM_REG_IMM_OP and, IR_ADDR, def_reg, ~(alignment-1)
 		//|{ MACRO ASM_REG_IMM_OP (4)
 			switch (ir_type_size[IR_ADDR]) {
@@ -33699,7 +33708,7 @@ static void ir_emit_alloca(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|.endif
 			}
 		//|} MACRO ASM_REG_IMM_OP (4)
-#line 8810 "ir_x86.dasc"
+#line 8819 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		//|	ASM_REG_REG_OP sub, IR_ADDR, IR_REG_RSP, def_reg
 		//|{ MACRO ASM_REG_REG_OP (4)
 			switch (ir_type_size[IR_ADDR]) {
@@ -33725,12 +33734,12 @@ static void ir_emit_alloca(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|.endif
 			}
 		//|} MACRO ASM_REG_REG_OP (4)
-#line 8811 "ir_x86.dasc"
+#line 8820 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 	if (def_reg != IR_REG_NONE) {
 		//|	mov Ra(def_reg), Ra(IR_REG_RSP)
 		dasm_put(Dst, 945, (IR_REG_RSP), (def_reg));
-#line 8814 "ir_x86.dasc"
+#line 8823 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		if (IR_REG_SPILLED(ctx->regs[def][0])) {
 			ir_emit_store(ctx, insn->type, def, def_reg);
 		}
@@ -33780,7 +33789,7 @@ static void ir_emit_afree(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|.endif
 			}
 		//|} MACRO ASM_REG_IMM_OP (4)
-#line 8839 "ir_x86.dasc"
+#line 8848 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		if (!(ctx->flags & IR_USE_FRAME_POINTER)) {
 			ctx->call_stack_size -= size;
 		}
@@ -33822,7 +33831,7 @@ static void ir_emit_afree(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|.endif
 			}
 		//|} MACRO ASM_REG_REG_OP (4)
-#line 8856 "ir_x86.dasc"
+#line 8865 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 }
 
@@ -33838,7 +33847,7 @@ static void ir_emit_block_begin(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 	}
 	//|	mov Ra(def_reg), Ra(IR_REG_RSP)
 	dasm_put(Dst, 945, (IR_REG_RSP), (def_reg));
-#line 8870 "ir_x86.dasc"
+#line 8879 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
 		ir_emit_store(ctx, IR_ADDR, def, def_reg);
@@ -33859,7 +33868,7 @@ static void ir_emit_block_end(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 
 	//|	mov Ra(IR_REG_RSP), Ra(op2_reg)
 	dasm_put(Dst, 945, (op2_reg), (IR_REG_RSP));
-#line 8889 "ir_x86.dasc"
+#line 8898 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 }
 
 static void ir_emit_frame_addr(ir_ctx *ctx, ir_ref def)
@@ -33871,11 +33880,11 @@ static void ir_emit_frame_addr(ir_ctx *ctx, ir_ref def)
 	if (ctx->flags & IR_USE_FRAME_POINTER) {
 		//|	mov Ra(def_reg), Ra(IR_REG_RBP)
 		dasm_put(Dst, 945, (IR_REG_RBP), (def_reg));
-#line 8899 "ir_x86.dasc"
+#line 8908 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		//|	lea Ra(def_reg), [Ra(IR_REG_RSP)+(ctx->stack_frame_size + ctx->call_stack_size)]
 		dasm_put(Dst, 953, (def_reg), (IR_REG_RSP), (ctx->stack_frame_size + ctx->call_stack_size));
-#line 8901 "ir_x86.dasc"
+#line 8910 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
 		ir_emit_store(ctx, IR_ADDR, def, def_reg);
@@ -33918,7 +33927,7 @@ static void ir_emit_va_start(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|	lea Ra(tmp_reg), aword [Ra(fp)+arg_area_offset]
 		//|	mov aword [Ra(op2_reg)+offset], Ra(tmp_reg)
 		dasm_put(Dst, 27728, (tmp_reg), (fp), arg_area_offset, (tmp_reg), (op2_reg), offset);
-#line 8942 "ir_x86.dasc"
+#line 8951 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		IR_ASSERT(sizeof(void*) == 8);
 #ifdef IR_TARGET_X64
@@ -33957,50 +33966,50 @@ static void ir_emit_va_start(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		if ((ctx->flags2 & (IR_HAS_VA_ARG_GP|IR_HAS_VA_COPY)) && ctx->gp_reg_params < cc->int_param_regs_count) {
 			//|	lea Ra(tmp_reg), aword [Ra(fp)+reg_save_area_offset]
 			dasm_put(Dst, 953, (tmp_reg), (fp), reg_save_area_offset);
-#line 8979 "ir_x86.dasc"
+#line 8988 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			have_reg_save_area = 1;
 			/* Set va_list.gp_offset */
 			//|	mov dword [Ra(op2_reg)+(offset+offsetof(ir_x86_64_sysv_va_list, gp_offset))], sizeof(void*) * ctx->gp_reg_params
 			dasm_put(Dst, 1823, (op2_reg), (offset+offsetof(ir_x86_64_sysv_va_list, gp_offset)), sizeof(void*) * ctx->gp_reg_params);
-#line 8982 "ir_x86.dasc"
+#line 8991 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			reg_save_area_offset -= sizeof(void*) * cc->int_param_regs_count;
 			/* Set va_list.gp_offset */
 			//|	mov dword [Ra(op2_reg)+(offset+offsetof(ir_x86_64_sysv_va_list, gp_offset))], sizeof(void*) * cc->int_param_regs_count
 			dasm_put(Dst, 1823, (op2_reg), (offset+offsetof(ir_x86_64_sysv_va_list, gp_offset)), sizeof(void*) * cc->int_param_regs_count);
-#line 8986 "ir_x86.dasc"
+#line 8995 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 		if ((ctx->flags2 & (IR_HAS_VA_ARG_FP|IR_HAS_VA_COPY)) && ctx->fp_reg_params < cc->fp_param_regs_count) {
 			if (!have_reg_save_area) {
 				//|	lea Ra(tmp_reg), aword [Ra(fp)+reg_save_area_offset]
 				dasm_put(Dst, 953, (tmp_reg), (fp), reg_save_area_offset);
-#line 8990 "ir_x86.dasc"
+#line 8999 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				have_reg_save_area = 1;
 			}
 			/* Set va_list.fp_offset */
 			//|	mov dword [Ra(op2_reg)+(offset+offsetof(ir_x86_64_sysv_va_list, fp_offset))], sizeof(void*) * cc->int_param_regs_count + 16 * ctx->fp_reg_params
 			dasm_put(Dst, 1823, (op2_reg), (offset+offsetof(ir_x86_64_sysv_va_list, fp_offset)), sizeof(void*) * cc->int_param_regs_count + 16 * ctx->fp_reg_params);
-#line 8994 "ir_x86.dasc"
+#line 9003 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			/* Set va_list.fp_offset */
 			//|	mov dword [Ra(op2_reg)+(offset+offsetof(ir_x86_64_sysv_va_list, fp_offset))], sizeof(void*) * cc->int_param_regs_count + 16 * cc->fp_param_regs_count
 			dasm_put(Dst, 1823, (op2_reg), (offset+offsetof(ir_x86_64_sysv_va_list, fp_offset)), sizeof(void*) * cc->int_param_regs_count + 16 * cc->fp_param_regs_count);
-#line 8997 "ir_x86.dasc"
+#line 9006 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 		if (have_reg_save_area) {
 			/* Set va_list.reg_save_area */
 			//|	mov qword [Ra(op2_reg)+(offset+offsetof(ir_x86_64_sysv_va_list, reg_save_area))], Ra(tmp_reg)
 			dasm_put(Dst, 1016, (tmp_reg), (op2_reg), (offset+offsetof(ir_x86_64_sysv_va_list, reg_save_area)));
-#line 9001 "ir_x86.dasc"
+#line 9010 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 		//|	lea Ra(tmp_reg), aword [Ra(fp)+overflow_arg_area_offset]
 		dasm_put(Dst, 953, (tmp_reg), (fp), overflow_arg_area_offset);
-#line 9003 "ir_x86.dasc"
+#line 9012 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		/* Set va_list.overflow_arg_area */
 		//|	mov qword [Ra(op2_reg)+(offset+offsetof(ir_x86_64_sysv_va_list, overflow_arg_area))], Ra(tmp_reg)
 //|.endif
 dasm_put(Dst, 1016, (tmp_reg), (op2_reg), (offset+offsetof(ir_x86_64_sysv_va_list, overflow_arg_area)));
-#line 9006 "ir_x86.dasc"
+#line 9015 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 #endif
 	}
 }
@@ -34043,7 +34052,7 @@ static void ir_emit_va_copy(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|	mov Ra(tmp_reg), aword [Ra(op3_reg)+op3_offset]
 		//|	mov aword [Ra(op2_reg)+op2_offset], Ra(tmp_reg)
 		dasm_put(Dst, 27747, (tmp_reg), (op3_reg), op3_offset, (tmp_reg), (op2_reg), op2_offset);
-#line 9047 "ir_x86.dasc"
+#line 9056 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		IR_ASSERT(sizeof(void*) == 8);
 #ifdef IR_TARGET_X64
@@ -34085,10 +34094,10 @@ static void ir_emit_va_copy(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		//|	mov Ra(tmp_reg), aword [Ra(op3_reg)+(op3_offset+offsetof(ir_x86_64_sysv_va_list, reg_save_area))]
 		//|	mov aword [Ra(op2_reg)+(op2_offset+offsetof(ir_x86_64_sysv_va_list, reg_save_area))], Ra(tmp_reg)
 		dasm_put(Dst, 27766, (tmp_reg), (op3_reg), (op3_offset+offsetof(ir_x86_64_sysv_va_list, gp_offset)), (tmp_reg), (op2_reg), (op2_offset+offsetof(ir_x86_64_sysv_va_list, gp_offset)), (tmp_reg), (op3_reg), (op3_offset+offsetof(ir_x86_64_sysv_va_list, fp_offset)), (tmp_reg), (op2_reg), (op2_offset+offsetof(ir_x86_64_sysv_va_list, fp_offset)), (tmp_reg), (op3_reg), (op3_offset+offsetof(ir_x86_64_sysv_va_list, overflow_arg_area)), (tmp_reg), (op2_reg), (op2_offset+offsetof(ir_x86_64_sysv_va_list, overflow_arg_area)), (tmp_reg), (op3_reg), (op3_offset+offsetof(ir_x86_64_sysv_va_list, reg_save_area)));
-#line 9087 "ir_x86.dasc"
+#line 9096 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 dasm_put(Dst, 1016, (tmp_reg), (op2_reg), (op2_offset+offsetof(ir_x86_64_sysv_va_list, reg_save_area)));
-#line 9088 "ir_x86.dasc"
+#line 9097 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 #endif
 	}
 }
@@ -34120,14 +34129,14 @@ static void ir_emit_va_arg(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		}
 		//|	mov Ra(tmp_reg), aword [Ra(op2_reg)+offset]
 		dasm_put(Dst, 111, (tmp_reg), (op2_reg), offset);
-#line 9118 "ir_x86.dasc"
+#line 9127 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		if (!cc->pass_struct_by_val || !insn->op3) {
 			if (def_reg != IR_REG_NONE) {
 				ir_emit_load_mem(ctx, type, def_reg, IR_MEM_B(tmp_reg));
 			}
 			//|	add Ra(tmp_reg), IR_MAX(ir_type_size[type], sizeof(void*))
 			dasm_put(Dst, 2303, (tmp_reg), IR_MAX(ir_type_size[type], sizeof(void*)));
-#line 9123 "ir_x86.dasc"
+#line 9132 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			int size = IR_VA_ARG_SIZE(insn->op3);
 
@@ -34139,19 +34148,19 @@ static void ir_emit_va_arg(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					//|	add Ra(tmp_reg), (align-1)
 					//|	and Ra(tmp_reg), ~(align-1)
 					dasm_put(Dst, 27830, (tmp_reg), (align-1), (tmp_reg), ~(align-1));
-#line 9133 "ir_x86.dasc"
+#line 9142 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				//|	mov Ra(def_reg), Ra(tmp_reg)
 				dasm_put(Dst, 945, (tmp_reg), (def_reg));
-#line 9135 "ir_x86.dasc"
+#line 9144 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			//|	add Ra(tmp_reg), IR_ALIGNED_SIZE(size, sizeof(void*))
 			dasm_put(Dst, 2303, (tmp_reg), IR_ALIGNED_SIZE(size, sizeof(void*)));
-#line 9137 "ir_x86.dasc"
+#line 9146 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 		//|	mov aword [Ra(op2_reg)+offset], Ra(tmp_reg)
 		dasm_put(Dst, 1016, (tmp_reg), (op2_reg), offset);
-#line 9139 "ir_x86.dasc"
+#line 9148 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		if (def_reg != IR_REG_NONE && IR_REG_SPILLED(ctx->regs[def][0])) {
 			ir_emit_store(ctx, type, def, def_reg);
 		}
@@ -34185,22 +34194,22 @@ static void ir_emit_va_arg(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 
 			//|	mov Ra(tmp_reg), aword [Ra(op2_reg)+(offset+offsetof(ir_x86_64_sysv_va_list, overflow_arg_area))]
 			dasm_put(Dst, 111, (tmp_reg), (op2_reg), (offset+offsetof(ir_x86_64_sysv_va_list, overflow_arg_area)));
-#line 9171 "ir_x86.dasc"
+#line 9180 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			if (align > (int)sizeof(void*)) {
 				//|	add Ra(tmp_reg), (align-1)
 				//|	and Ra(tmp_reg), ~(align-1)
 				dasm_put(Dst, 27830, (tmp_reg), (align-1), (tmp_reg), ~(align-1));
-#line 9174 "ir_x86.dasc"
+#line 9183 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			if (def_reg != IR_REG_NONE) {
 				//|	mov Ra(def_reg), Ra(tmp_reg)
 				dasm_put(Dst, 945, (tmp_reg), (def_reg));
-#line 9177 "ir_x86.dasc"
+#line 9186 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			//|	add Ra(tmp_reg), IR_ALIGNED_SIZE(size, sizeof(void*))
 			//|	mov aword [Ra(op2_reg)+(offset+offsetof(ir_x86_64_sysv_va_list, overflow_arg_area))], Ra(tmp_reg)
 			dasm_put(Dst, 27843, (tmp_reg), IR_ALIGNED_SIZE(size, sizeof(void*)), (tmp_reg), (op2_reg), (offset+offsetof(ir_x86_64_sysv_va_list, overflow_arg_area)));
-#line 9180 "ir_x86.dasc"
+#line 9189 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else if (IR_IS_TYPE_INT(type)) {
 			//|	mov Rd(tmp_reg), dword [Ra(op2_reg)+(offset+offsetof(ir_x86_64_sysv_va_list, gp_offset))]
 			//|	cmp Rd(tmp_reg), sizeof(void*) * cc->int_param_regs_count
@@ -34213,20 +34222,20 @@ static void ir_emit_va_arg(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|	mov Ra(tmp_reg), aword [Ra(op2_reg)+(offset+offsetof(ir_x86_64_sysv_va_list, overflow_arg_area))]
 			//|	add Ra(tmp_reg), sizeof(void*)
 			dasm_put(Dst, 27859, (tmp_reg), (op2_reg), (offset+offsetof(ir_x86_64_sysv_va_list, gp_offset)), (tmp_reg), sizeof(void*) * cc->int_param_regs_count, (tmp_reg), sizeof(void*), (tmp_reg), (op2_reg), (offset+offsetof(ir_x86_64_sysv_va_list, gp_offset)), (tmp_reg), (op2_reg), (offset+offsetof(ir_x86_64_sysv_va_list, reg_save_area)), (tmp_reg), (op2_reg), (offset+offsetof(ir_x86_64_sysv_va_list, overflow_arg_area)));
-#line 9191 "ir_x86.dasc"
+#line 9200 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			//|	mov aword [Ra(op2_reg)+(offset+offsetof(ir_x86_64_sysv_va_list, overflow_arg_area))], Ra(tmp_reg)
 			//|2:
 			dasm_put(Dst, 27919, (tmp_reg), sizeof(void*), (tmp_reg), (op2_reg), (offset+offsetof(ir_x86_64_sysv_va_list, overflow_arg_area)));
-#line 9193 "ir_x86.dasc"
+#line 9202 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			if (def_reg != IR_REG_NONE) {
 				if (ir_type_size[type] == 8) {
 					//|	mov Rq(def_reg), qword [Ra(tmp_reg)-sizeof(void*)]
 					dasm_put(Dst, 111, (def_reg), (tmp_reg), -sizeof(void*));
-#line 9196 "ir_x86.dasc"
+#line 9205 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	mov Rd(def_reg), dword [Ra(tmp_reg)-sizeof(void*)]
 					dasm_put(Dst, 101, (def_reg), (tmp_reg), -sizeof(void*));
-#line 9198 "ir_x86.dasc"
+#line 9207 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			}
 		} else {
@@ -34237,7 +34246,7 @@ static void ir_emit_va_arg(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|	mov dword [Ra(op2_reg)+(offset+offsetof(ir_x86_64_sysv_va_list, fp_offset))], Rd(tmp_reg)
 			//|	add Ra(tmp_reg), aword [Ra(op2_reg)+(offset+offsetof(ir_x86_64_sysv_va_list, reg_save_area))]
 			dasm_put(Dst, 27937, (tmp_reg), (op2_reg), (offset+offsetof(ir_x86_64_sysv_va_list, fp_offset)), (tmp_reg), sizeof(void*) * cc->int_param_regs_count + 16 * cc->fp_param_regs_count, (tmp_reg), (tmp_reg), (op2_reg), (offset+offsetof(ir_x86_64_sysv_va_list, fp_offset)), (tmp_reg), (op2_reg), (offset+offsetof(ir_x86_64_sysv_va_list, reg_save_area)));
-#line 9207 "ir_x86.dasc"
+#line 9216 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			if (def_reg != IR_REG_NONE) {
 				ir_emit_load_mem_fp(ctx, type, def_reg, IR_MEM_BO(tmp_reg, -16));
 			}
@@ -34245,7 +34254,7 @@ static void ir_emit_va_arg(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|1:
 			//|	mov Ra(tmp_reg), aword [Ra(op2_reg)+(offset+offsetof(ir_x86_64_sysv_va_list, overflow_arg_area))]
 			dasm_put(Dst, 27903, (tmp_reg), (op2_reg), (offset+offsetof(ir_x86_64_sysv_va_list, overflow_arg_area)));
-#line 9213 "ir_x86.dasc"
+#line 9222 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			if (def_reg != IR_REG_NONE) {
 				ir_emit_load_mem_fp(ctx, type, def_reg, IR_MEM_BO(tmp_reg, 0));
 			}
@@ -34253,7 +34262,7 @@ static void ir_emit_va_arg(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 			//|	mov aword [Ra(op2_reg)+(offset+offsetof(ir_x86_64_sysv_va_list, overflow_arg_area))], Ra(tmp_reg)
 			//|2:
 			dasm_put(Dst, 27982, (tmp_reg), (tmp_reg), (op2_reg), (offset+offsetof(ir_x86_64_sysv_va_list, overflow_arg_area)));
-#line 9219 "ir_x86.dasc"
+#line 9228 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 		if (def_reg != IR_REG_NONE && IR_REG_SPILLED(ctx->regs[def][0])) {
 			ir_emit_store(ctx, type, def, def_reg);
@@ -34360,22 +34369,22 @@ static void ir_emit_switch(ir_ctx *ctx, uint32_t b, ir_ref def, ir_insn *insn)
 				if (IR_IS_TYPE_SIGNED(type)) {
 					//|	movsx Ra(op2_reg), Rb(op2_reg)
 					dasm_put(Dst, 23307, (op2_reg), (op2_reg));
-#line 9324 "ir_x86.dasc"
+#line 9333 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	movzx Ra(op2_reg), Rb(op2_reg)
 					dasm_put(Dst, 23891, (op2_reg), (op2_reg));
-#line 9326 "ir_x86.dasc"
+#line 9335 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				break;
 			case 2:
 				if (IR_IS_TYPE_SIGNED(type)) {
 					//|	movsx Ra(op2_reg), Rw(op2_reg)
 					dasm_put(Dst, 23316, (op2_reg), (op2_reg));
-#line 9331 "ir_x86.dasc"
+#line 9340 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	movzx Ra(op2_reg), Rw(op2_reg)
 					dasm_put(Dst, 23900, (op2_reg), (op2_reg));
-#line 9333 "ir_x86.dasc"
+#line 9342 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				break;
 			case 4:
@@ -34384,16 +34393,16 @@ static void ir_emit_switch(ir_ctx *ctx, uint32_t b, ir_ref def, ir_insn *insn)
 					if (op2_reg == IR_REG_RAX) {
 						//|	cdqe
 						dasm_put(Dst, 23325);
-#line 9340 "ir_x86.dasc"
+#line 9349 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					} else {
 						//|	movsxd Ra(op2_reg), Rd(op2_reg)
 						dasm_put(Dst, 23328, (op2_reg), (op2_reg));
-#line 9342 "ir_x86.dasc"
+#line 9351 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					}
 				} else {
 					//|	mov Rd(op2_reg), Rd(op2_reg)
 					dasm_put(Dst, 2157, (op2_reg), (op2_reg));
-#line 9345 "ir_x86.dasc"
+#line 9354 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				break;
 			case 8:
@@ -34407,7 +34416,7 @@ static void ir_emit_switch(ir_ctx *ctx, uint32_t b, ir_ref def, ir_insn *insn)
 			if (IR_IS_SIGNED_32BIT(offset)) {
 				//|	lea Ra(tmp_reg), [Ra(op2_reg)+(int32_t)offset]
 				dasm_put(Dst, 953, (tmp_reg), (op2_reg), (int32_t)offset);
-#line 9357 "ir_x86.dasc"
+#line 9366 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				IR_ASSERT(sizeof(void*) == 8);
 //|.if X64
@@ -34415,7 +34424,7 @@ static void ir_emit_switch(ir_ctx *ctx, uint32_t b, ir_ref def, ir_insn *insn)
 				//|	add Ra(tmp_reg), Ra(op2_reg)
 //|.endif
 dasm_put(Dst, 28000, (tmp_reg), (unsigned int)(offset), (unsigned int)((offset)>>32), (op2_reg), (tmp_reg));
-#line 9363 "ir_x86.dasc"
+#line 9372 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			if (default_label) {
 				offset = max.i64 - min.i64;
@@ -34424,7 +34433,7 @@ dasm_put(Dst, 28000, (tmp_reg), (unsigned int)(offset), (unsigned int)((offset)>
 				//|	cmp Ra(tmp_reg), (int32_t)offset
 				//|	ja =>default_label
 				dasm_put(Dst, 28014, (tmp_reg), (int32_t)offset, default_label);
-#line 9370 "ir_x86.dasc"
+#line 9379 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 //|.if X64
 			if (ctx->code_buffer
@@ -34432,7 +34441,7 @@ dasm_put(Dst, 28000, (tmp_reg), (unsigned int)(offset), (unsigned int)((offset)>
 			 && IR_IS_SIGNED_32BIT((char*)ctx->code_buffer->end)) {
 				//|	jmp aword [Ra(tmp_reg)*8+>1]
 				dasm_put(Dst, 28025, (tmp_reg));
-#line 9376 "ir_x86.dasc"
+#line 9385 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				int64_t offset = -min.i64;
 
@@ -34442,7 +34451,7 @@ dasm_put(Dst, 28000, (tmp_reg), (unsigned int)(offset), (unsigned int)((offset)>
 				//|	lea Ra(tmp_reg), aword [>1]
 				//|	jmp aword [Ra(tmp_reg)+Ra(op2_reg)*8+offset]
 				dasm_put(Dst, 28035, (tmp_reg), (op2_reg), (tmp_reg), offset);
-#line 9384 "ir_x86.dasc"
+#line 9393 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 //|.else
 			//|	jmp aword [Ra(tmp_reg)*4+>1]
@@ -34455,7 +34464,7 @@ dasm_put(Dst, 28000, (tmp_reg), (unsigned int)(offset), (unsigned int)((offset)>
 				//|	cmp Ra(op2_reg), (int32_t)offset
 				//|	ja =>default_label
 				dasm_put(Dst, 28014, (op2_reg), (int32_t)offset, default_label);
-#line 9395 "ir_x86.dasc"
+#line 9404 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 //|.if X64
 			if (ctx->code_buffer
@@ -34463,12 +34472,12 @@ dasm_put(Dst, 28000, (tmp_reg), (unsigned int)(offset), (unsigned int)((offset)>
 			 && IR_IS_SIGNED_32BIT((char*)ctx->code_buffer->end)) {
 				//|	jmp aword [Ra(op2_reg)*8+>1]
 				dasm_put(Dst, 28025, (op2_reg));
-#line 9401 "ir_x86.dasc"
+#line 9410 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	lea Ra(tmp_reg), aword [>1]
 				//|	jmp aword [Ra(tmp_reg)+Ra(op2_reg)*8]
 				dasm_put(Dst, 28035, (tmp_reg), (op2_reg), (tmp_reg), 0);
-#line 9404 "ir_x86.dasc"
+#line 9413 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 //|.else
 			//|	jmp aword [Ra(op2_reg)*4+>1]
@@ -34477,17 +34486,17 @@ dasm_put(Dst, 28000, (tmp_reg), (unsigned int)(offset), (unsigned int)((offset)>
 
 		//|.jmp_table
 		dasm_put(Dst, 28054);
-#line 9411 "ir_x86.dasc"
+#line 9420 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		if (!data->jmp_table_label) {
 			data->jmp_table_label = ctx->cfg_blocks_count + ctx->consts_count + 3;
 			//|=>data->jmp_table_label:
 			dasm_put(Dst, 15825, data->jmp_table_label);
-#line 9414 "ir_x86.dasc"
+#line 9423 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 		//|.align aword
 		//|1:
 		dasm_put(Dst, 28056);
-#line 9417 "ir_x86.dasc"
+#line 9426 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		for (i = 0; i <= (max.i64 - min.i64); i++) {
 			int b = labels[i];
 			if (b) {
@@ -34504,8 +34513,9 @@ dasm_put(Dst, 28000, (tmp_reg), (unsigned int)(offset), (unsigned int)((offset)>
 
 						//|	.aword &addr
 						dasm_put(Dst, 24, (unsigned int)((ptrdiff_t)(addr)), (unsigned int)((unsigned long long)((ptrdiff_t)(addr))>>32));
-#line 9432 "ir_x86.dasc"
-						if (ctx->ir_base[bb->start].op != IR_CASE_DEFAULT) {
+#line 9441 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
+						if (ctx->ir_base[bb->start].op1 == def
+						 && ctx->ir_base[bb->start].op != IR_CASE_DEFAULT) {
 							bb->flags |= IR_BB_EMPTY;
 						}
 						continue;
@@ -34513,16 +34523,16 @@ dasm_put(Dst, 28000, (tmp_reg), (unsigned int)(offset), (unsigned int)((offset)>
 				}
 				//|	.aword =>b
 				dasm_put(Dst, 2287, b);
-#line 9439 "ir_x86.dasc"
+#line 9449 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	.aword 0
 				dasm_put(Dst, 28061);
-#line 9441 "ir_x86.dasc"
+#line 9451 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		}
 		//|.code
 		dasm_put(Dst, 15847);
-#line 9444 "ir_x86.dasc"
+#line 9454 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		ir_mem_free(labels);
 	} else {
 		p = &ctx->cfg_edges[bb->successors];
@@ -34559,7 +34569,7 @@ dasm_put(Dst, 28000, (tmp_reg), (unsigned int)(offset), (unsigned int)((offset)>
 					//|.endif
 						}
 					//|} MACRO ASM_REG_REG_OP (4)
-#line 9456 "ir_x86.dasc"
+#line 9466 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else if (IR_IS_32BIT(type, val->val)) {
 					//|	ASM_REG_IMM_OP cmp, type, op2_reg, val->val.i32
 					//|{ MACRO ASM_REG_IMM_OP (4)
@@ -34586,7 +34596,7 @@ dasm_put(Dst, 28000, (tmp_reg), (unsigned int)(offset), (unsigned int)((offset)>
 					//|.endif
 						}
 					//|} MACRO ASM_REG_IMM_OP (4)
-#line 9458 "ir_x86.dasc"
+#line 9468 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					IR_ASSERT(sizeof(void*) == 8);
 //|.if X64
@@ -34617,12 +34627,12 @@ dasm_put(Dst, 28000, (tmp_reg), (unsigned int)(offset), (unsigned int)((offset)>
 					//|.endif
 						}
 					//|} MACRO ASM_REG_REG_OP (4)
-#line 9463 "ir_x86.dasc"
+#line 9473 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 				}
 				//|	je =>label
 				dasm_put(Dst, 22850, label);
-#line 9466 "ir_x86.dasc"
+#line 9476 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else if (use_insn->op == IR_CASE_RANGE) {
 				val = &ctx->ir_base[use_insn->op2];
 				IR_ASSERT(!IR_IS_SYM_CONST(val->op));
@@ -34653,7 +34663,7 @@ dasm_put(Dst, 28000, (tmp_reg), (unsigned int)(offset), (unsigned int)((offset)>
 					//|.endif
 						}
 					//|} MACRO ASM_REG_IMM_OP (4)
-#line 9472 "ir_x86.dasc"
+#line 9482 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					IR_ASSERT(sizeof(void*) == 8);
 //|.if X64
@@ -34684,17 +34694,17 @@ dasm_put(Dst, 28000, (tmp_reg), (unsigned int)(offset), (unsigned int)((offset)>
 					//|.endif
 						}
 					//|} MACRO ASM_REG_REG_OP (4)
-#line 9477 "ir_x86.dasc"
+#line 9487 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 				}
 				if (IR_IS_TYPE_SIGNED(type)) {
 					//|	jl >1
 					dasm_put(Dst, 28070);
-#line 9481 "ir_x86.dasc"
+#line 9491 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	jb >1
 					dasm_put(Dst, 28075);
-#line 9483 "ir_x86.dasc"
+#line 9493 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				val = &ctx->ir_base[use_insn->op3];
 				IR_ASSERT(!IR_IS_SYM_CONST(val->op3));
@@ -34725,7 +34735,7 @@ dasm_put(Dst, 28000, (tmp_reg), (unsigned int)(offset), (unsigned int)((offset)>
 					//|.endif
 						}
 					//|} MACRO ASM_REG_IMM_OP (4)
-#line 9489 "ir_x86.dasc"
+#line 9499 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					IR_ASSERT(sizeof(void*) == 8);
 //|.if X64
@@ -34756,27 +34766,27 @@ dasm_put(Dst, 28000, (tmp_reg), (unsigned int)(offset), (unsigned int)((offset)>
 					//|.endif
 						}
 					//|} MACRO ASM_REG_REG_OP (4)
-#line 9494 "ir_x86.dasc"
+#line 9504 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 				}
 				if (IR_IS_TYPE_SIGNED(type)) {
 					//|	jle =>label
 					dasm_put(Dst, 22874, label);
-#line 9498 "ir_x86.dasc"
+#line 9508 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	jbe =>label
 					dasm_put(Dst, 22882, label);
-#line 9500 "ir_x86.dasc"
+#line 9510 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				//|1:
 				dasm_put(Dst, 2300);
-#line 9502 "ir_x86.dasc"
+#line 9512 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		}
 		if (default_label) {
 			//|	jmp =>default_label
 			dasm_put(Dst, 4860, default_label);
-#line 9506 "ir_x86.dasc"
+#line 9516 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	}
 }
@@ -34894,7 +34904,7 @@ static int32_t ir_emit_arguments(ir_ctx *ctx, ir_ref def, ir_insn *insn, const i
 			if (aligned_stack) {
 				//|	sub Ra(IR_REG_RSP), aligned_stack
 				dasm_put(Dst, 2275, (IR_REG_RSP), aligned_stack);
-#line 9622 "ir_x86.dasc"
+#line 9632 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		}
 	}
@@ -34923,7 +34933,7 @@ static int32_t ir_emit_arguments(ir_ctx *ctx, ir_ref def, ir_insn *insn, const i
 
 				//|	lea	rdi, [rsp + (used_stack - copy_stack_offset)]
 				dasm_put(Dst, 28080, (used_stack - copy_stack_offset));
-#line 9649 "ir_x86.dasc"
+#line 9659 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				if (src_reg != IR_REG_NONE) {
 					if (IR_REG_SPILLED(src_reg)) {
 						src_reg = IR_REG_NUM(src_reg);
@@ -34931,14 +34941,14 @@ static int32_t ir_emit_arguments(ir_ctx *ctx, ir_ref def, ir_insn *insn, const i
 					}
 					//|	mov rsi, Ra(src_reg)
 					dasm_put(Dst, 28087, (src_reg));
-#line 9655 "ir_x86.dasc"
+#line 9665 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					ir_emit_load(ctx, IR_ADDR, IR_REG_RSI, arg_insn->op1);
 				}
 				ir_emit_load_imm_int(ctx, IR_ADDR, IR_REG_RCX, size);
 				//|	rep; movsb
 				dasm_put(Dst, 28093);
-#line 9660 "ir_x86.dasc"
+#line 9670 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		}
 //|.endif
@@ -34972,7 +34982,7 @@ static int32_t ir_emit_arguments(ir_ctx *ctx, ir_ref def, ir_insn *insn, const i
 							//|	mov	esi, Ra(src_reg)
 							//|.endif
 							dasm_put(Dst, 28087, (src_reg));
-#line 9692 "ir_x86.dasc"
+#line 9702 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						}
 					} else {
 						ir_emit_load(ctx, IR_ADDR, IR_REG_RSI, arg_insn->op1);
@@ -34984,7 +34994,7 @@ static int32_t ir_emit_arguments(ir_ctx *ctx, ir_ref def, ir_insn *insn, const i
 						//|	mov	edi, esp
 						//|.endif
 						dasm_put(Dst, 28097);
-#line 9702 "ir_x86.dasc"
+#line 9712 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					} else {
 						//|.if X64
 						//|	lea	rdi, [rsp+stack_offset]
@@ -34992,7 +35002,7 @@ static int32_t ir_emit_arguments(ir_ctx *ctx, ir_ref def, ir_insn *insn, const i
 						//|	lea	edi, [esp+stack_offset]
 						//|.endif
 						dasm_put(Dst, 28080, stack_offset);
-#line 9708 "ir_x86.dasc"
+#line 9718 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					}
 					//|.if X64
 					//|	mov rcx, size
@@ -35002,7 +35012,7 @@ static int32_t ir_emit_arguments(ir_ctx *ctx, ir_ref def, ir_insn *insn, const i
 					//|	rep; movsb
 					//|.endif
 					dasm_put(Dst, 28101, size);
-#line 9716 "ir_x86.dasc"
+#line 9726 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				stack_offset += size;
 				stack_offset = IR_ALIGNED_SIZE(stack_offset, sizeof(void*));
@@ -35101,11 +35111,11 @@ static int32_t ir_emit_arguments(ir_ctx *ctx, ir_ref def, ir_insn *insn, const i
 							dst_reg = cc->int_param_regs[int_param];
 							//|	lea Ra(dst_reg), [r4 + (used_stack - copy_stack_offset)]
 							dasm_put(Dst, 28109, (dst_reg), (used_stack - copy_stack_offset));
-#line 9813 "ir_x86.dasc"
+#line 9823 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						} else {
 							//|	lea Ra(tmp_reg), [r4 + (used_stack - copy_stack_offset)]
 							dasm_put(Dst, 28109, (tmp_reg), (used_stack - copy_stack_offset));
-#line 9815 "ir_x86.dasc"
+#line 9825 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							ir_emit_store_mem_int(ctx, IR_ADDR, IR_MEM_BO(IR_REG_STACK_POINTER, stack_offset), tmp_reg);
 							stack_offset += sizeof(void*);
 						}
@@ -35207,7 +35217,7 @@ static int32_t ir_emit_arguments(ir_ctx *ctx, ir_ref def, ir_insn *insn, const i
 											}
 										} while (0);
 									//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 9866 "ir_x86.dasc"
+#line 9876 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 								} else {
 									//|	ASM_TXT_TMEM_OP movzx, Rd(dst_reg), word, mem
 									//|{ MACRO ASM_TXT_TMEM_OP (4)
@@ -35260,7 +35270,7 @@ static int32_t ir_emit_arguments(ir_ctx *ctx, ir_ref def, ir_insn *insn, const i
 											}
 										} while (0);
 									//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 9868 "ir_x86.dasc"
+#line 9878 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 								}
 							} else {
 								IR_ASSERT(ir_type_size[type] == 1);
@@ -35316,7 +35326,7 @@ static int32_t ir_emit_arguments(ir_ctx *ctx, ir_ref def, ir_insn *insn, const i
 											}
 										} while (0);
 									//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 9873 "ir_x86.dasc"
+#line 9883 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 								} else {
 									//|	ASM_TXT_TMEM_OP movzx, Rd(dst_reg), byte, mem
 									//|{ MACRO ASM_TXT_TMEM_OP (4)
@@ -35369,7 +35379,7 @@ static int32_t ir_emit_arguments(ir_ctx *ctx, ir_ref def, ir_insn *insn, const i
 											}
 										} while (0);
 									//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 9875 "ir_x86.dasc"
+#line 9885 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 								}
 							}
 						} else {
@@ -35426,11 +35436,11 @@ static int32_t ir_emit_arguments(ir_ctx *ctx, ir_ref def, ir_insn *insn, const i
 				if (ctx->mflags & IR_X86_AVX) {
 					//|	vmovd Rq(dst_reg), xmm(src_reg-IR_REG_FP_FIRST)
 					dasm_put(Dst, 24362, (src_reg-IR_REG_FP_FIRST), (dst_reg));
-#line 9930 "ir_x86.dasc"
+#line 9940 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	movd Rq(dst_reg), xmm(src_reg-IR_REG_FP_FIRST)
 					dasm_put(Dst, 24373, (src_reg-IR_REG_FP_FIRST), (dst_reg));
-#line 9932 "ir_x86.dasc"
+#line 9942 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 //|.endif
 			}
@@ -35447,11 +35457,11 @@ static int32_t ir_emit_arguments(ir_ctx *ctx, ir_ref def, ir_insn *insn, const i
 		if (fp_param) {
 			//|	mov Rd(cc->fp_varargs_reg), fp_param
 			dasm_put(Dst, 0, (cc->fp_varargs_reg), fp_param);
-#line 9947 "ir_x86.dasc"
+#line 9957 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			//|	xor Rd(cc->fp_varargs_reg), Rd(cc->fp_varargs_reg)
 			dasm_put(Dst, 49, (cc->fp_varargs_reg), (cc->fp_varargs_reg));
-#line 9949 "ir_x86.dasc"
+#line 9959 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	}
 
@@ -35474,7 +35484,7 @@ static void ir_emit_call_ex(ir_ctx *ctx, ir_ref def, ir_insn *insn, const ir_pro
 		if (sizeof(void*) == 4 || IR_MAY_USE_32BIT_ADDR(ctx->code_buffer, addr)) {
 			//|	call aword &addr
 			dasm_put(Dst, 28118, (ptrdiff_t)(addr));
-#line 9970 "ir_x86.dasc"
+#line 9980 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 //|.if X64
 			ir_reg tmp_reg = cc->int_ret_reg;
@@ -35486,15 +35496,15 @@ static void ir_emit_call_ex(ir_ctx *ctx, ir_ref def, ir_insn *insn, const ir_pro
 				//|	mov Rq(tmp_reg), ((ptrdiff_t)addr)    // 0x48 0xc7 0xc0 <imm-32-bit>
 dasm_put(Dst, 6, (tmp_reg), ((ptrdiff_t)addr));
 			} else {
-#line 9980 "ir_x86.dasc"
+#line 9990 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				//|	mov64 Rq(tmp_reg), ((ptrdiff_t)addr)  // 0x48 0xb8 <imm-64-bit>
 dasm_put(Dst, 20, (tmp_reg), (unsigned int)(((ptrdiff_t)addr)), (unsigned int)((((ptrdiff_t)addr))>>32));
 			}
-#line 9982 "ir_x86.dasc"
+#line 9992 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			//|	call Rq(tmp_reg)
 //|.endif
 dasm_put(Dst, 28121, (tmp_reg));
-#line 9984 "ir_x86.dasc"
+#line 9994 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
     } else {
 		ir_reg op2_reg = ctx->regs[def][2];
@@ -35506,7 +35516,7 @@ dasm_put(Dst, 28121, (tmp_reg));
 			}
 			//|	call Ra(op2_reg)
 			dasm_put(Dst, 28121, (op2_reg));
-#line 9994 "ir_x86.dasc"
+#line 10004 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			ir_mem mem;
 
@@ -35567,7 +35577,7 @@ dasm_put(Dst, 28121, (tmp_reg));
 					}
 				} while (0);
 			//|} MACRO ASM_TMEM_OP (3)
-#line 10004 "ir_x86.dasc"
+#line 10014 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
     }
 
@@ -35580,12 +35590,12 @@ dasm_put(Dst, 28121, (tmp_reg));
 			if (aligned_stack) {
 				//|	add Ra(IR_REG_RSP), aligned_stack
 				dasm_put(Dst, 2303, (IR_REG_RSP), aligned_stack);
-#line 10015 "ir_x86.dasc"
+#line 10025 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else {
 			//|	add Ra(IR_REG_RSP), aligned_stack
 			dasm_put(Dst, 2303, (IR_REG_RSP), aligned_stack);
-#line 10018 "ir_x86.dasc"
+#line 10028 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	}
 
@@ -35627,12 +35637,12 @@ dasm_put(Dst, 28121, (tmp_reg));
 					if (insn->type == IR_DOUBLE) {
 						//|	fstp qword [Ra(fp)+offset]
 						dasm_put(Dst, 28218, (fp), offset);
-#line 10058 "ir_x86.dasc"
+#line 10068 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					} else {
 						IR_ASSERT(insn->type == IR_FLOAT);
 						//|	fstp dword [Ra(fp)+offset]
 						dasm_put(Dst, 28226, (fp), offset);
-#line 10061 "ir_x86.dasc"
+#line 10071 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					}
 				} else {
 					offset = ctx->ret_slot;
@@ -35642,12 +35652,12 @@ dasm_put(Dst, 28121, (tmp_reg));
 					if (insn->type == IR_DOUBLE) {
 						//|	fstp qword [Ra(fp)+offset]
 						dasm_put(Dst, 28218, (fp), offset);
-#line 10069 "ir_x86.dasc"
+#line 10079 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					} else {
 						IR_ASSERT(insn->type == IR_FLOAT);
 						//|	fstp dword [Ra(fp)+offset]
 						dasm_put(Dst, 28226, (fp), offset);
-#line 10072 "ir_x86.dasc"
+#line 10082 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					}
 					ir_emit_load_mem_fp(ctx, insn->type, def_reg, IR_MEM_BO(fp, offset));
 					if (IR_REG_SPILLED(ctx->regs[def][0])) {
@@ -35737,7 +35747,7 @@ static void ir_emit_tailcall(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 					//|.endif
 						}
 					//|} MACRO ASM_REG_REG_OP (4)
-#line 10137 "ir_x86.dasc"
+#line 10147 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 			} else {
 				op2_reg = IR_REG_NUM(op2_reg);
@@ -35771,7 +35781,7 @@ static void ir_emit_tailcall(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		if (sizeof(void*) == 4 || IR_MAY_USE_32BIT_ADDR(ctx->code_buffer, addr)) {
 			//|	jmp aword &addr
 			dasm_put(Dst, 28234, (ptrdiff_t)(addr));
-#line 10169 "ir_x86.dasc"
+#line 10179 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 //|.if X64
 			ir_reg tmp_reg = cc->int_ret_reg;
@@ -35783,22 +35793,22 @@ static void ir_emit_tailcall(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 				//|	mov Rq(tmp_reg), ((ptrdiff_t)addr)    // 0x48 0xc7 0xc0 <imm-32-bit>
 dasm_put(Dst, 6, (tmp_reg), ((ptrdiff_t)addr));
 			} else {
-#line 10179 "ir_x86.dasc"
+#line 10189 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				//|	mov64 Rq(tmp_reg), ((ptrdiff_t)addr)  // 0x48 0xb8 <imm-64-bit>
 dasm_put(Dst, 20, (tmp_reg), (unsigned int)(((ptrdiff_t)addr)), (unsigned int)((((ptrdiff_t)addr))>>32));
 			}
-#line 10181 "ir_x86.dasc"
+#line 10191 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			//|	jmp Rq(tmp_reg)
 //|.endif
 dasm_put(Dst, 28238, (tmp_reg));
-#line 10183 "ir_x86.dasc"
+#line 10193 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
     } else {
 		if (op2_reg != IR_REG_NONE) {
 			IR_ASSERT(!IR_REGSET_IN((ir_regset)ctx->used_preserved_regs, op2_reg));
 			//|	jmp Ra(op2_reg)
 			dasm_put(Dst, 28238, (op2_reg));
-#line 10188 "ir_x86.dasc"
+#line 10198 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			//|	ASM_TMEM_OP jmp, aword, mem
 			//|{ MACRO ASM_TMEM_OP (3)
@@ -35851,7 +35861,7 @@ dasm_put(Dst, 28238, (tmp_reg));
 					}
 				} while (0);
 			//|} MACRO ASM_TMEM_OP (3)
-#line 10190 "ir_x86.dasc"
+#line 10200 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
     }
 }
@@ -35874,7 +35884,7 @@ static void ir_emit_ijmp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 
 			//|	jmp =>target
 			dasm_put(Dst, 4860, target);
-#line 10211 "ir_x86.dasc"
+#line 10221 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			return;
 		}
 
@@ -35883,22 +35893,22 @@ static void ir_emit_ijmp(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		if (sizeof(void*) == 4 || IR_MAY_USE_32BIT_ADDR(ctx->code_buffer, addr)) {
 			//|	jmp aword &addr
 			dasm_put(Dst, 28234, (ptrdiff_t)(addr));
-#line 10218 "ir_x86.dasc"
+#line 10228 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 //|.if X64
 			if (IR_IS_SIGNED_32BIT(addr)) {
 				//|	mov rax, ((ptrdiff_t)addr)    // 0x48 0xc7 0xc0 <imm-32-bit>
 				dasm_put(Dst, 28323, ((ptrdiff_t)addr));
-#line 10222 "ir_x86.dasc"
+#line 10232 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	mov64 rax, ((ptrdiff_t)addr)  // 0x48 0xb8 <imm-64-bit>
 				dasm_put(Dst, 28328, (unsigned int)(((ptrdiff_t)addr)), (unsigned int)((((ptrdiff_t)addr))>>32));
-#line 10224 "ir_x86.dasc"
+#line 10234 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			//|	jmp rax
 //|.endif
 dasm_put(Dst, 28333);
-#line 10227 "ir_x86.dasc"
+#line 10237 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	} else if (ir_rule(ctx, insn->op2) & IR_FUSED) {
 	    ir_mem mem = ir_fuse_load(ctx, def, insn->op2);
@@ -35953,7 +35963,7 @@ dasm_put(Dst, 28333);
 				}
 			} while (0);
 		//|} MACRO ASM_TMEM_OP (3)
-#line 10231 "ir_x86.dasc"
+#line 10241 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else if (op2_reg != IR_REG_NONE) {
 		if (IR_REG_SPILLED(op2_reg)) {
 			op2_reg = IR_REG_NUM(op2_reg);
@@ -35961,7 +35971,7 @@ dasm_put(Dst, 28333);
 		}
 		//|	jmp Ra(op2_reg)
 		dasm_put(Dst, 28238, (op2_reg));
-#line 10237 "ir_x86.dasc"
+#line 10247 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		ir_mem mem = ir_ref_spill_slot(ctx, insn->op2);
 
@@ -36016,7 +36026,7 @@ dasm_put(Dst, 28333);
 				}
 			} while (0);
 		//|} MACRO ASM_TMEM_OP (3)
-#line 10241 "ir_x86.dasc"
+#line 10251 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 }
 
@@ -36050,64 +36060,64 @@ static bool ir_emit_guard_jcc(ir_ctx *ctx, uint32_t b, ir_ref def, uint32_t next
 						case IR_EQ:
 							//|	jne =>target
 							dasm_put(Dst, 22854, target);
-#line 10273 "ir_x86.dasc"
+#line 10283 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 						case IR_NE:
 							//|	je =>target
 							dasm_put(Dst, 22850, target);
-#line 10276 "ir_x86.dasc"
+#line 10286 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 						case IR_LT:
 							if (after_op) {
 								//|	jns =>target
 								dasm_put(Dst, 22866, target);
-#line 10280 "ir_x86.dasc"
+#line 10290 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							} else {
 								//|	jge =>target
 								dasm_put(Dst, 22870, target);
-#line 10282 "ir_x86.dasc"
+#line 10292 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							}
 							break;
 						case IR_GE:
 							if (after_op) {
 								//|	js =>target
 								dasm_put(Dst, 22858, target);
-#line 10287 "ir_x86.dasc"
+#line 10297 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							} else {
 								//|	jl =>target
 								dasm_put(Dst, 22862, target);
-#line 10289 "ir_x86.dasc"
+#line 10299 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							}
 							break;
 						case IR_LE:
 							//|	jg =>target
 							dasm_put(Dst, 22878, target);
-#line 10293 "ir_x86.dasc"
+#line 10303 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 						case IR_GT:
 							//|	jle =>target
 							dasm_put(Dst, 22874, target);
-#line 10296 "ir_x86.dasc"
+#line 10306 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 						case IR_ULT:
 							//|	jae =>target
 							dasm_put(Dst, 4852, target);
-#line 10299 "ir_x86.dasc"
+#line 10309 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 						case IR_UGE:
 							//|	jb =>target
 							dasm_put(Dst, 4856, target);
-#line 10302 "ir_x86.dasc"
+#line 10312 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 						case IR_ULE:
 							//|	ja =>target
 							dasm_put(Dst, 22886, target);
-#line 10305 "ir_x86.dasc"
+#line 10315 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 						case IR_UGT:
 							//|	jbe =>target
 							dasm_put(Dst, 22882, target);
-#line 10308 "ir_x86.dasc"
+#line 10318 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 					}
 				} else {
@@ -36118,73 +36128,73 @@ static bool ir_emit_guard_jcc(ir_ctx *ctx, uint32_t b, ir_ref def, uint32_t next
 							//|	jne =>target
 							//|	jp =>target
 							dasm_put(Dst, 22907, target, target);
-#line 10317 "ir_x86.dasc"
+#line 10327 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 						case IR_NE:
 							//|	jp &addr
 							//|	je =>target
 							dasm_put(Dst, 28337, (ptrdiff_t)(addr), target);
-#line 10321 "ir_x86.dasc"
+#line 10331 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 						case IR_LT:
 							//|	jae =>target
 							dasm_put(Dst, 4852, target);
-#line 10324 "ir_x86.dasc"
+#line 10334 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 						case IR_GE:
 							//|	jp &addr
 							//|	jb =>target
 							dasm_put(Dst, 28344, (ptrdiff_t)(addr), target);
-#line 10328 "ir_x86.dasc"
+#line 10338 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 						case IR_LE:
 							//|	ja =>target
 							dasm_put(Dst, 22886, target);
-#line 10331 "ir_x86.dasc"
+#line 10341 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 						case IR_GT:
 							//|	jp &addr
 							//|	jbe =>target
 							dasm_put(Dst, 28351, (ptrdiff_t)(addr), target);
-#line 10335 "ir_x86.dasc"
+#line 10345 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 						case IR_ULT:
 							//|	jp =>target
 							//|	jae =>target
 							dasm_put(Dst, 22948, target, target);
-#line 10339 "ir_x86.dasc"
+#line 10349 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 						case IR_UGE:
 							//|	jb =>target
 							dasm_put(Dst, 4856, target);
-#line 10342 "ir_x86.dasc"
+#line 10352 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 						case IR_ULE:
 							//|	jp =>target
 							//|	ja =>target
 							dasm_put(Dst, 22955, target, target);
-#line 10346 "ir_x86.dasc"
+#line 10356 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 						case IR_UGT:
 							//|	jbe =>target
 							dasm_put(Dst, 22882, target);
-#line 10349 "ir_x86.dasc"
+#line 10359 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 						case IR_ORDERED:
 							//|	jnp =>target
 							dasm_put(Dst, 22962, target);
-#line 10352 "ir_x86.dasc"
+#line 10362 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 						case IR_UNORDERED:
 							//|	jp =>target
 							dasm_put(Dst, 22910, target);
-#line 10355 "ir_x86.dasc"
+#line 10365 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 							break;
 					}
 				}
 				//|	jmp &addr
 				dasm_put(Dst, 28234, (ptrdiff_t)(addr));
-#line 10359 "ir_x86.dasc"
+#line 10369 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				return 1;
 			}
 		}
@@ -36199,64 +36209,64 @@ static bool ir_emit_guard_jcc(ir_ctx *ctx, uint32_t b, ir_ref def, uint32_t next
 					case IR_EQ:
 						//|	jne &target_addr
 						dasm_put(Dst, 28358, (ptrdiff_t)(target_addr));
-#line 10372 "ir_x86.dasc"
+#line 10382 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 					case IR_NE:
 						//|	je &target_addr
 						dasm_put(Dst, 28362, (ptrdiff_t)(target_addr));
-#line 10375 "ir_x86.dasc"
+#line 10385 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 					case IR_LT:
 						if (after_op) {
 							//|	jns &target_addr
 							dasm_put(Dst, 28366, (ptrdiff_t)(target_addr));
-#line 10379 "ir_x86.dasc"
+#line 10389 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						} else {
 							//|	jge &target_addr
 							dasm_put(Dst, 28370, (ptrdiff_t)(target_addr));
-#line 10381 "ir_x86.dasc"
+#line 10391 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						}
 						break;
 					case IR_GE:
 						if (after_op) {
 							//|	js &target_addr
 							dasm_put(Dst, 28374, (ptrdiff_t)(target_addr));
-#line 10386 "ir_x86.dasc"
+#line 10396 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						} else {
 							//|	jl &target_addr
 							dasm_put(Dst, 28378, (ptrdiff_t)(target_addr));
-#line 10388 "ir_x86.dasc"
+#line 10398 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						}
 						break;
 					case IR_LE:
 						//|	jg &target_addr
 						dasm_put(Dst, 28382, (ptrdiff_t)(target_addr));
-#line 10392 "ir_x86.dasc"
+#line 10402 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 					case IR_GT:
 						//|	jle &target_addr
 						dasm_put(Dst, 28386, (ptrdiff_t)(target_addr));
-#line 10395 "ir_x86.dasc"
+#line 10405 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 					case IR_ULT:
 						//|	jae &target_addr
 						dasm_put(Dst, 28390, (ptrdiff_t)(target_addr));
-#line 10398 "ir_x86.dasc"
+#line 10408 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 					case IR_UGE:
 						//|	jb &target_addr
 						dasm_put(Dst, 28394, (ptrdiff_t)(target_addr));
-#line 10401 "ir_x86.dasc"
+#line 10411 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 					case IR_ULE:
 						//|	ja &target_addr
 						dasm_put(Dst, 28398, (ptrdiff_t)(target_addr));
-#line 10404 "ir_x86.dasc"
+#line 10414 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 					case IR_UGT:
 						//|	jbe &target_addr
 						dasm_put(Dst, 28402, (ptrdiff_t)(target_addr));
-#line 10407 "ir_x86.dasc"
+#line 10417 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 				}
 			} else {
@@ -36267,73 +36277,73 @@ static bool ir_emit_guard_jcc(ir_ctx *ctx, uint32_t b, ir_ref def, uint32_t next
 						//|	jne &target_addr
 						//|	jp &target_addr
 						dasm_put(Dst, 28406, (ptrdiff_t)(target_addr), (ptrdiff_t)(target_addr));
-#line 10416 "ir_x86.dasc"
+#line 10426 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 					case IR_NE:
 						//|	jp &addr
 						//|	je &target_addr
 						dasm_put(Dst, 28413, (ptrdiff_t)(addr), (ptrdiff_t)(target_addr));
-#line 10420 "ir_x86.dasc"
+#line 10430 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 					case IR_LT:
 						//|	jae &target_addr
 						dasm_put(Dst, 28390, (ptrdiff_t)(target_addr));
-#line 10423 "ir_x86.dasc"
+#line 10433 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 					case IR_GE:
 						//|	jp &addr
 						//|	jb &target_addr
 						dasm_put(Dst, 28420, (ptrdiff_t)(addr), (ptrdiff_t)(target_addr));
-#line 10427 "ir_x86.dasc"
+#line 10437 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 					case IR_LE:
 						//|	ja &target_addr
 						dasm_put(Dst, 28398, (ptrdiff_t)(target_addr));
-#line 10430 "ir_x86.dasc"
+#line 10440 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 					case IR_GT:
 						//|	jp &addr
 						//|	jbe &target_addr
 						dasm_put(Dst, 28427, (ptrdiff_t)(addr), (ptrdiff_t)(target_addr));
-#line 10434 "ir_x86.dasc"
+#line 10444 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 					case IR_ULT:
 						//|	jp &target_addr
 						//|	jae &target_addr
 						dasm_put(Dst, 28434, (ptrdiff_t)(target_addr), (ptrdiff_t)(target_addr));
-#line 10438 "ir_x86.dasc"
+#line 10448 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 					case IR_UGE:
 						//|	jb &target_addr
 						dasm_put(Dst, 28394, (ptrdiff_t)(target_addr));
-#line 10441 "ir_x86.dasc"
+#line 10451 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 					case IR_ULE:
 						//|	jp &target_addr
 						//|	ja &target_addr
 						dasm_put(Dst, 28441, (ptrdiff_t)(target_addr), (ptrdiff_t)(target_addr));
-#line 10445 "ir_x86.dasc"
+#line 10455 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 					case IR_UGT:
 						//|	jbe &target_addr
 						dasm_put(Dst, 28402, (ptrdiff_t)(target_addr));
-#line 10448 "ir_x86.dasc"
+#line 10458 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 					case IR_ORDERED:
 						//|	jnp &target_addr
 						dasm_put(Dst, 28448, (ptrdiff_t)(target_addr));
-#line 10451 "ir_x86.dasc"
+#line 10461 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 					case IR_UNORDERED:
 						//|	jp &target_addr
 						dasm_put(Dst, 28409, (ptrdiff_t)(target_addr));
-#line 10454 "ir_x86.dasc"
+#line 10464 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						break;
 				}
 			}
 			//|	jmp &addr
 			dasm_put(Dst, 28234, (ptrdiff_t)(addr));
-#line 10458 "ir_x86.dasc"
+#line 10468 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			return 1;
 		}
 	}
@@ -36345,64 +36355,64 @@ static bool ir_emit_guard_jcc(ir_ctx *ctx, uint32_t b, ir_ref def, uint32_t next
 			case IR_EQ:
 				//|	je &addr
 				dasm_put(Dst, 28362, (ptrdiff_t)(addr));
-#line 10468 "ir_x86.dasc"
+#line 10478 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_NE:
 				//|	jne &addr
 				dasm_put(Dst, 28358, (ptrdiff_t)(addr));
-#line 10471 "ir_x86.dasc"
+#line 10481 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_LT:
 				if (after_op) {
 					//|	js &addr
 					dasm_put(Dst, 28374, (ptrdiff_t)(addr));
-#line 10475 "ir_x86.dasc"
+#line 10485 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	jl &addr
 					dasm_put(Dst, 28378, (ptrdiff_t)(addr));
-#line 10477 "ir_x86.dasc"
+#line 10487 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				break;
 			case IR_GE:
 				if (after_op) {
 					//|	jns &addr
 					dasm_put(Dst, 28366, (ptrdiff_t)(addr));
-#line 10482 "ir_x86.dasc"
+#line 10492 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	jge &addr
 					dasm_put(Dst, 28370, (ptrdiff_t)(addr));
-#line 10484 "ir_x86.dasc"
+#line 10494 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				break;
 			case IR_LE:
 				//|	jle &addr
 				dasm_put(Dst, 28386, (ptrdiff_t)(addr));
-#line 10488 "ir_x86.dasc"
+#line 10498 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_GT:
 				//|	jg &addr
 				dasm_put(Dst, 28382, (ptrdiff_t)(addr));
-#line 10491 "ir_x86.dasc"
+#line 10501 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_ULT:
 				//|	jb &addr
 				dasm_put(Dst, 28394, (ptrdiff_t)(addr));
-#line 10494 "ir_x86.dasc"
+#line 10504 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_UGE:
 				//|	jae &addr
 				dasm_put(Dst, 28390, (ptrdiff_t)(addr));
-#line 10497 "ir_x86.dasc"
+#line 10507 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_ULE:
 				//|	jbe &addr
 				dasm_put(Dst, 28402, (ptrdiff_t)(addr));
-#line 10500 "ir_x86.dasc"
+#line 10510 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_UGT:
 				//|	ja &addr
 				dasm_put(Dst, 28398, (ptrdiff_t)(addr));
-#line 10503 "ir_x86.dasc"
+#line 10513 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	} else {
@@ -36414,69 +36424,69 @@ static bool ir_emit_guard_jcc(ir_ctx *ctx, uint32_t b, ir_ref def, uint32_t next
 				//|	je &addr
 				//|1:
 				dasm_put(Dst, 28452, (ptrdiff_t)(addr));
-#line 10513 "ir_x86.dasc"
+#line 10523 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_NE:
 				//|	jne &addr
 				//|	jp &addr
 				dasm_put(Dst, 28406, (ptrdiff_t)(addr), (ptrdiff_t)(addr));
-#line 10517 "ir_x86.dasc"
+#line 10527 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_LT:
 				//|	jp >1
 				//|	jb &addr
 				//|1:
 				dasm_put(Dst, 28462, (ptrdiff_t)(addr));
-#line 10522 "ir_x86.dasc"
+#line 10532 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_GE:
 				//|	jae &addr
 				dasm_put(Dst, 28390, (ptrdiff_t)(addr));
-#line 10525 "ir_x86.dasc"
+#line 10535 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_LE:
 				//|	jp >1
 				//|	jbe &addr
 				//|1:
 				dasm_put(Dst, 28472, (ptrdiff_t)(addr));
-#line 10530 "ir_x86.dasc"
+#line 10540 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_GT:
 				//|	ja &addr
 				dasm_put(Dst, 28398, (ptrdiff_t)(addr));
-#line 10533 "ir_x86.dasc"
+#line 10543 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_ULT:
 				//|	jb &addr
 				dasm_put(Dst, 28394, (ptrdiff_t)(addr));
-#line 10536 "ir_x86.dasc"
+#line 10546 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_UGE:
 				//|	jp &addr
 				//|	jae &addr
 				dasm_put(Dst, 28434, (ptrdiff_t)(addr), (ptrdiff_t)(addr));
-#line 10540 "ir_x86.dasc"
+#line 10550 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_ULE:
 				//|	jbe &addr
 				dasm_put(Dst, 28402, (ptrdiff_t)(addr));
-#line 10543 "ir_x86.dasc"
+#line 10553 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_UGT:
 				//|	jp &addr
 				//|	ja &addr
 				dasm_put(Dst, 28441, (ptrdiff_t)(addr), (ptrdiff_t)(addr));
-#line 10547 "ir_x86.dasc"
+#line 10557 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_ORDERED:
 				//|	jp &addr
 				dasm_put(Dst, 28409, (ptrdiff_t)(addr));
-#line 10550 "ir_x86.dasc"
+#line 10560 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 			case IR_UNORDERED:
 				//|	jnp &addr
 				dasm_put(Dst, 28448, (ptrdiff_t)(addr));
-#line 10553 "ir_x86.dasc"
+#line 10563 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				break;
 		}
 	}
@@ -36500,22 +36510,22 @@ static bool ir_emit_guard(ir_ctx *ctx, uint32_t b, ir_ref def, ir_insn *insn, ui
 			if (sizeof(void*) == 4 || IR_MAY_USE_32BIT_ADDR(ctx->code_buffer, addr)) {
 				//|	jmp aword &addr
 				dasm_put(Dst, 28234, (ptrdiff_t)(addr));
-#line 10575 "ir_x86.dasc"
+#line 10585 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 //|.if X64
 				if (IR_IS_SIGNED_32BIT(addr)) {
 					//|	mov rax, ((ptrdiff_t)addr)    // 0x48 0xc7 0xc0 <imm-32-bit>
 					dasm_put(Dst, 28323, ((ptrdiff_t)addr));
-#line 10579 "ir_x86.dasc"
+#line 10589 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	mov64 rax, ((ptrdiff_t)addr)  // 0x48 0xb8 <imm-64-bit>
 					dasm_put(Dst, 28328, (unsigned int)(((ptrdiff_t)addr)), (unsigned int)((((ptrdiff_t)addr))>>32));
-#line 10581 "ir_x86.dasc"
+#line 10591 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				//|	jmp aword [rax]
 //|.endif
 dasm_put(Dst, 28482);
-#line 10584 "ir_x86.dasc"
+#line 10594 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		}
 		return 0;
@@ -36551,7 +36561,7 @@ dasm_put(Dst, 28482);
 		//|.endif
 			}
 		//|} MACRO ASM_REG_REG_OP (4)
-#line 10595 "ir_x86.dasc"
+#line 10605 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		ir_mem mem;
 
@@ -36844,7 +36854,7 @@ dasm_put(Dst, 28482);
 			} while (0);
 		//|} MACRO ASM_EXPAND_OP1_MEM (5)
 		//|} MACRO ASM_MEM_IMM_OP (4)
-#line 10604 "ir_x86.dasc"
+#line 10614 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 
 	addr = ir_jmp_addr(ctx, insn, &ctx->ir_base[insn->op3]);
@@ -36862,31 +36872,31 @@ dasm_put(Dst, 28482);
 		if (insn->op == IR_GUARD) {
 			//|	je >1
 			dasm_put(Dst, 2284);
-#line 10620 "ir_x86.dasc"
+#line 10630 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			//|	jne >1
 			dasm_put(Dst, 28486);
-#line 10622 "ir_x86.dasc"
+#line 10632 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 		//|.cold_code
 		dasm_put(Dst, 24477);
-#line 10624 "ir_x86.dasc"
+#line 10634 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		//|1:
 		dasm_put(Dst, 2300);
-#line 10625 "ir_x86.dasc"
+#line 10635 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		if (IR_IS_SIGNED_32BIT(addr)) {
 			//|	mov rax, ((ptrdiff_t)addr)    // 0x48 0xc7 0xc0 <imm-32-bit>
 			dasm_put(Dst, 28323, ((ptrdiff_t)addr));
-#line 10627 "ir_x86.dasc"
+#line 10637 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			//|	mov64 rax, ((ptrdiff_t)addr)  // 0x48 0xb8 <imm-64-bit>
 			dasm_put(Dst, 28328, (unsigned int)(((ptrdiff_t)addr)), (unsigned int)((((ptrdiff_t)addr))>>32));
-#line 10629 "ir_x86.dasc"
+#line 10639 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 		//|	jmp aword [rax]
 		//|.code
 		dasm_put(Dst, 28491);
-#line 10632 "ir_x86.dasc"
+#line 10642 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.endif
 		return 0;
 	}
@@ -36930,22 +36940,22 @@ static bool ir_emit_guard_cmp_int(ir_ctx *ctx, uint32_t b, ir_ref def, ir_insn *
 			if (sizeof(void*) == 4 || IR_MAY_USE_32BIT_ADDR(ctx->code_buffer, addr)) {
 				//|	jmp aword &addr
 				dasm_put(Dst, 28234, (ptrdiff_t)(addr));
-#line 10674 "ir_x86.dasc"
+#line 10684 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 //|.if X64
 				if (IR_IS_SIGNED_32BIT(addr)) {
 					//|	mov rax, ((ptrdiff_t)addr)    // 0x48 0xc7 0xc0 <imm-32-bit>
 					dasm_put(Dst, 28323, ((ptrdiff_t)addr));
-#line 10678 "ir_x86.dasc"
+#line 10688 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				} else {
 					//|	mov64 rax, ((ptrdiff_t)addr)  // 0x48 0xb8 <imm-64-bit>
 					dasm_put(Dst, 28328, (unsigned int)(((ptrdiff_t)addr)), (unsigned int)((((ptrdiff_t)addr))>>32));
-#line 10680 "ir_x86.dasc"
+#line 10690 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				}
 				//|	jmp aword [rax]
 //|.endif
 dasm_put(Dst, 28482);
-#line 10683 "ir_x86.dasc"
+#line 10693 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			return 0;
 		} else if (op == IR_UGE) {
@@ -37015,21 +37025,21 @@ static bool ir_emit_guard_overflow(ir_ctx *ctx, uint32_t b, ir_ref def, ir_insn 
 		if (insn->op == IR_GUARD) {
 			//|	jno &addr
 			dasm_put(Dst, 28496, (ptrdiff_t)(addr));
-#line 10751 "ir_x86.dasc"
+#line 10761 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			//|	jo &addr
 			dasm_put(Dst, 28500, (ptrdiff_t)(addr));
-#line 10753 "ir_x86.dasc"
+#line 10763 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	} else {
 		if (insn->op == IR_GUARD) {
 			//|	jnc &addr
 			dasm_put(Dst, 28390, (ptrdiff_t)(addr));
-#line 10757 "ir_x86.dasc"
+#line 10767 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			//|	jc &addr
 			dasm_put(Dst, 28394, (ptrdiff_t)(addr));
-#line 10759 "ir_x86.dasc"
+#line 10769 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	}
 	return 0;
@@ -37051,7 +37061,7 @@ static void ir_emit_lea(ir_ctx *ctx, ir_ref def, ir_type type)
 			ir_reg reg = IR_MEM_INDEX(mem);
 			//|	add Rd(def_reg), Rd(reg)
 			dasm_put(Dst, 2336, (reg), (def_reg));
-#line 10779 "ir_x86.dasc"
+#line 10789 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else if (IR_MEM_INDEX(mem) == def_reg
 		 && IR_MEM_OFFSET(mem) == 0
 		 && IR_MEM_SCALE(mem) == 1
@@ -37059,14 +37069,14 @@ static void ir_emit_lea(ir_ctx *ctx, ir_ref def, ir_type type)
 			ir_reg reg = IR_MEM_BASE(mem);
 			//|	add Rd(def_reg), Rd(reg)
 			dasm_put(Dst, 2336, (reg), (def_reg));
-#line 10785 "ir_x86.dasc"
+#line 10795 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else if (IR_MEM_INDEX(mem) == def_reg
 		 && IR_MEM_OFFSET(mem) == 0
 		 && IR_MEM_SCALE(mem) == 2
 		 && IR_MEM_BASE(mem) == IR_REG_NONE) {
 			//|	add Rd(def_reg), Rd(def_reg)
 			dasm_put(Dst, 2336, (def_reg), (def_reg));
-#line 10790 "ir_x86.dasc"
+#line 10800 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			if (IR_MEM_SCALE(mem) == 2 && IR_MEM_BASE(mem) == IR_REG_NONE) {
 				mem = IR_MEM(IR_MEM_INDEX(mem), IR_MEM_OFFSET(mem), IR_MEM_INDEX(mem), 1);
@@ -37122,7 +37132,7 @@ static void ir_emit_lea(ir_ctx *ctx, ir_ref def, ir_type type)
 					}
 				} while (0);
 			//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 10795 "ir_x86.dasc"
+#line 10805 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	} else {
 		if (IR_MEM_BASE(mem) == def_reg
@@ -37132,7 +37142,7 @@ static void ir_emit_lea(ir_ctx *ctx, ir_ref def, ir_type type)
 			ir_reg reg = IR_MEM_INDEX(mem);
 			//|	add Ra(def_reg), Ra(reg)
 			dasm_put(Dst, 2344, (reg), (def_reg));
-#line 10803 "ir_x86.dasc"
+#line 10813 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else if (IR_MEM_INDEX(mem) == def_reg
 		 && IR_MEM_OFFSET(mem) == 0
 		 && IR_MEM_SCALE(mem) == 1
@@ -37140,14 +37150,14 @@ static void ir_emit_lea(ir_ctx *ctx, ir_ref def, ir_type type)
 			ir_reg reg = IR_MEM_BASE(mem);
 			//|	add Ra(def_reg), Ra(reg)
 			dasm_put(Dst, 2344, (reg), (def_reg));
-#line 10809 "ir_x86.dasc"
+#line 10819 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else if (IR_MEM_INDEX(mem) == def_reg
 		 && IR_MEM_OFFSET(mem) == 0
 		 && IR_MEM_SCALE(mem) == 2
 		 && IR_MEM_BASE(mem) == IR_REG_NONE) {
 			//|	add Ra(def_reg), Ra(def_reg)
 			dasm_put(Dst, 2344, (def_reg), (def_reg));
-#line 10814 "ir_x86.dasc"
+#line 10824 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 			if (IR_MEM_SCALE(mem) == 2 && IR_MEM_BASE(mem) == IR_REG_NONE) {
 				mem = IR_MEM(IR_MEM_INDEX(mem), IR_MEM_OFFSET(mem), IR_MEM_INDEX(mem), 1);
@@ -37203,7 +37213,7 @@ static void ir_emit_lea(ir_ctx *ctx, ir_ref def, ir_type type)
 					}
 				} while (0);
 			//|} MACRO ASM_TXT_TMEM_OP (4)
-#line 10819 "ir_x86.dasc"
+#line 10829 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	}
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
@@ -37234,36 +37244,36 @@ static void ir_emit_tls(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 //|	mov Ra(reg), aword [Ra(reg)+insn->op3]
 //|.elif X64APPLE
 //|	gs
-#line 10850 "ir_x86.dasc"
+#line 10860 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|		mov Ra(reg), aword [insn->op2]
-#line 10852 "ir_x86.dasc"
+#line 10862 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|		mov Ra(reg), aword [insn->op2]
 //|		mov Ra(reg), aword [Ra(reg)+insn->op3]
-#line 10855 "ir_x86.dasc"
+#line 10865 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.elif X64
 //|	fs
 dasm_put(Dst, 28671);
 	if (insn->op3 == IR_NULL) {
-#line 10858 "ir_x86.dasc"
+#line 10868 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|		mov Ra(reg), aword [insn->op2]
 dasm_put(Dst, 82, (reg), insn->op2);
 	} else {
-#line 10860 "ir_x86.dasc"
+#line 10870 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|		mov Ra(reg), [0x8]
 //|		mov Ra(reg), aword [Ra(reg)+insn->op2]
 //|		mov Ra(reg), aword [Ra(reg)+insn->op3]
 dasm_put(Dst, 28673, (reg), (reg), (reg), insn->op2, (reg), (reg), insn->op3);
 	}
-#line 10864 "ir_x86.dasc"
+#line 10874 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|.else
 //|	gs
-#line 10867 "ir_x86.dasc"
+#line 10877 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|		mov Ra(reg), aword [insn->op2]
-#line 10869 "ir_x86.dasc"
+#line 10879 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|		mov Ra(reg), [0x4]
 //|		mov Ra(reg), aword [Ra(reg)+insn->op2]
 //|		mov Ra(reg), aword [Ra(reg)+insn->op3]
-#line 10873 "ir_x86.dasc"
+#line 10883 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 //|	.endif
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
 		ir_emit_store(ctx, IR_ADDR, def, reg);
@@ -37313,7 +37323,7 @@ static void ir_emit_sse_sqrt(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 	//|} MACRO ASM_SSE2_REG_REG_OP (4)
 		}
 	//|} MACRO ASM_FP_REG_REG_OP (4)
-#line 10895 "ir_x86.dasc"
+#line 10905 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
 		ir_emit_store(ctx, insn->type, def, def_reg);
@@ -37347,7 +37357,7 @@ static void ir_emit_sse_round(ir_ctx *ctx, ir_ref def, ir_insn *insn, int round_
 		dasm_put(Dst, 28757, (def_reg-IR_REG_FP_FIRST), (def_reg-IR_REG_FP_FIRST), (op3_reg-IR_REG_FP_FIRST), round_op);
 			}
 		//|} MACRO ASM_SSE2_REG_REG_REG_TXT_OP (6)
-#line 10918 "ir_x86.dasc"
+#line 10928 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	} else {
 		//|	ASM_SSE2_REG_REG_TXT_OP rounds, insn->type, def_reg, op3_reg, round_op
 		//|{ MACRO ASM_SSE2_REG_REG_TXT_OP (5)
@@ -37360,7 +37370,7 @@ static void ir_emit_sse_round(ir_ctx *ctx, ir_ref def, ir_insn *insn, int round_
 		dasm_put(Dst, 28782, (def_reg-IR_REG_FP_FIRST), (op3_reg-IR_REG_FP_FIRST), round_op);
 			}
 		//|} MACRO ASM_SSE2_REG_REG_TXT_OP (5)
-#line 10920 "ir_x86.dasc"
+#line 10930 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 
 	if (IR_REG_SPILLED(ctx->regs[def][0])) {
@@ -37403,7 +37413,7 @@ static void ir_emit_exitcall(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 	//|	movsd qword [rsp+16*8+2*8], xmm2
 	//|	movsd qword [rsp+16*8+3*8], xmm3
 	dasm_put(Dst, 28794, 16*8+16*8+8 /* CPU regs + SSE regs */, 0*8, 1*8, 2*8, 3*8, 5*8, 6*8, 7*8, 8*8, 9*8, 10*8, 11*8, 12*8, 13*8, 14*8, 15*8, 16*8+0*8, 16*8+1*8, 16*8+2*8);
-#line 10961 "ir_x86.dasc"
+#line 10971 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	//|	movsd qword [rsp+16*8+4*8], xmm4
 	//|	movsd qword [rsp+16*8+5*8], xmm5
 	//|	movsd qword [rsp+16*8+6*8], xmm6
@@ -37423,11 +37433,11 @@ static void ir_emit_exitcall(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 	//|	mov Ra(cc->int_param_regs[0]), [rsp+16*8+16*8+8]
 	dasm_put(Dst, 28914, 16*8+3*8, 16*8+4*8, 16*8+5*8, 16*8+6*8, 16*8+7*8, 16*8+8*8, 16*8+9*8, 16*8+10*8, 16*8+11*8, 16*8+12*8, 16*8+13*8, 16*8+14*8, 16*8+15*8, (cc->int_param_regs[1]), (cc->int_param_regs[0]), 16*8+16*8+16, (cc->int_param_regs[0]), 4*8, (cc->int_param_regs[0]), 16*8+16*8+8);
 		if (cc->shadow_store_size) {
-#line 10979 "ir_x86.dasc"
+#line 10989 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	//|		sub rsp, cc->shadow_store_size /* shadow space */
 	dasm_put(Dst, 29056, cc->shadow_store_size /* shadow space */);
 		}
-#line 10981 "ir_x86.dasc"
+#line 10991 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	//|.else
 	//|	sub esp, 8*4+8*8+12 /* CPU regs + SSE regs */
 	//|	mov aword [esp+0*4], eax
@@ -37458,22 +37468,22 @@ static void ir_emit_exitcall(ir_ctx *ctx, ir_ref def, ir_insn *insn)
 		if (sizeof(void*) == 4 || IR_MAY_USE_32BIT_ADDR(ctx->code_buffer, addr)) {
 			//|	call aword &addr
 			dasm_put(Dst, 28118, (ptrdiff_t)(addr));
-#line 11010 "ir_x86.dasc"
+#line 11020 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		} else {
 //|.if X64
 			if (IR_IS_SIGNED_32BIT(addr)) {
 				//|	mov rax, ((ptrdiff_t)addr)    // 0x48 0xc7 0xc0 <imm-32-bit>
 				dasm_put(Dst, 28323, ((ptrdiff_t)addr));
-#line 11014 "ir_x86.dasc"
+#line 11024 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				//|	mov64 rax, ((ptrdiff_t)addr)  // 0x48 0xb8 <imm-64-bit>
 				dasm_put(Dst, 28328, (unsigned int)(((ptrdiff_t)addr)), (unsigned int)((((ptrdiff_t)addr))>>32));
-#line 11016 "ir_x86.dasc"
+#line 11026 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			//|	call rax
 //|.endif
 dasm_put(Dst, 29062);
-#line 11019 "ir_x86.dasc"
+#line 11029 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 	} else {
 		IR_ASSERT(0);
@@ -37486,7 +37496,7 @@ dasm_put(Dst, 29062);
 	//|	add esp, 8*4+8*8+16 /* CPU regs + SSE regs */
 	//|.endif
 	dasm_put(Dst, 29066, cc->shadow_store_size+16*8+16*8+16 /* shadow space + CPU regs + SSE regs */);
-#line 11030 "ir_x86.dasc"
+#line 11040 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 
 	if (def_reg != cc->int_ret_reg) {
 		ir_emit_mov(ctx, insn->type, def_reg, cc->int_ret_reg);
@@ -38135,7 +38145,7 @@ void *ir_emit_code(ir_ctx *ctx, size_t *size_ptr)
 		//|	endbr32
 		//|.endif
 		dasm_put(Dst, 29071);
-#line 11677 "ir_x86.dasc"
+#line 11687 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 
 	if (!(ctx->flags & IR_SKIP_PROLOGUE)) {
@@ -38163,11 +38173,11 @@ void *ir_emit_code(ir_ctx *ctx, size_t *size_ptr)
 		if (bb->flags & IR_BB_ALIGN_LOOP) {
 			//|	.align IR_LOOP_ALIGNMENT
 			dasm_put(Dst, 29078);
-#line 11703 "ir_x86.dasc"
+#line 11713 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 		}
 		//|=>b:
 		dasm_put(Dst, 15825, b);
-#line 11705 "ir_x86.dasc"
+#line 11715 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 
 		i = bb->start;
 		insn = ctx->ir_base + i;
@@ -38176,7 +38186,7 @@ void *ir_emit_code(ir_ctx *ctx, size_t *size_ptr)
 
 			//|=>label:
 			dasm_put(Dst, 15825, label);
-#line 11712 "ir_x86.dasc"
+#line 11722 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			if ((ctx->flags & IR_GEN_ENDBR) && (ctx->flags & IR_ENTRY_BR_TARGET)) {
 				//|.if X64
 				//|	endbr64
@@ -38184,7 +38194,7 @@ void *ir_emit_code(ir_ctx *ctx, size_t *size_ptr)
 				//|	endbr32
 				//|.endif
 				dasm_put(Dst, 29071);
-#line 11718 "ir_x86.dasc"
+#line 11728 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			ir_emit_prologue(ctx);
 			ctx->entries[insn->op3] = i;
@@ -38425,7 +38435,7 @@ void *ir_emit_code(ir_ctx *ctx, size_t *size_ptr)
 						if (target != _ir_next_block(ctx, _b)) {
 							//|	jmp =>target
 							dasm_put(Dst, 4860, target);
-#line 11957 "ir_x86.dasc"
+#line 11967 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 						}
 					} while (0);
 					break;
@@ -38591,7 +38601,7 @@ void *ir_emit_code(ir_ctx *ctx, size_t *size_ptr)
 				case IR_TRAP:
 					//|	int3
 					dasm_put(Dst, 29081);
-#line 12121 "ir_x86.dasc"
+#line 12131 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 					break;
 				default:
 					IR_ASSERT(0 && "NIY rule/instruction");
@@ -38612,7 +38622,7 @@ next_block:;
 	if (data.rodata_label) {
 		//|.rodata
 		dasm_put(Dst, 15823);
-#line 12140 "ir_x86.dasc"
+#line 12150 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 	IR_BITSET_FOREACH(data.emit_constants, ir_bitset_len(ctx->consts_count), i) {
 		insn = &ctx->ir_base[-i];
@@ -38624,24 +38634,24 @@ next_block:;
 
 				//|.rodata
 				dasm_put(Dst, 15823);
-#line 12150 "ir_x86.dasc"
+#line 12160 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				//|=>data.rodata_label:
 				dasm_put(Dst, 15825, data.rodata_label);
-#line 12151 "ir_x86.dasc"
+#line 12161 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			if (insn->type == IR_DOUBLE) {
 				//|.align 8
 				//|=>label:
 				//|.dword insn->val.u32, insn->val.u32_hi
 				dasm_put(Dst, 29083, label, insn->val.u32, insn->val.u32_hi);
-#line 12156 "ir_x86.dasc"
+#line 12166 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			} else {
 				IR_ASSERT(insn->type == IR_FLOAT);
 				//|.align 4
 				//|=>label:
 				//|.dword insn->val.u32
 				dasm_put(Dst, 29089, label, insn->val.u32);
-#line 12161 "ir_x86.dasc"
+#line 12171 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 		} else if (insn->op == IR_STR) {
 			int label = ctx->cfg_blocks_count + i;
@@ -38653,26 +38663,26 @@ next_block:;
 
 				//|.rodata
 				dasm_put(Dst, 15823);
-#line 12171 "ir_x86.dasc"
+#line 12181 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				//|=>data.rodata_label:
 				dasm_put(Dst, 15825, data.rodata_label);
-#line 12172 "ir_x86.dasc"
+#line 12182 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			}
 			//|.align 8
 			//|=>label:
 			dasm_put(Dst, 29094, label);
-#line 12175 "ir_x86.dasc"
+#line 12185 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 			while (str[i]) {
 				char c = str[i];
 
 				//|.byte c
 				dasm_put(Dst, 31, c);
-#line 12179 "ir_x86.dasc"
+#line 12189 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 				i++;
 			}
 			//|.byte 0
 			dasm_put(Dst, 12780);
-#line 12182 "ir_x86.dasc"
+#line 12192 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 
 		} else {
 			IR_ASSERT(0);
@@ -38681,7 +38691,7 @@ next_block:;
 	if (data.rodata_label) {
 		//|.code
 		dasm_put(Dst, 15847);
-#line 12189 "ir_x86.dasc"
+#line 12199 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 	ir_mem_free(data.emit_constants);
 
@@ -38837,14 +38847,14 @@ const void *ir_emit_exitgroup(uint32_t first_exit_point, uint32_t exit_points_pe
 		//|	push byte i
 		//|	.byte 0xeb, (4*(exit_points_per_group-i)-6) // jmp >1
 		dasm_put(Dst, 29098, i, (4*(exit_points_per_group-i)-6));
-#line 12343 "ir_x86.dasc"
+#line 12353 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	}
 	//|	push byte i
 	//|// 1:
 	//|	add aword [r4], first_exit_point
 	//|	jmp aword &exit_addr
 	dasm_put(Dst, 29104, i, first_exit_point, (ptrdiff_t)(exit_addr));
-#line 12348 "ir_x86.dasc"
+#line 12358 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 
 	ret = dasm_link(&dasm_state, &size);
 	if (ret != DASM_S_OK) {
@@ -38899,7 +38909,7 @@ void *ir_emit_thunk(ir_code_buffer *code_buffer, void *addr, size_t *size_ptr)
 
 	//|.code
 	dasm_put(Dst, 15847);
-#line 12401 "ir_x86.dasc"
+#line 12411 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 	//|.if X64
 	//|	jmp aword [>1]
 	//|1:
@@ -38908,7 +38918,7 @@ void *ir_emit_thunk(ir_code_buffer *code_buffer, void *addr, size_t *size_ptr)
 	//|	jmp &addr
 	//|.endif
 	dasm_put(Dst, 29116, (unsigned int)((ptrdiff_t)(addr)), (unsigned int)((unsigned long long)((ptrdiff_t)(addr))>>32));
-#line 12408 "ir_x86.dasc"
+#line 12418 "/Users/ripta/projects/1z/ext/ir/ir_x86.dasc"
 
 	ret = dasm_link(&dasm_state, &size);
 	if (ret != DASM_S_OK) {
@@ -38943,8 +38953,10 @@ void ir_fix_thunk(void *thunk_entry, void *addr)
 	unsigned char *code = thunk_entry;
 
 	if (sizeof(void*) == 8 && !IR_IS_SIGNED_32BIT(((unsigned char*)addr - (code + 5)))) {
-		int32_t *offset_ptr;
-		void **addr_ptr;
+		typedef IR_SET_ALIGNED(1, int32_t unaligned_int32_t);
+		typedef IR_SET_ALIGNED(1, void* unaligned_ptr_t);
+		unaligned_int32_t *offset_ptr;
+		unaligned_ptr_t *addr_ptr;
 
 		IR_ASSERT(code[0] == 0xff && code[1] == 0x25);
 		offset_ptr = (int32_t*)(code + 2);
