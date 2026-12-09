@@ -1,0 +1,70 @@
+=== both match - same concrete arity ===
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: redefine with matching arity succeeds
+Stack: [ ]
+=== input count mismatch ===
+Stack: [ ]
+PASS: input arity mismatch is error
+Stack: [ ]
+=== output count mismatch ===
+Stack: [ ]
+PASS: output arity mismatch is error
+Stack: [ ]
+=== neither has effect ===
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: redefine bare words succeeds
+Stack: [ ]
+=== old has effect, new does not - asymmetry warning ===
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: asymmetry old-has new-lacks still works
+Stack: [ ]
+=== new has effect, old does not - asymmetry warning ===
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: asymmetry old-lacks new-has still works
+Stack: [ ]
+=== row variables ignored in concrete arity ===
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: row variable redefinition with same concrete arity succeeds
+Stack: [ ]
+=== pragma warning downgrades arity mismatch ===
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: warning pragma allows mismatched redefinition
+Stack: [ ]
+=== pragma error preserves hard error ===
+Stack: [ ]
+PASS: error pragma preserves arity mismatch error
+Stack: [ ]
+=== default (no pragma) preserves hard error ===
+Stack: [ ]
+PASS: default preserves arity mismatch error
+Stack: [ ]
+=== invalid pragma value rejected ===
+Stack: [ ]
+PASS: invalid pragma value is rejected
+Stack: [ ]
+PASS: non-string pragma value is rejected
+Stack: [ ]
+=== warning mode uses new definition ===
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: warning mode uses the new definition body
+Stack: [ ]
+=== warning then back to error ===
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: error after warning restores hard error
+Stack: [ ]
