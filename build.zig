@@ -514,10 +514,14 @@ fn addFfiIncludePath(b: *std.Build, module: *std.Build.Module, target: std.Build
 }
 
 fn addIrSources(b: *std.Build, module: *std.Build.Module) void {
-    const arch_flag: []const u8 = switch (module.resolved_target.?.result.cpu.arch) {
-        .aarch64 => "-DIR_TARGET_AARCH64",
-        .x86_64 => "-DIR_TARGET_X64",
-        .x86 => "-DIR_TARGET_X86",
+    // DynASM resolves `.if X64` in ir_x86.dasc when it generates the encoder, so x86_64 and 32-bit
+    // x86 each need their own pregenerated ir_emit_x86.h. The directory holding the right one goes
+    // on the include path ahead of generated/.
+    const Arch = struct { flag: []const u8, emit_dir: ?[]const u8 };
+    const arch: Arch = switch (module.resolved_target.?.result.cpu.arch) {
+        .aarch64 => .{ .flag = "-DIR_TARGET_AARCH64", .emit_dir = null },
+        .x86_64 => .{ .flag = "-DIR_TARGET_X64", .emit_dir = "ext/ir/generated/x64" },
+        .x86 => .{ .flag = "-DIR_TARGET_X86", .emit_dir = "ext/ir/generated/x86" },
         else => @panic("unsupported architecture for ir JIT"),
     };
 
@@ -544,7 +548,7 @@ fn addIrSources(b: *std.Build, module: *std.Build.Module) void {
     };
 
     const flags: []const []const u8 = &.{
-        arch_flag,
+        arch.flag,
         "-Wno-sign-compare",
         "-Wno-unused-parameter",
     };
@@ -558,5 +562,10 @@ fn addIrSources(b: *std.Build, module: *std.Build.Module) void {
 
     module.addIncludePath(b.path("ext/ir"));
     module.addIncludePath(b.path("ext/ir/dynasm"));
+
+    if (arch.emit_dir) |dir| {
+        module.addIncludePath(b.path(dir));
+    }
+
     module.addIncludePath(b.path("ext/ir/generated"));
 }
