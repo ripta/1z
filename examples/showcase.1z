@@ -2,7 +2,7 @@
 \
 \ This file demonstrates the core features of 1Z.
 
-use "introspect" ;
+use "runtime/introspect" ;
 
 \ ------------------------------------------------------------
 \ 1. Basic Stack Operations and Arithmetic
