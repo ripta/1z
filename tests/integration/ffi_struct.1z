@@ -98,7 +98,8 @@ drop
 
 \\ Helper to get the shared library path for the toy library.
 toy-lib-path: ( -- path ) [
-  environ "PWD" @get "/zig-out/ext/libtoy.dylib" #append
+  environ "PWD" @get "/zig-out/ext/libtoy" #append
+  sys-info "os" @get "macos" = [ ".dylib" ] [ ".so" ] if #append
 ] ;
 
 toy-lib-path lib-open
