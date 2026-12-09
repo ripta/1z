@@ -46,6 +46,15 @@ const StackEffectParam = stack_effect_mod.StackEffectParam;
 /// Embedded prelude source code
 const prelude_source = @embedFile("prelude.1z");
 
+pub const CompileMode = enum { off, eager, hybrid };
+
+/// Native stack a task keeps free below its overflow guard. Once a call finds less than this left,
+/// it throws `StackOverflow` instead of recursing further.
+///
+/// The reserve has to hold the guard's own error path, plus the frames of whatever call is in
+/// progress when the guard fires. Debug x86_64 frames need more than 32 KB of that.
+pub const task_stack_reserve: usize = 64 * 1024;
+
 pub const ExecutionError = error{
     UnknownWord,
     StackUnderflow,
@@ -129,6 +138,10 @@ pub const Context = struct {
     stack: Stack,
     dictionary: Dictionary,
     arena: std.heap.ArenaAllocator,
+    /// Shared arena for mutable container backing storage. Owned by the root
+    /// context and shared by pointer to all child task contexts so that
+    /// container allocations outlive any individual task's arena.
+    container_arena: *std.heap.ArenaAllocator,
     allocator: Allocator,
     call_stack: std.ArrayListUnmanaged(CallFrame),
     error_details: std.ArrayListUnmanaged(ErrorDetail),
@@ -253,10 +266,14 @@ pub const Context = struct {
     /// ancestor scopes, up to the root context which holds primitives and
     /// prelude words.
     parent_context: ?*const Context = null,
-    /// When true, every word defined via defineWord is automatically
-    /// JIT-compiled. Compilation failures are silently ignored and the
-    /// word falls back to the interpreter. Set via the -Djit-all build option.
-    compile_all: bool = false,
+    /// Controls automatic JIT compilation of word definitions.
+    /// When .eager, every word defined via defineWord is automatically
+    /// compiled. Compilation failures are silently ignored and the
+    /// word falls back to the interpreter.
+    compile_mode: CompileMode = .off,
+    hybrid_threshold: u32 = 100,
+    hybrid_effective_threshold: u32 = 100,
+    hybrid_recent_compilations: u32 = 0,
     /// Active sandbox spec restricting which capabilities are available.
     /// When non-null, word lookup checks the word's capability against
     /// this spec and rejects words whose capability is not granted.
@@ -276,10 +293,16 @@ pub const Context = struct {
     /// Initialize a new interpreter context with an empty stack and primitives.
     /// Note: This does NOT load the prelude. Call loadPrelude() separately.
     pub fn init(allocator: Allocator) Context {
+        const ca = allocator.create(std.heap.ArenaAllocator) catch |err| {
+            std.debug.panic("Failed to allocate container arena: {any}", .{err});
+        };
+        ca.* = std.heap.ArenaAllocator.init(allocator);
+
         var ctx = Context{
             .stack = Stack.init(allocator),
             .dictionary = Dictionary.init(allocator),
             .arena = std.heap.ArenaAllocator.init(allocator),
+            .container_arena = ca,
             .allocator = allocator,
             .call_stack = .{},
             .error_details = .{},
@@ -339,6 +362,7 @@ pub const Context = struct {
             .stack = Stack.init(allocator),
             .dictionary = Dictionary.init(allocator),
             .arena = std.heap.ArenaAllocator.init(allocator),
+            .container_arena = parent.container_arena,
             .allocator = allocator,
             .call_stack = .{},
             .error_details = .{},
@@ -488,6 +512,10 @@ pub const Context = struct {
         }
         self.pic_cache.deinit(self.allocator);
         self.arena.deinit();
+        if (self.parent_context == null) {
+            self.container_arena.deinit();
+            self.allocator.destroy(self.container_arena);
+        }
         self.dictionary.deinit();
         self.stack.deinit();
     }
@@ -495,6 +523,12 @@ pub const Context = struct {
     /// Allocator for quotations and other parsed data.
     pub fn quotationAllocator(self: *Context) Allocator {
         return self.arena.allocator();
+    }
+
+    /// Allocator for mutable container backing storage. Shared across all
+    /// task contexts so that container data outlives any individual task's arena.
+    pub fn containerAllocator(self: *Context) Allocator {
+        return self.container_arena.allocator();
     }
 
     /// Clear all error details and call stack.
@@ -747,8 +781,10 @@ pub const Context = struct {
             try self.dictionary.put(name, def);
         }
 
-        if (self.compile_all) {
+        if (self.compile_mode == .eager) {
             self.tryAutoCompile(name, def);
+        } else if (self.compile_mode == .hybrid) {
+            self.tryAssignWordId(name, def);
         }
     }
 
@@ -807,6 +843,71 @@ pub const Context = struct {
         if (self.trace.trace_jit) {
             var tw = trace_mod.TraceWriter.init();
             trace_mod.traceJitCompile(&tw, name, final_id);
+        }
+    }
+
+    /// Assign a word_id without compiling. Used in hybrid mode so the dispatch
+    /// table entry exists for call counting when the word is later executed.
+    fn tryAssignWordId(self: *Context, name: []const u8, def: WordDefinition) void {
+        switch (def.action) {
+            .compound => {},
+            .native => return,
+        }
+
+        if (def.stack_effect == null) return;
+        const effect = def.stack_effect.?;
+
+        for (def.markers) |mk| {
+            if (markers_mod.isParseTimeOnlyMarker(mk)) return;
+            if (markers_mod.isParseTimeMarker(mk)) return;
+            if (markers_mod.isGenericMarker(mk)) return;
+            if (markers_mod.isNoCompileMarker(mk)) return;
+        }
+
+        if (stack_effect_mod.hasAnyRowVariable(effect)) return;
+
+        if (def.word_id != null) return;
+
+        const new_id = self.jit_dispatch.assignId(name) catch return;
+        propagateWordId(self, name, new_id);
+    }
+
+    /// In hybrid mode, increment the call counter for a word and compile it
+    /// when the counter exceeds the effective threshold.
+    fn tryHybridCompile(self: *Context, word_id: u32, name: []const u8, word: WordDefinition) void {
+        const entry = self.jit_dispatch.getMut(word_id) orelse return;
+        if (entry.uncompilable or entry.code_ptr != null) return;
+
+        entry.call_count += 1;
+        if (entry.call_count < self.hybrid_effective_threshold) return;
+
+        self.tryAutoCompile(name, word);
+
+        if (self.jit_dispatch.get(word_id)) |updated| {
+            if (updated.code_ptr == null) {
+                self.jit_dispatch.markUncompilable(word_id);
+            } else {
+                self.updateBackpressure();
+            }
+        }
+    }
+
+    fn updateBackpressure(self: *Context) void {
+        self.hybrid_recent_compilations += 1;
+        if (self.hybrid_recent_compilations >= 10) {
+            const max_threshold = self.hybrid_threshold * 8;
+            if (self.hybrid_effective_threshold < max_threshold) {
+                self.hybrid_effective_threshold = @min(self.hybrid_effective_threshold * 2, max_threshold);
+            }
+            self.hybrid_recent_compilations = 0;
+        } else if (self.hybrid_recent_compilations < 5) {
+            if (self.hybrid_effective_threshold > self.hybrid_threshold) {
+                if (self.hybrid_effective_threshold > self.hybrid_threshold * 2) {
+                    self.hybrid_effective_threshold -= self.hybrid_threshold;
+                } else {
+                    self.hybrid_effective_threshold = self.hybrid_threshold;
+                }
+            }
         }
     }
 
@@ -2522,7 +2623,11 @@ pub const Context = struct {
                                     self.jit_pending_error = null;
                                     return err;
                                 },
-                                .bail => {},
+                                .bail => {
+                                    if (self.compile_mode == .hybrid) {
+                                        self.tryHybridCompile(wid, name, word);
+                                    }
+                                },
                             }
                         }
 
@@ -2610,7 +2715,7 @@ pub const Context = struct {
                                 }
                                 if (sp <= self.stack_limit) {
                                     const used = self.stack_high -| sp;
-                                    const total = self.stack_high -| self.stack_limit +| (32 * 1024);
+                                    const total = self.stack_high -| self.stack_limit +| task_stack_reserve;
                                     self.pending_error_message = std.fmt.allocPrint(
                                         self.arena.allocator(),
                                         "stack overflow: {} of {} bytes used",
