@@ -29,4 +29,7 @@ steps:
         timeout 300 zig build test
         bash scripts/diag-cpu.sh
 
-timeout: 3600s
+timeout: 1200s
+
+options:
+  machineType: 'E2_HIGHCPU_8'
