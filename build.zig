@@ -123,7 +123,7 @@ pub fn build(b: *std.Build) void {
     const update_golden_step = b.step("update-golden", "Update golden files for integration tests");
     var update_files = b.addUpdateSourceFiles();
 
-    addIntegrationTests(b, exe_runner, integration_test_step, &update_files, test_entries, has_diff, false);
+    addIntegrationTests(b, exe_runner, &install_toy_shared.step, integration_test_step, &update_files, test_entries, has_diff, false);
 
     update_golden_step.dependOn(&update_files.step);
 
@@ -171,7 +171,7 @@ pub fn build(b: *std.Build) void {
     jit_test_step.dependOn(&install_toy_shared.step);
 
     const jit_runner = ExeRunner.init(b, jit_exe, install_jit_exe);
-    addIntegrationTests(b, jit_runner, jit_test_step, null, test_entries, has_diff, true);
+    addIntegrationTests(b, jit_runner, &install_toy_shared.step, jit_test_step, null, test_entries, has_diff, true);
 
     // Formatter tests
     const fmt_test_step = b.step("fmt-test", "Run formatter tests");
@@ -449,6 +449,7 @@ fn hasExcludedJitFlag(flags_lines: ?[]const u8) bool {
 fn addIntegrationTests(
     b: *std.Build,
     runner: ExeRunner,
+    install_toy_shared: *std.Build.Step,
     test_step: *std.Build.Step,
     update_files: ?**std.Build.Step.UpdateSourceFiles,
     test_entries: []const TestEntry,
@@ -459,6 +460,10 @@ fn addIntegrationTests(
         if (jit_mode and hasExcludedJitFlag(te.flags_lines)) continue;
 
         const test_run = runner.addRun(b, te.file_path);
+        // FFI tests dlopen zig-out/ext/libtoy.{dylib,so}; without this explicit
+        // dependency, a test_run can race the install_toy_shared step and fail
+        // before the shared object is in place.
+        test_run.step.dependOn(install_toy_shared);
         if (te.show_stack) {
             test_run.addArg("--show-stack");
         }
@@ -570,6 +575,7 @@ fn addIntegrationTests(
         // Update golden (only for non-JIT mode)
         if (update_files) |uf_ptr| {
             const update_run = runner.addRun(b, b.fmt("update {s}", .{te.file_path}));
+            update_run.step.dependOn(install_toy_shared);
             if (te.show_stack) {
                 update_run.addArg("--show-stack");
             }
