@@ -27,6 +27,8 @@ steps:
         mkdir -p /home/build/.zig-cache
         make build
         time timeout 300 zig build test
-        time timeout 1200 zig build integration-test --summary all 2>&1 | grep -v ' cached$$' | tail -400
+        time timeout 1200 zig build integration-test --summary all 2>&1 | grep -E 'Build Summary|compile|success [0-9.]+s |success [0-9]+m|failure'
+        echo "=== second run ==="
+        time timeout 1200 zig build integration-test --summary all 2>&1 | grep -E 'Build Summary|compile|success [0-9.]+s |success [0-9]+m|failure'
 
 timeout: 3600s
