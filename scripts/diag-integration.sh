@@ -42,7 +42,7 @@ run_case() {
 
   local start end status
   start=$(date +%s%N)
-  env "${envs[@]}" timeout 60 "$bin" "${pre[@]}" "${args[@]}" "$file" < "$stdin_file" > /dev/null 2>&1
+  env "${envs[@]}" timeout "${CASE_TIMEOUT:-60}" "$bin" "${pre[@]}" "${args[@]}" "$file" < "$stdin_file" > /dev/null 2>&1
   status=$?
   end=$(date +%s%N)
   printf '%8d ms  exit=%-3s %s\n' "$(( (end - start) / 1000000 ))" "$status" "$(basename "$file")"
@@ -50,6 +50,15 @@ run_case() {
 
 export -f run_case
 export root bin
+
+if [[ -n "${ONLY:-}" ]]; then
+  export CASE_TIMEOUT=400
+  echo "=== suspects alone, serially, ${CASE_TIMEOUT}s each ==="
+  for name in $ONLY; do
+    run_case "tests/integration/$name.1z"
+  done
+  exit 0
+fi
 
 for pass in 1 2; do
   out="/tmp/diag-pass-$pass.txt"

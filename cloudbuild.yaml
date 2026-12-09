@@ -26,6 +26,6 @@ steps:
         mkdir -p /home/build/.cache/zig
         mkdir -p /home/build/.zig-cache
         make build
-        bash scripts/diag-integration.sh
+        ONLY="tail_calls debugger debugger_breakpoint" bash scripts/diag-integration.sh
 
 timeout: 3600s
