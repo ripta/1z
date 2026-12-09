@@ -25,7 +25,9 @@ steps:
         set -ux
         mkdir -p /home/build/.cache/zig
         mkdir -p /home/build/.zig-cache
+        nproc
         make build
+        ls -l zig-out/bin/1z
         time timeout 300 zig build test
         time timeout 1200 zig build integration-test --summary all
 
