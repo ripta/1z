@@ -230,6 +230,10 @@ pub const Context = struct {
             std.debug.panic("Failed to create native module: {any}", .{err});
         };
 
+        primitives.registerNativeDispatch(&ctx.dispatch) catch |err| {
+            std.debug.panic("Failed to register native dispatch: {any}", .{err});
+        };
+
         return ctx;
     }
 
@@ -476,7 +480,7 @@ pub const Context = struct {
                 .name = entry.key_ptr.*,
                 .stack_effect = entry.value_ptr.*.stack_effect,
                 .markers = entry.value_ptr.*.markers,
-                .source_module = module,
+                .source_module = entry.value_ptr.*.source_module orelse module,
                 .action = switch (entry.value_ptr.*.action) {
                     .compound => |instrs| .{ .compound = instrs },
                     .native => |func| .{ .native = func },
@@ -816,6 +820,34 @@ pub const Context = struct {
         var ancestor = self.parent_context;
         while (ancestor) |ctx| {
             if (ctx.dispatch.lookupUnary(word_name, type_a)) |entry| return entry;
+            ancestor = ctx.parent_context;
+        }
+
+        return null;
+    }
+
+    /// Look up a binary dispatch entry in the native-only shadow table,
+    /// walking the parent context chain.
+    pub fn lookupNativeBinaryDispatch(self: *const Context, word_name: []const u8, type_a: []const u8, type_b: []const u8) ?DispatchEntry {
+        if (self.dispatch.lookupNativeBinary(word_name, type_a, type_b)) |entry| return entry;
+
+        var ancestor = self.parent_context;
+        while (ancestor) |ctx| {
+            if (ctx.dispatch.lookupNativeBinary(word_name, type_a, type_b)) |entry| return entry;
+            ancestor = ctx.parent_context;
+        }
+
+        return null;
+    }
+
+    /// Look up a unary dispatch entry in the native-only shadow table,
+    /// walking the parent context chain.
+    pub fn lookupNativeUnaryDispatch(self: *const Context, word_name: []const u8, type_a: []const u8) ?DispatchEntry {
+        if (self.dispatch.lookupNativeUnary(word_name, type_a)) |entry| return entry;
+
+        var ancestor = self.parent_context;
+        while (ancestor) |ctx| {
+            if (ctx.dispatch.lookupNativeUnary(word_name, type_a)) |entry| return entry;
             ancestor = ctx.parent_context;
         }
 
