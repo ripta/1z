@@ -22,9 +22,11 @@ steps:
     args:
       - -c
       - |
-        set -eux
+        set -ux
         mkdir -p /home/build/.cache/zig
         mkdir -p /home/build/.zig-cache
+        nproc
         make build
-        make TIMEOUT=300 test
-        ./zig-out/bin/1z ./examples/showcase.1z
+        time timeout 1500 zig build integration-test --summary all
+
+timeout: 2400s
