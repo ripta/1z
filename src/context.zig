@@ -159,6 +159,10 @@ pub const Context = struct {
     parse_time_deferred_calls: std.ArrayListUnmanaged([]const u8) = .{},
     /// Optional benchmark stats (null when benchmarking is disabled)
     benchmark: ?*BenchmarkStats = null,
+    /// Counters for unique VirtualType/StructType allocations, used by
+    /// --benchmark to report prelude output inventory.
+    virtual_type_count: usize = 0,
+    struct_type_count: usize = 0,
     /// Current source file name for error reporting (defaults to "<repl>")
     current_source: []const u8 = "<repl>",
     /// Tail call target for TCO, which is set by executeInstructions and consumed by executeQuotation
@@ -497,12 +501,16 @@ pub const Context = struct {
         const source = external_source orelse prelude_source;
         var lines = std.mem.splitScalar(u8, source, '\n');
         while (lines.next()) |line| {
+            const parse_start = if (self.benchmark != null) std.time.nanoTimestamp() else 0;
             const result = processor.feedLine(self.arena.allocator(), line, self);
+            if (self.benchmark) |b| b.prelude_parse_ns += std.time.nanoTimestamp() - parse_start;
             switch (result) {
                 .needs_more_input => continue,
                 .complete => |instrs| {
                     if (instrs.len > 0) {
+                        const exec_start = if (self.benchmark != null) std.time.nanoTimestamp() else 0;
                         try self.executeQuotation(.{ .instructions = instrs });
+                        if (self.benchmark) |b| b.prelude_exec_ns += std.time.nanoTimestamp() - exec_start;
                     }
                     processor.reset();
                 },
@@ -511,10 +519,15 @@ pub const Context = struct {
         }
 
         // Flush any remaining buffered content
-        switch (processor.flush(self.arena.allocator(), self)) {
+        const flush_parse_start = if (self.benchmark != null) std.time.nanoTimestamp() else 0;
+        const flush_result = processor.flush(self.arena.allocator(), self);
+        if (self.benchmark) |b| b.prelude_parse_ns += std.time.nanoTimestamp() - flush_parse_start;
+        switch (flush_result) {
             .complete => |instrs| {
                 if (instrs.len > 0) {
+                    const exec_start = if (self.benchmark != null) std.time.nanoTimestamp() else 0;
                     try self.executeQuotation(.{ .instructions = instrs });
+                    if (self.benchmark) |b| b.prelude_exec_ns += std.time.nanoTimestamp() - exec_start;
                 }
             },
             .parse_error => |err| return err,
@@ -923,7 +936,7 @@ pub const Context = struct {
             .dispatch_table_ptr = @ptrCast(&self.jit_dispatch),
         };
 
-        const compiled = ir_codegen.compileWord(instrs, input_count, output_count, resolver, name, self) catch return;
+        const compiled = ir_codegen.compileWord(instrs, input_count, output_count, resolver, name, self, null) catch return;
 
         const final_id = if (def.word_id) |existing_id| blk: {
             if (self.jit_dispatch.get(existing_id) != null) {

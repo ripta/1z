@@ -724,8 +724,12 @@ fn addIrSources(b: *std.Build, module: *std.Build.Module) void {
         "ir_disasm_stub.c",
     };
 
+    // DynASM biases each section's buffer pointer by `section << 24` slots, so for every section
+    // after the first it computes a pointer far outside the allocation and only ever indexes it back
+    // into range. Debug builds sanitize C pointer arithmetic, which traps on that biased pointer.
     const flags: []const []const u8 = &.{
         arch.flag,
+        "-fno-sanitize=pointer-overflow",
         "-Wno-sign-compare",
         "-Wno-unused-parameter",
     };
