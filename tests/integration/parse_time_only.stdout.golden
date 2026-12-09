@@ -1,0 +1,51 @@
+=== parse-time-only marker ===
+Stack: [ ]
+PASS: parse-time-only is a marker
+Stack: [ ]
+Stack: [ ]
+PASS: parse-time-only word has 1 marker
+Stack: [ ]
+Stack: [ ]
+PASS: parse-time-only word executed at parse time
+Stack: [ ]
+Stack: [ ]
+PASS: both-markers word has 2 markers
+Stack: [ ]
+Stack: [ ]
+PASS: both-markers word executed at parse time
+Stack: [ ]
+=== parse-time-only transitive use ===
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: match{ works in non-parse-time definition
+Stack: [ ]
+PASS: match{ second branch
+Stack: [ ]
+PASS: match{ third branch
+Stack: [ ]
+=== parse-time-only in parse-time definition ===
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: parse-time-only word in parse-time def works
+Stack: [ ]
+=== native parse-time-only primitives in parse-time definitions ===
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: parse-token in parse-time def
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: peek-token in parse-time def
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: parse-literal in parse-time def
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: parse-tokens-until in parse-time def
+Stack: [ ]
