@@ -27,6 +27,7 @@ pub fn registerPrimitives(dict: *Dictionary, allocator: Allocator) !void {
         try dict.put(p.name, WordDefinition{
             .name = p.name,
             .parse_time = p.parse_time,
+            .effect_transparent = p.effect_transparent,
             .stack_effect = effect,
             .markers = p.markers,
             .doc = p.doc,
@@ -51,8 +52,14 @@ pub fn createNativeModule(dict: *Dictionary, allocator: Allocator) !void {
     };
 
     for (all_registry_entries) |entry| {
+        const effect: ?StackEffect = if (entry.stack_effect) |raw|
+            try makeSimpleEffect(allocator, raw)
+        else
+            null;
         try module.words.put(allocator, entry.name, .{
             .action = .{ .native = entry.func },
+            .stack_effect = effect,
+            .polymorphic = entry.polymorphic,
         });
     }
 

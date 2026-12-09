@@ -52,10 +52,13 @@ pub const Primitive = struct {
     doc: ?[]const u8 = null,
     func: NativeFn,
     parse_time: bool = false,
+    effect_transparent: bool = false,
     markers: []const *Marker = &.{},
 };
 
 pub const RegistryEntry = struct {
     name: []const u8,
     func: NativeFn,
+    stack_effect: ?[]const u8 = null,
+    polymorphic: bool = false,
 };

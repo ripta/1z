@@ -1,0 +1,72 @@
+=== shadow stack inference through call ===
+Stack: [ ]
+Stack: [ ]
+PASS: direct call
+Stack: [ ]
+PASS: nested call
+Stack: [ ]
+=== shadow stack inference through dip ===
+Stack: [ ]
+Stack: [ ]
+PASS: dip result y
+PASS: dip result x
+Stack: [ ]
+=== mismatch detection through transparent words ===
+Stack: [ ]
+Stack: [ ]
+PASS: mismatch through call
+Stack: [ ]
+PASS: extra value through call
+Stack: [ ]
+=== depth limit graceful fallback ===
+Stack: [ ]
+Stack: [ ]
+PASS: deep nesting
+Stack: [ ]
+=== shadow stack through swap ===
+Stack: [ ]
+Stack: [ ]
+PASS: swap then call
+Stack: [ ]
+Stack: [ ]
+PASS: multiple swaps then call
+Stack: [ ]
+=== shadow stack through drop ===
+Stack: [ ]
+Stack: [ ]
+PASS: drop then call
+Stack: [ ]
+=== shadow stack through over ===
+Stack: [ ]
+Stack: [ ]
+PASS: over call result
+Stack: [ ]
+=== shadow stack through dip with dup ===
+Stack: [ ]
+PASS: dup dip pattern
+Stack: [ ]
+=== dip save/restore shadow slots ===
+Stack: [ ]
+Stack: [ ]
+PASS: dip then call result
+PASS: dip then call dup'd value
+Stack: [ ]
+Stack: [ ]
+PASS: dip zero delta then call
+Stack: [ ]
+Stack: [ ]
+PASS: dip with drop
+Stack: [ ]
+=== parameter seeding of shadow stack ===
+Stack: [ ]
+Stack: [ ]
+PASS: seeded dip call
+Stack: [ ]
+Stack: [ ]
+PASS: seeded swap call
+Stack: [ ]
+=== seeded mismatch detection ===
+Stack: [ ]
+Stack: [ ]
+PASS: seeded mismatch through dip call
+Stack: [ ]
