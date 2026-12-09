@@ -26,6 +26,7 @@ const trace_mod = @import("trace.zig");
 const call_graph = @import("call_graph.zig");
 const effect_inference = @import("effect_inference.zig");
 
+const signal = @import("signal.zig");
 const build_options = @import("build_options");
 pub const version = build_options.version;
 
@@ -134,6 +135,15 @@ fn printParseDiagnostics(ctx: *Context, writer: anytype, source: []const u8, lin
         writer.writeAll("\n") catch return;
     }
     ctx.parse_diagnostics = null;
+}
+
+/// Check whether the current error is a signal interrupt, e.g., SIGINT.
+/// Used by the REPL to print a short notice instead of a full error trace.
+fn isInterruptError(ctx: *const Context) bool {
+    if (ctx.thrown_error) |thrown| {
+        return std.mem.eql(u8, thrown.error_type, "interrupted");
+    }
+    return false;
 }
 
 fn printUsage() void {
@@ -499,6 +509,8 @@ pub fn main() u8 {
         null;
     defer if (watchdog_thread) |t| t.detach();
 
+    signal.install();
+
     // If a file path is provided, run in batch mode, which executes the file
     // and exits. Errors print to stderr, and cause a non-zero exit code.
     // Otherwise, interactive REPL starts.
@@ -809,9 +821,16 @@ fn replInteractive(ctx: *Context, verbosity: Verbosity, writer: anytype) void {
 
                 var had_error = false;
                 ctx.executeQuotation(.{ .instructions = instrs }) catch |err| {
-                    printErrorDetails(ctx, writer, err);
+                    if (isInterruptError(ctx)) {
+                        writer.writeAll("Interrupted.\n") catch {};
+                        ctx.thrown_error = null;
+                        ctx.clearExecutionDetails();
+                    } else {
+                        printErrorDetails(ctx, writer, err);
+                    }
                     had_error = true;
                 };
+                signal.reset();
 
                 if (!had_error and verbosity != .silent) {
                     writer.writeAll("Stack: ") catch {};
@@ -910,9 +929,16 @@ fn replPiped(ctx: *Context, verbosity: Verbosity, writer: anytype) void {
 
                 var had_error = false;
                 ctx.executeQuotation(.{ .instructions = instrs }) catch |err| {
-                    printErrorDetails(ctx, writer, err);
+                    if (isInterruptError(ctx)) {
+                        writer.writeAll("Interrupted.\n") catch {};
+                        ctx.thrown_error = null;
+                        ctx.clearExecutionDetails();
+                    } else {
+                        printErrorDetails(ctx, writer, err);
+                    }
                     had_error = true;
                 };
+                signal.reset();
 
                 if (!had_error and verbosity != .silent) {
                     writer.writeAll("Stack: ") catch return;
