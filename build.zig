@@ -515,6 +515,7 @@ fn addIrSources(b: *std.Build, module: *std.Build.Module) void {
 
     const flags: []const []const u8 = &.{
         arch.flag,
+        "-g0",
         "-Wno-sign-compare",
         "-Wno-unused-parameter",
     };
