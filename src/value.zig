@@ -3,7 +3,9 @@ const StackEffect = @import("stack_effect.zig").StackEffect;
 const BenchmarkReport = @import("benchmark.zig").BenchmarkReport;
 const Task = @import("task.zig").Task;
 const Iterator = @import("iterator.zig").Iterator;
-const NativeFn = @import("dictionary.zig").NativeFn;
+const dictionary_mod = @import("dictionary.zig");
+const NativeFn = dictionary_mod.NativeFn;
+const WordProvenance = dictionary_mod.WordProvenance;
 const FfiSignature = @import("ffi/signature.zig").FfiSignature;
 
 pub const BigIntManaged = std.math.big.int.Managed;
@@ -217,6 +219,11 @@ pub const ModuleWord = struct {
     stack_effect: ?StackEffect = null,
     markers: []const *Marker = &.{},
     source_module: ?*const Module = null,
+    doc: ?[]const u8 = null,
+    source_file: ?[]const u8 = null,
+    source_line: usize = 0,
+    source_column: usize = 0,
+    provenance: ?WordProvenance = null,
     action: union(enum) {
         compound: []const Instruction,
         native: NativeFn,
@@ -423,6 +430,7 @@ pub const Value = union(enum) {
     iterator: *Iterator,
     doc_string: []const u8,
     type_val: *TypeValue,
+    unit: void,
 
     pub fn write(self: Value, writer: anytype) anyerror!void {
         switch (self) {
@@ -594,6 +602,7 @@ pub const Value = union(enum) {
             },
             .doc_string => |s| try writer.print("<doc-string \"{s}\">", .{s}),
             .type_val => |tv| try writer.print("<type:{s}>", .{tv.name}),
+            .unit => try writer.writeAll("unit"),
         }
     }
 
@@ -718,6 +727,7 @@ pub const Value = union(enum) {
             .iterator => |a| a == other.iterator,
             .doc_string => |a| std.mem.eql(u8, a, other.doc_string),
             .type_val => |a| a == other.type_val,
+            .unit => true,
         };
     }
 
@@ -905,6 +915,7 @@ pub const Value = union(enum) {
                 const ptr_val = @intFromPtr(tv);
                 hasher.update(std.mem.asBytes(&ptr_val));
             },
+            .unit => {},
         }
 
         return hasher.final();
