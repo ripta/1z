@@ -1,0 +1,130 @@
+\ PIC dispatch: verify that polymorphic inline caching
+\ does not change the observable behavior of generic dispatch.
+
+use "testing" ;
+
+duration: virtual{ fixnum } ;
+weight: virtual{ fixnum } ;
+
+add: generic [ ] ;
+add: method{ duration duration } [ unmake-duration swap unmake-duration + >duration ] ;
+add: method{ weight weight } [ unmake-weight swap unmake-weight + >weight ] ;
+
+\ Binary dispatch on user types (PIC populates on first call)
+3 >duration 4 >duration add unmake-duration 7 "binary dispatch duration" assert=
+
+\ Same types again (PIC should hit)
+10 >duration 20 >duration add unmake-duration 30 "binary dispatch duration repeat" assert=
+
+\ Different types (PIC miss, re-populate)
+5 >weight 8 >weight add unmake-weight 13 "binary dispatch weight" assert=
+
+\ Back to first type (polymorphic cache should hold both)
+1 >duration 2 >duration add unmake-duration 3 "binary dispatch duration again" assert=
+
+\ Unary generic dispatch
+show: generic [ ] ;
+show: method{ fixnum } [ inspect ] ;
+show: method{ duration } [ unmake-duration inspect "d" #append ] ;
+
+42 show "42" "unary dispatch fixnum" assert=
+7 >duration show "7d" "unary dispatch duration" assert=
+
+\ Repeated unary dispatch
+100 show "100" "unary dispatch fixnum repeat" assert=
+99 >duration show "99d" "unary dispatch duration repeat" assert=
+
+\ Method registration after PIC is populated (generation bump invalidates cache)
+show: method{ weight } [ unmake-weight inspect "w" #append ] ;
+5 >weight show "5w" "unary dispatch after new method" assert=
+
+\ Previous methods still work after new registration
+42 show "42" "unary dispatch fixnum after new method" assert=
+
+\ ---------------------------------------------------------------
+\ Polymorphic cache: 4 distinct type pairs at the same call site
+\ ---------------------------------------------------------------
+
+height: virtual{ fixnum } ;
+speed: virtual{ fixnum } ;
+
+add: method{ height height } [ unmake-height swap unmake-height + >height ] ;
+add: method{ speed speed } [ unmake-speed swap unmake-speed + >speed ] ;
+
+\ Call add with 4 different type pairs (fills PIC to capacity)
+1 >duration 2 >duration add unmake-duration 3 "poly: duration+duration" assert=
+3 >weight 4 >weight add unmake-weight 7 "poly: weight+weight" assert=
+5 >height 6 >height add unmake-height 11 "poly: height+height" assert=
+7 >speed 8 >speed add unmake-speed 15 "poly: speed+speed" assert=
+
+\ Repeat all four -- should all hit the polymorphic cache
+10 >duration 20 >duration add unmake-duration 30 "poly repeat: duration" assert=
+10 >weight 20 >weight add unmake-weight 30 "poly repeat: weight" assert=
+10 >height 20 >height add unmake-height 30 "poly repeat: height" assert=
+10 >speed 20 >speed add unmake-speed 30 "poly repeat: speed" assert=
+
+\ ---------------------------------------------------------------
+\ Megamorphic fallback: 5th distinct type pair exceeds PIC capacity
+\ ---------------------------------------------------------------
+
+area: virtual{ fixnum } ;
+add: method{ area area } [ unmake-area swap unmake-area + >area ] ;
+
+\ 5th type pair triggers megamorphic
+9 >area 1 >area add unmake-area 10 "mega: area+area" assert=
+
+\ All previous type pairs still dispatch correctly via slow path
+2 >duration 3 >duration add unmake-duration 5 "mega fallback: duration" assert=
+2 >weight 3 >weight add unmake-weight 5 "mega fallback: weight" assert=
+2 >height 3 >height add unmake-height 5 "mega fallback: height" assert=
+2 >speed 3 >speed add unmake-speed 5 "mega fallback: speed" assert=
+
+\ Repeat the 5th type pair
+4 >area 6 >area add unmake-area 10 "mega repeat: area" assert=
+
+\ ---------------------------------------------------------------
+\ Native arithmetic PIC: +, -, *, / on fixnums
+\ ---------------------------------------------------------------
+
+\ Repeated native + on fixnums (PIC populates then hits)
+3 4 + 7 "native + fixnum" assert=
+10 20 + 30 "native + fixnum repeat" assert=
+
+\ Mixed native types: fixnum + float
+3 4.0 + 7.0 "native + fixnum+float" assert=
+3.0 4 + 7.0 "native + float+fixnum" assert=
+
+\ Other arithmetic operators
+10 3 - 7 "native - fixnum" assert=
+5 6 * 30 "native * fixnum" assert=
+20 4 / 5 "native / fixnum" assert=
+
+\ Repeated to exercise PIC hits
+10 3 - 7 "native - fixnum repeat" assert=
+5 6 * 30 "native * fixnum repeat" assert=
+
+\ ---------------------------------------------------------------
+\ Native comparison PIC: =, <, >
+\ ---------------------------------------------------------------
+
+3 3 = t "native = fixnum" assert=
+3 4 = f "native = fixnum neq" assert=
+3 4 < t "native < fixnum" assert=
+4 3 > t "native > fixnum" assert=
+
+\ Repeated comparisons (PIC hits)
+5 5 = t "native = fixnum repeat" assert=
+1 2 < t "native < fixnum repeat" assert=
+9 1 > t "native > fixnum repeat" assert=
+
+\ Mixed type comparisons
+3 3.0 = t "native = fixnum+float" assert=
+3 4.0 < t "native < fixnum+float" assert=
+4.0 3 > t "native > float+fixnum" assert=
+
+\ ---------------------------------------------------------------
+\ User-defined dispatch still works after native PIC entries cached
+\ ---------------------------------------------------------------
+
+1 >duration 2 >duration add unmake-duration 3 "user dispatch after native PIC" assert=
+5 >weight 8 >weight add unmake-weight 13 "user dispatch weight after native PIC" assert=

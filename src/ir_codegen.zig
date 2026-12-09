@@ -23,6 +23,7 @@ pub const CompiledWord = struct {
 
 const supported_binary_ops = [_][]const u8{ "+", "-", "*", "/", "div", "rem", "%" };
 const supported_unary_ops = [_][]const u8{"abs"};
+const supported_comparison_ops = [_][]const u8{ "=", "<", ">" };
 
 fn isSupportedOp(name: []const u8) bool {
     for (supported_binary_ops) |op| {
@@ -31,6 +32,13 @@ fn isSupportedOp(name: []const u8) bool {
     for (supported_unary_ops) |op| {
         if (std.mem.eql(u8, name, op)) return true;
     }
+    for (supported_comparison_ops) |op| {
+        if (std.mem.eql(u8, name, op)) return true;
+    }
+    if (std.mem.eql(u8, name, "if")) return true;
+    if (std.mem.eql(u8, name, "call")) return true;
+    if (std.mem.eql(u8, name, "t") or std.mem.eql(u8, name, "f")) return true;
+    if (isLoopOp(name)) return true;
     return false;
 }
 
@@ -41,26 +49,1153 @@ fn isBinaryOp(name: []const u8) bool {
     return false;
 }
 
+fn isComparisonOp(name: []const u8) bool {
+    for (supported_comparison_ops) |op| {
+        if (std.mem.eql(u8, name, op)) return true;
+    }
+    return false;
+}
+
+const supported_stack_ops = [_][]const u8{ "dup", "drop", "swap", "over" };
+
+fn isStackOp(name: []const u8) bool {
+    for (supported_stack_ops) |op| {
+        if (std.mem.eql(u8, name, op)) return true;
+    }
+    return false;
+}
+
+const supported_loop_ops = [_][]const u8{ "times", "loop", "while", "until" };
+
+fn isLoopOp(name: []const u8) bool {
+    for (supported_loop_ops) |op| {
+        if (std.mem.eql(u8, name, op)) return true;
+    }
+    return false;
+}
+
+/// Layout of Value for use in generated IR code, determined at runtime
+/// since Zig unions don't expose field offsets at comptime.
+const ValueLayout = struct {
+    const TagType = std.meta.Tag(Value);
+    const value_size: usize = @sizeOf(Value);
+    const tag_size: usize = @sizeOf(TagType);
+    const fixnum_tag: u8 = @intFromEnum(@as(TagType, .fixnum));
+    const quotation_tag: u8 = @intFromEnum(@as(TagType, .quotation));
+
+    const ir_tag_type: c_uint = switch (tag_size) {
+        1 => c.IR_U8,
+        2 => c.IR_U16,
+        4 => c.IR_U32,
+        else => unreachable,
+    };
+
+    const PayloadKind = enum {
+        void_,
+        i64_,
+        f64_,
+        bool_,
+        ptr,
+        slice,
+        dual_ptr,
+        inline_,
+    };
+
+    fn payloadKindOf(tag: TagType) PayloadKind {
+        return switch (tag) {
+            .unit => .void_,
+            .fixnum => .i64_,
+            .float => .f64_,
+            .boolean => .bool_,
+            .hash, .vector, .byte_array, .set, .mutable_map, .stream, .resource, .parameter, .module, .marker, .struct_type, .struct_instance, .benchmark_report, .task, .channel, .iterator, .type_val => .ptr,
+            .string, .symbol, .array, .doc_string, .template => .slice,
+            .tagged => .dual_ptr,
+            .bignum, .quotation, .stack_effect, .error_value => .inline_,
+        };
+    }
+
+    var payload_offset: usize = 0;
+    var tag_offset: usize = 0;
+    var slice_len_offset: usize = 0;
+    var quotation_code_ptr_offset: usize = 0;
+    var initialized: bool = false;
+
+    fn ensureInit() void {
+        if (initialized) return;
+
+        var v: Value = .{ .fixnum = 0 };
+        payload_offset = @intFromPtr(&v.fixnum) - @intFromPtr(&v);
+
+        // Discover the tag offset by finding the byte position where three
+        // differently-tagged values each store their expected tag integer.
+        // Padding bytes are undefined in Zig unions, so comparing only two
+        // values can produce false positives. Three values with distinct
+        // non-adjacent tag integers (0, 1, 3) make a coincidental match
+        // in padding astronomically unlikely.
+        const tag0: u8 = @intFromEnum(@as(TagType, .fixnum)); // 0
+        const tag1: u8 = @intFromEnum(@as(TagType, .float)); // 1
+        const tag3: u8 = @intFromEnum(@as(TagType, .boolean)); // 3
+
+        var v1: Value = .{ .fixnum = 0 };
+        var v2: Value = .{ .float = 0.0 };
+        var v3: Value = .{ .boolean = false };
+
+        const b1: [*]const u8 = @ptrCast(&v1);
+        const b2: [*]const u8 = @ptrCast(&v2);
+        const b3: [*]const u8 = @ptrCast(&v3);
+
+        for (0..@sizeOf(Value)) |i| {
+            if (b1[i] == tag0 and b2[i] == tag1 and b3[i] == tag3) {
+                tag_offset = i;
+                break;
+            }
+        }
+
+        // Discover the slice len offset. Zig slices are {ptr, len} but the
+        // exact position relative to the Value base must be verified at runtime.
+        slice_len_offset = payload_offset + @sizeOf(usize);
+        var sv: Value = .{ .string = "ABCDE" };
+        const sv_bytes: [*]const u8 = @ptrCast(&sv);
+        const len_at_offset: *align(1) const usize = @ptrCast(sv_bytes + slice_len_offset);
+        std.debug.assert(len_at_offset.* == 5);
+
+        // Discover the code_ptr offset within a quotation Value by writing
+        // a sentinel pointer and scanning for it.
+        const sentinel: *const anyopaque = @ptrFromInt(0xDEAD_BEEF_CAFE_F00D);
+        var qv: Value = .{ .quotation = .{ .instructions = &.{}, .code_ptr = sentinel } };
+        const qv_bytes: [*]const u8 = @ptrCast(&qv);
+        var found_code_ptr = false;
+        for (0..@sizeOf(Value) - @sizeOf(usize) + 1) |offset| {
+            const ptr_at: *align(1) const usize = @ptrCast(qv_bytes + offset);
+            if (ptr_at.* == @intFromPtr(sentinel)) {
+                quotation_code_ptr_offset = offset;
+                found_code_ptr = true;
+                break;
+            }
+        }
+        std.debug.assert(found_code_ptr);
+
+        initialized = true;
+    }
+};
+
+// =============================================================================
+// Emit helpers
+// =============================================================================
+
+/// Produce an IR constant for a variant's tag value.
+fn emitTagConst(ctx: *c.ir_ctx, tag: ValueLayout.TagType) c.ir_ref {
+    const tag_int: u8 = @intFromEnum(tag);
+    return switch (ValueLayout.tag_size) {
+        1 => c.ir_const_u8(ctx, tag_int),
+        2 => c.ir_const_u16(ctx, tag_int),
+        4 => c.ir_const_u32(ctx, tag_int),
+        else => unreachable,
+    };
+}
+
+/// Check the tag of a Value at elem_addr; bail if it doesn't match expected_tag.
+fn emitTagCheck(
+    ctx: *c.ir_ctx,
+    elem_addr: c.ir_ref,
+    expected_tag: c.ir_ref,
+    tag_offset_const: c.ir_ref,
+    bail_status: c.ir_ref,
+) void {
+    const tag_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, tag_offset_const);
+    const tag_val = c._ir_LOAD(ctx, ValueLayout.ir_tag_type, tag_addr);
+    const tag_mismatch = c.ir_fold2(ctx, c.IR_OPT(c.IR_NE, c.IR_BOOL), tag_val, expected_tag);
+    const if_mismatch = c._ir_IF(ctx, tag_mismatch);
+    c._ir_IF_TRUE_cold(ctx, if_mismatch);
+    c._ir_RETURN(ctx, bail_status);
+    c._ir_IF_FALSE(ctx, if_mismatch);
+}
+
+/// Load an i64 payload from a Value at elem_addr.
+fn emitUnboxI64(ctx: *c.ir_ctx, elem_addr: c.ir_ref, payload_offset_const: c.ir_ref) c.ir_ref {
+    const payload_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, payload_offset_const);
+    return c._ir_LOAD(ctx, c.IR_I64, payload_addr);
+}
+
+/// Load an f64 payload from a Value at elem_addr.
+fn emitUnboxF64(ctx: *c.ir_ctx, elem_addr: c.ir_ref, payload_offset_const: c.ir_ref) c.ir_ref {
+    const payload_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, payload_offset_const);
+    return c._ir_LOAD(ctx, c.IR_DOUBLE, payload_addr);
+}
+
+/// Load a bool payload from a Value at elem_addr.
+fn emitUnboxBool(ctx: *c.ir_ctx, elem_addr: c.ir_ref, payload_offset_const: c.ir_ref) c.ir_ref {
+    const payload_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, payload_offset_const);
+    return c._ir_LOAD(ctx, c.IR_BOOL, payload_addr);
+}
+
+/// Load a pointer payload from a Value at elem_addr.
+fn emitUnboxPtr(ctx: *c.ir_ctx, elem_addr: c.ir_ref, payload_offset_const: c.ir_ref) c.ir_ref {
+    const payload_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, payload_offset_const);
+    return c._ir_LOAD(ctx, c.IR_ADDR, payload_addr);
+}
+
+const SliceRefs = struct { ptr: c.ir_ref, len: c.ir_ref };
+
+/// Load a slice (ptr + len) payload from a Value at elem_addr.
+fn emitUnboxSlice(
+    ctx: *c.ir_ctx,
+    elem_addr: c.ir_ref,
+    payload_offset_const: c.ir_ref,
+    slice_len_offset_const: c.ir_ref,
+) SliceRefs {
+    const ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, payload_offset_const);
+    const ptr_val = c._ir_LOAD(ctx, c.IR_ADDR, ptr_addr);
+    const len_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, slice_len_offset_const);
+    const len_val = c._ir_LOAD(ctx, c.IR_ADDR, len_addr);
+    return .{ .ptr = ptr_val, .len = len_val };
+}
+
+/// Store a tag at tag_offset within a Value at dest_addr.
+fn emitBoxTag(ctx: *c.ir_ctx, dest_addr: c.ir_ref, tag_offset_const: c.ir_ref, tag_const: c.ir_ref) void {
+    const tag_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), dest_addr, tag_offset_const);
+    c._ir_STORE(ctx, tag_addr, tag_const);
+}
+
+/// Store a tag and a single payload value into a Value at dest_addr.
+/// Works for i64, f64, bool, and pointer payloads (the IR type is
+/// carried by the val ref itself).
+fn emitBoxPayload(
+    ctx: *c.ir_ctx,
+    dest_addr: c.ir_ref,
+    tag_offset_const: c.ir_ref,
+    payload_offset_const: c.ir_ref,
+    tag_const: c.ir_ref,
+    val: c.ir_ref,
+) void {
+    emitBoxTag(ctx, dest_addr, tag_offset_const, tag_const);
+    const payload_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), dest_addr, payload_offset_const);
+    c._ir_STORE(ctx, payload_addr, val);
+}
+
+/// Copy an entire Value's raw bytes into the stack slot at dest_addr.
+/// Emits one STORE per 8-byte word, with the literal bytes baked in
+/// as IR constants.
+fn emitPushValue(ctx: *c.ir_ctx, val: *const Value, dest_addr: c.ir_ref) void {
+    const raw: [*]const u8 = @ptrCast(val);
+    const num_words = ValueLayout.value_size / 8;
+    var offset: usize = 0;
+    var i: usize = 0;
+    while (i < num_words) : (i += 1) {
+        const word_ptr: *align(1) const u64 = @ptrCast(raw + offset);
+        const word = word_ptr.*;
+        const word_const = c.ir_const_u64(ctx, word);
+        if (offset == 0) {
+            c._ir_STORE(ctx, dest_addr, word_const);
+        } else {
+            const off_const = c.ir_const_addr(ctx, offset);
+            const addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), dest_addr, off_const);
+            c._ir_STORE(ctx, addr, word_const);
+        }
+        offset += 8;
+    }
+    while (offset < ValueLayout.value_size) : (offset += 1) {
+        const byte_val = c.ir_const_u8(ctx, raw[offset]);
+        const off_const = c.ir_const_addr(ctx, offset);
+        const addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), dest_addr, off_const);
+        c._ir_STORE(ctx, addr, byte_val);
+    }
+}
+
+/// Copy a full Value's raw bytes between two physical stack slots.
+fn emitCopySlot(ctx: *c.ir_ctx, base_addr: c.ir_ref, src_slot: usize, dest_slot: usize) void {
+    const num_words = ValueLayout.value_size / 8;
+    var i: usize = 0;
+    while (i < num_words) : (i += 1) {
+        const offset = i * 8;
+        const src_off = src_slot * ValueLayout.value_size + offset;
+        const dest_off = dest_slot * ValueLayout.value_size + offset;
+        const src_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, c.ir_const_addr(ctx, src_off));
+        const word_val = c._ir_LOAD(ctx, c.IR_U64, src_addr);
+        const dest_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, c.ir_const_addr(ctx, dest_off));
+        c._ir_STORE(ctx, dest_addr, word_val);
+    }
+    var offset = num_words * 8;
+    while (offset < ValueLayout.value_size) : (offset += 1) {
+        const src_off = src_slot * ValueLayout.value_size + offset;
+        const dest_off = dest_slot * ValueLayout.value_size + offset;
+        const src_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, c.ir_const_addr(ctx, src_off));
+        const byte_val = c._ir_LOAD(ctx, c.IR_U8, src_addr);
+        const dest_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, c.ir_const_addr(ctx, dest_off));
+        c._ir_STORE(ctx, dest_addr, byte_val);
+    }
+}
+
+/// Swap two physical stack slots by loading all words first, then storing.
+fn emitSwapSlots(ctx: *c.ir_ctx, base_addr: c.ir_ref, slot_a: usize, slot_b: usize) void {
+    const num_words = ValueLayout.value_size / 8;
+    var a_words: [8]c.ir_ref = undefined;
+    var b_words: [8]c.ir_ref = undefined;
+    std.debug.assert(num_words <= a_words.len);
+
+    var i: usize = 0;
+    while (i < num_words) : (i += 1) {
+        const offset = i * 8;
+        const a_off = slot_a * ValueLayout.value_size + offset;
+        const b_off = slot_b * ValueLayout.value_size + offset;
+        const a_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, c.ir_const_addr(ctx, a_off));
+        const b_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, c.ir_const_addr(ctx, b_off));
+        a_words[i] = c._ir_LOAD(ctx, c.IR_U64, a_addr);
+        b_words[i] = c._ir_LOAD(ctx, c.IR_U64, b_addr);
+    }
+
+    i = 0;
+    while (i < num_words) : (i += 1) {
+        const offset = i * 8;
+        const a_off = slot_a * ValueLayout.value_size + offset;
+        const b_off = slot_b * ValueLayout.value_size + offset;
+        const a_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, c.ir_const_addr(ctx, a_off));
+        const b_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, c.ir_const_addr(ctx, b_off));
+        c._ir_STORE(ctx, a_addr, b_words[i]);
+        c._ir_STORE(ctx, b_addr, a_words[i]);
+    }
+
+    // Handle trailing bytes (if value_size is not a multiple of 8)
+    var offset = num_words * 8;
+    while (offset < ValueLayout.value_size) : (offset += 1) {
+        const a_off = slot_a * ValueLayout.value_size + offset;
+        const b_off = slot_b * ValueLayout.value_size + offset;
+        const a_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, c.ir_const_addr(ctx, a_off));
+        const b_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, c.ir_const_addr(ctx, b_off));
+        const a_byte = c._ir_LOAD(ctx, c.IR_U8, a_addr);
+        const b_byte = c._ir_LOAD(ctx, c.IR_U8, b_addr);
+        c._ir_STORE(ctx, a_addr, b_byte);
+        c._ir_STORE(ctx, b_addr, a_byte);
+    }
+}
+
+/// Symbolic stack entry: tracks the IR representation of each value on the
+/// abstract compilation stack.
+const StackEntry = union(enum) {
+    /// Unboxed fixnum payload, usable directly in arithmetic and comparisons.
+    i64_ref: c.ir_ref,
+    /// IR boolean from a comparison op or `t`/`f` literal, boxed to a boolean
+    /// Value at finalization.
+    bool_ref: c.ir_ref,
+    /// Captured instruction slice from a quotation literal. Never reaches
+    /// finalization -- consumed by `if` at compile time.
+    quotation_body: []const Instruction,
+    /// Opaque Value written to physical stack slot N. This is used for types
+    /// that can't be represented as IR scalars, i.e., anything other than
+    /// fixnum / boolean.
+    raw_at_slot: usize,
+};
+
+/// Shared compilation state threaded through instruction compilation.
+const CompileState = struct {
+    ctx: *c.ir_ctx,
+    base_addr: c.ir_ref,
+    tag_offset_const: c.ir_ref,
+    payload_offset_const: c.ir_ref,
+    fixnum_tag_const: c.ir_ref,
+    boolean_tag_const: c.ir_ref,
+    bail_status: c.ir_ref,
+    ok_status: c.ir_ref,
+    items_ptr: c.ir_ref,
+    sp_ptr: c.ir_ref,
+    capacity_param: c.ir_ref,
+    sp_val: c.ir_ref,
+    base_idx: c.ir_ref,
+    value_size_const: c.ir_ref,
+    dynamic_call_emitted: bool = false,
+};
+
+/// Extract or emit an i64 IR ref from a stack entry. For raw_at_slot entries,
+/// emits a fixnum tag check and unboxes the payload; bails if the tag doesn't match.
+fn requireI64(entry: StackEntry, state: *CompileState) IrCodegenError!c.ir_ref {
+    return switch (entry) {
+        .i64_ref => |ref| ref,
+        .raw_at_slot => |s| {
+            const ctx = state.ctx;
+            const slot_byte_offset = c.ir_const_addr(ctx, s * ValueLayout.value_size);
+            const elem_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_addr, slot_byte_offset);
+            emitTagCheck(ctx, elem_addr, state.fixnum_tag_const, state.tag_offset_const, state.bail_status);
+            return emitUnboxI64(ctx, elem_addr, state.payload_offset_const);
+        },
+        else => IrCodegenError.NotCompilable,
+    };
+}
+
+/// Write all pending symbolic stack entries to their physical memory slots.
+/// After this, every entry is materialized in the Value array at base_addr.
+fn flushToPhysicalStack(state: *CompileState, stack: *[64]StackEntry, sp: usize) void {
+    const ctx = state.ctx;
+    const base_addr = state.base_addr;
+
+    for (0..sp) |i| {
+        switch (stack[i]) {
+            .i64_ref => |ref| {
+                const slot_byte_offset = c.ir_const_addr(ctx, i * ValueLayout.value_size);
+                const dest_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+                emitBoxPayload(ctx, dest_addr, state.tag_offset_const, state.payload_offset_const, state.fixnum_tag_const, ref);
+                stack[i] = .{ .raw_at_slot = i };
+            },
+            .bool_ref => |ref| {
+                const slot_byte_offset = c.ir_const_addr(ctx, i * ValueLayout.value_size);
+                const dest_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+                emitBoxPayload(ctx, dest_addr, state.tag_offset_const, state.payload_offset_const, state.boolean_tag_const, ref);
+                stack[i] = .{ .raw_at_slot = i };
+            },
+            .quotation_body => {},
+            .raw_at_slot => |s| {
+                if (s != i) {
+                    emitCopySlot(ctx, base_addr, s, i);
+                    stack[i] = .{ .raw_at_slot = i };
+                }
+            },
+        }
+    }
+}
+
+/// Compute the IR truthiness boolean for a stack entry.
+/// 1z truthiness: only `f` (boolean false) is falsy.
+fn emitTruthiness(state: *CompileState, entry: StackEntry, base_addr: c.ir_ref) IrCodegenError!c.ir_ref {
+    const ctx = state.ctx;
+    return switch (entry) {
+        .bool_ref => |ref| ref,
+        .i64_ref => c.ir_const_bool(ctx, true),
+        .raw_at_slot => |s| blk: {
+            const slot_byte_offset = c.ir_const_addr(ctx, s * ValueLayout.value_size);
+            const slot_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+            const tag_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), slot_addr, state.tag_offset_const);
+            const tag_val = c._ir_LOAD(ctx, ValueLayout.ir_tag_type, tag_addr);
+            const is_bool_tag = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), tag_val, state.boolean_tag_const);
+
+            const payload_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), slot_addr, state.payload_offset_const);
+            const payload_val = c._ir_LOAD(ctx, c.IR_BOOL, payload_addr);
+            const false_const = c.ir_const_bool(ctx, false);
+            const is_false_payload = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), payload_val, false_const);
+            const is_falsy = c.ir_fold2(ctx, c.IR_OPT(c.IR_AND, c.IR_BOOL), is_bool_tag, is_false_payload);
+            break :blk c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), is_falsy, false_const);
+        },
+        .quotation_body => IrCodegenError.NotCompilable,
+    };
+}
+
+/// Emit an indirect call to a quotation Value stored at physical stack slot.
+/// Performs tag check, code_ptr null check, flushes stack, and calls.
+fn emitIndirectQuotCall(
+    state: *CompileState,
+    stack: *[64]StackEntry,
+    sp: *usize,
+    slot: usize,
+) IrCodegenError!void {
+    const ctx = state.ctx;
+    const base_addr = state.base_addr;
+
+    const slot_byte_offset = c.ir_const_addr(ctx, slot * ValueLayout.value_size);
+    const elem_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+
+    // Check tag is quotation
+    const quotation_tag_const = emitTagConst(ctx, .quotation);
+    emitTagCheck(ctx, elem_addr, quotation_tag_const, state.tag_offset_const, state.bail_status);
+
+    // Load code_ptr
+    const code_ptr_off = c.ir_const_addr(ctx, ValueLayout.quotation_code_ptr_offset);
+    const code_ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, code_ptr_off);
+    const code_ptr_val = c._ir_LOAD(ctx, c.IR_ADDR, code_ptr_addr);
+
+    // Null-check code_ptr
+    const null_addr = c.ir_const_addr(ctx, 0);
+    const is_null = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), code_ptr_val, null_addr);
+    const if_null = c._ir_IF(ctx, is_null);
+    c._ir_IF_TRUE_cold(ctx, if_null);
+    c._ir_RETURN(ctx, state.bail_status);
+    c._ir_IF_FALSE(ctx, if_null);
+
+    // Flush and update sp
+    flushToPhysicalStack(state, stack, sp.*);
+    const sp_const = c.ir_const_addr(ctx, sp.*);
+    const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, sp_const);
+    c._ir_STORE(ctx, state.sp_ptr, new_sp);
+
+    // Indirect call
+    const call_result = c._ir_CALL_3(ctx, c.IR_I32, code_ptr_val, state.items_ptr, state.sp_ptr, state.capacity_param);
+
+    const zero_status = c.ir_const_i32(ctx, 0);
+    const call_failed = c.ir_fold2(ctx, c.IR_OPT(c.IR_NE, c.IR_BOOL), call_result, zero_status);
+    const if_bail = c._ir_IF(ctx, call_failed);
+    c._ir_IF_TRUE_cold(ctx, if_bail);
+    c._ir_RETURN(ctx, state.bail_status);
+    c._ir_IF_FALSE(ctx, if_bail);
+
+    state.dynamic_call_emitted = true;
+}
+
+/// Compile a sequence of instructions, updating the abstract stack.
+/// Used both for top-level word bodies and for inlined quotation bodies.
+fn compileInstructions(
+    state: *CompileState,
+    instructions: []const Instruction,
+    stack: *[64]StackEntry,
+    sp: *usize,
+) IrCodegenError!void {
+    const ctx = state.ctx;
+    const base_addr = state.base_addr;
+    const bail_status = state.bail_status;
+
+    for (instructions) |instr| {
+        if (state.dynamic_call_emitted) return IrCodegenError.NotCompilable;
+
+        switch (instr.op) {
+            .push_literal => |val| {
+                if (val == .fixnum) {
+                    stack[sp.*] = .{ .i64_ref = c.ir_const_i64(ctx, val.fixnum) };
+                    sp.* += 1;
+                } else if (val == .quotation) {
+                    stack[sp.*] = .{ .quotation_body = val.quotation.instructions };
+                    sp.* += 1;
+                } else if (val == .boolean) {
+                    stack[sp.*] = .{ .bool_ref = c.ir_const_bool(ctx, val.boolean) };
+                    sp.* += 1;
+                } else {
+                    const sp_byte_offset = c.ir_const_addr(ctx, sp.* * ValueLayout.value_size);
+                    const dest_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, sp_byte_offset);
+                    emitPushValue(ctx, &val, dest_addr);
+                    stack[sp.*] = .{ .raw_at_slot = sp.* };
+                    sp.* += 1;
+                }
+            },
+            .call_word => |name| {
+                if (std.mem.eql(u8, name, "dup")) {
+                    if (sp.* < 1) return IrCodegenError.StackUnderflow;
+                    switch (stack[sp.* - 1]) {
+                        .i64_ref => |ref| {
+                            stack[sp.*] = .{ .i64_ref = ref };
+                        },
+                        .bool_ref => |ref| {
+                            stack[sp.*] = .{ .bool_ref = ref };
+                        },
+                        .quotation_body => |body| {
+                            stack[sp.*] = .{ .quotation_body = body };
+                        },
+                        .raw_at_slot => |s| {
+                            emitCopySlot(ctx, base_addr, s, sp.*);
+                            stack[sp.*] = .{ .raw_at_slot = sp.* };
+                        },
+                    }
+                    sp.* += 1;
+                } else if (std.mem.eql(u8, name, "drop")) {
+                    if (sp.* < 1) return IrCodegenError.StackUnderflow;
+                    sp.* -= 1;
+                } else if (std.mem.eql(u8, name, "swap")) {
+                    if (sp.* < 2) return IrCodegenError.StackUnderflow;
+                    const top = stack[sp.* - 1];
+                    const second = stack[sp.* - 2];
+                    const top_is_physical = (top == .raw_at_slot);
+                    const second_is_physical = (second == .raw_at_slot);
+                    if (top_is_physical and second_is_physical) {
+                        emitSwapSlots(ctx, base_addr, top.raw_at_slot, second.raw_at_slot);
+                        stack[sp.* - 2] = .{ .raw_at_slot = second.raw_at_slot };
+                        stack[sp.* - 1] = .{ .raw_at_slot = top.raw_at_slot };
+                    } else if (top_is_physical) {
+                        emitCopySlot(ctx, base_addr, top.raw_at_slot, sp.* - 2);
+                        stack[sp.* - 2] = .{ .raw_at_slot = sp.* - 2 };
+                        stack[sp.* - 1] = second;
+                    } else if (second_is_physical) {
+                        emitCopySlot(ctx, base_addr, second.raw_at_slot, sp.* - 1);
+                        stack[sp.* - 2] = top;
+                        stack[sp.* - 1] = .{ .raw_at_slot = sp.* - 1 };
+                    } else {
+                        stack[sp.* - 2] = top;
+                        stack[sp.* - 1] = second;
+                    }
+                } else if (std.mem.eql(u8, name, "over")) {
+                    if (sp.* < 2) return IrCodegenError.StackUnderflow;
+                    switch (stack[sp.* - 2]) {
+                        .i64_ref => |ref| {
+                            stack[sp.*] = .{ .i64_ref = ref };
+                        },
+                        .bool_ref => |ref| {
+                            stack[sp.*] = .{ .bool_ref = ref };
+                        },
+                        .quotation_body => |body| {
+                            stack[sp.*] = .{ .quotation_body = body };
+                        },
+                        .raw_at_slot => |s| {
+                            emitCopySlot(ctx, base_addr, s, sp.*);
+                            stack[sp.*] = .{ .raw_at_slot = sp.* };
+                        },
+                    }
+                    sp.* += 1;
+                } else if (std.mem.eql(u8, name, "t")) {
+                    stack[sp.*] = .{ .bool_ref = c.ir_const_bool(ctx, true) };
+                    sp.* += 1;
+                } else if (std.mem.eql(u8, name, "f")) {
+                    stack[sp.*] = .{ .bool_ref = c.ir_const_bool(ctx, false) };
+                    sp.* += 1;
+                } else if (std.mem.eql(u8, name, "abs")) {
+                    if (sp.* < 1) return IrCodegenError.StackUnderflow;
+                    sp.* -= 1;
+                    const a = try requireI64(stack[sp.*], state);
+
+                    const min_val = c.ir_const_i64(ctx, std.math.minInt(i64));
+                    const is_min = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), a, min_val);
+                    const if_min = c._ir_IF(ctx, is_min);
+                    c._ir_IF_TRUE_cold(ctx, if_min);
+                    c._ir_RETURN(ctx, bail_status);
+                    c._ir_IF_FALSE(ctx, if_min);
+
+                    const zero = c.ir_const_i64(ctx, 0);
+                    const is_neg = c.ir_fold2(ctx, c.IR_OPT(c.IR_LT, c.IR_BOOL), a, zero);
+                    const neg_a = c.ir_fold1(ctx, c.IR_OPT(c.IR_NEG, c.IR_I64), a);
+                    const if_neg = c._ir_IF(ctx, is_neg);
+                    c._ir_IF_TRUE(ctx, if_neg);
+                    const end_true = c._ir_END(ctx);
+                    c._ir_IF_FALSE(ctx, if_neg);
+                    const end_false = c._ir_END(ctx);
+                    c._ir_MERGE_2(ctx, end_true, end_false);
+                    const result = c._ir_PHI_2(ctx, c.IR_I64, neg_a, a);
+                    stack[sp.*] = .{ .i64_ref = result };
+                    sp.* += 1;
+                } else if (isComparisonOp(name)) {
+                    if (sp.* < 2) return IrCodegenError.StackUnderflow;
+                    sp.* -= 2;
+                    const a = try requireI64(stack[sp.*], state);
+                    const b = try requireI64(stack[sp.* + 1], state);
+
+                    const ir_op: c_uint = if (std.mem.eql(u8, name, "="))
+                        c.IR_EQ
+                    else if (std.mem.eql(u8, name, "<"))
+                        c.IR_LT
+                    else
+                        c.IR_GT;
+
+                    const result = c.ir_fold2(ctx, c.IR_OPT(ir_op, c.IR_BOOL), a, b);
+                    stack[sp.*] = .{ .bool_ref = result };
+                    sp.* += 1;
+                } else if (std.mem.eql(u8, name, "if")) {
+                    // 1z truthiness: only `f` (boolean false) is falsy; every
+                    // other value is truthy. The three condition entry types
+                    // each need a different IR emission strategy:
+                    //
+                    //   bool_ref    -- use the IR bool directly as the branch condition
+                    //   i64_ref     -- always truthy, so emit only the true branch
+                    //   raw_at_slot -- load tag+payload from memory to compute is_truthy at runtime
+                    //
+                    // Both branches must produce the same stack depth; results
+                    // are merged with PHI nodes after the MERGE point.
+                    if (sp.* < 3) return IrCodegenError.StackUnderflow;
+                    sp.* -= 3;
+
+                    const cond_entry = stack[sp.*];
+                    const true_body = switch (stack[sp.* + 1]) {
+                        .quotation_body => |body| body,
+                        else => return IrCodegenError.NotCompilable,
+                    };
+                    const false_body = switch (stack[sp.* + 2]) {
+                        .quotation_body => |body| body,
+                        else => return IrCodegenError.NotCompilable,
+                    };
+
+                    // Determine the IR bool for the condition
+                    const cond_ref = switch (cond_entry) {
+                        .bool_ref => |ref| ref,
+                        .i64_ref => {
+                            // Non-boolean values are always truthy in 1z.
+                            // Compile both branches to validate stack effects
+                            // match, but only emit the true branch.
+                            var false_stack = stack.*;
+                            var false_sp = sp.*;
+                            try compileInstructions(state, false_body, &false_stack, &false_sp);
+                            try compileInstructions(state, true_body, stack, sp);
+                            if (false_sp != sp.*) return IrCodegenError.StackShapeMismatch;
+                            continue;
+                        },
+                        .raw_at_slot => |s| blk: {
+                            // Trufiness check for an opaque Value in memory.
+                            // Steps: load the tag word, check if it equals the
+                            // boolean tag, load the payload byte, then compute:
+                            //
+                            //   is_falsy = (tag == boolean) AND (payload == false)
+                            //
+                            // Negate using EQ(is_falsy, false) because the IR
+                            // library has no dedicated boolean NOT operation.
+                            const slot_byte_offset = c.ir_const_addr(ctx, s * ValueLayout.value_size);
+                            const slot_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+                            const tag_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), slot_addr, state.tag_offset_const);
+                            const tag_val = c._ir_LOAD(ctx, ValueLayout.ir_tag_type, tag_addr);
+                            const is_bool_tag = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), tag_val, state.boolean_tag_const);
+
+                            const payload_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), slot_addr, state.payload_offset_const);
+                            const payload_val = c._ir_LOAD(ctx, c.IR_BOOL, payload_addr);
+                            // is_falsy = tag is boolean AND payload is false (i.e., payload == 0)
+                            const false_const = c.ir_const_bool(ctx, false);
+                            const is_false_payload = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), payload_val, false_const);
+                            const is_falsy = c.ir_fold2(ctx, c.IR_OPT(c.IR_AND, c.IR_BOOL), is_bool_tag, is_false_payload);
+                            // is_truthy = not is_falsy (negate by comparing with false)
+                            break :blk c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), is_falsy, false_const);
+                        },
+                        .quotation_body => return IrCodegenError.NotCompilable,
+                    };
+
+                    // Save stack state for the false branch
+                    const saved_sp = sp.*;
+                    var saved_stack = stack.*;
+
+                    // Emit true branch
+                    const if_ref = c._ir_IF(ctx, cond_ref);
+                    c._ir_IF_TRUE(ctx, if_ref);
+                    try compileInstructions(state, true_body, stack, sp);
+                    const end_true = c._ir_END(ctx);
+
+                    // Emit false branch
+                    c._ir_IF_FALSE(ctx, if_ref);
+                    var false_sp = saved_sp;
+                    try compileInstructions(state, false_body, &saved_stack, &false_sp);
+                    const end_false = c._ir_END(ctx);
+
+                    c._ir_MERGE_2(ctx, end_true, end_false);
+
+                    if (sp.* != false_sp) return IrCodegenError.StackShapeMismatch;
+
+                    // Merge stack entries with PHI nodes
+                    for (saved_sp..sp.*) |i| {
+                        const true_entry = stack[i];
+                        const false_entry = saved_stack[i];
+                        stack[i] = try mergeEntries(ctx, true_entry, false_entry, i, base_addr);
+                    }
+                } else if (std.mem.eql(u8, name, "call")) {
+                    if (sp.* < 1) return IrCodegenError.StackUnderflow;
+                    sp.* -= 1;
+                    const entry = stack[sp.*];
+                    switch (entry) {
+                        .quotation_body => |body| {
+                            try compileInstructions(state, body, stack, sp);
+                        },
+                        .raw_at_slot => |s| {
+                            // Bail-safe checks first (no side effects on the physical stack)
+                            const slot_byte_offset = c.ir_const_addr(ctx, s * ValueLayout.value_size);
+                            const elem_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+
+                            // Check tag is quotation
+                            const quotation_tag_const = emitTagConst(ctx, .quotation);
+                            emitTagCheck(ctx, elem_addr, quotation_tag_const, state.tag_offset_const, bail_status);
+
+                            // Load code_ptr from the quotation's payload
+                            const code_ptr_off = c.ir_const_addr(ctx, ValueLayout.quotation_code_ptr_offset);
+                            const code_ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, code_ptr_off);
+                            const code_ptr_val = c._ir_LOAD(ctx, c.IR_ADDR, code_ptr_addr);
+
+                            // Null-check code_ptr (bail if quotation wasn't compiled)
+                            const null_addr = c.ir_const_addr(ctx, 0);
+                            const is_null = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), code_ptr_val, null_addr);
+                            const if_null = c._ir_IF(ctx, is_null);
+                            c._ir_IF_TRUE_cold(ctx, if_null);
+                            c._ir_RETURN(ctx, bail_status);
+                            c._ir_IF_FALSE(ctx, if_null);
+
+                            // All checks passed. Now commit side effects:
+                            // flush pending values and update sp before the indirect call.
+                            flushToPhysicalStack(state, stack, sp.*);
+
+                            const new_sp_const = c.ir_const_addr(ctx, sp.*);
+                            const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, new_sp_const);
+                            c._ir_STORE(ctx, state.sp_ptr, new_sp);
+
+                            // Indirect call: code_ptr(items_ptr, sp_ptr, capacity)
+                            const call_result = c._ir_CALL_3(ctx, c.IR_I32, code_ptr_val, state.items_ptr, state.sp_ptr, state.capacity_param);
+
+                            // If call failed, bail (callee may have modified sp,
+                            // but the interpreter will re-execute the whole word)
+                            const zero_status = c.ir_const_i32(ctx, 0);
+                            const call_failed = c.ir_fold2(ctx, c.IR_OPT(c.IR_NE, c.IR_BOOL), call_result, zero_status);
+                            const if_bail = c._ir_IF(ctx, call_failed);
+                            c._ir_IF_TRUE_cold(ctx, if_bail);
+                            c._ir_RETURN(ctx, bail_status);
+                            c._ir_IF_FALSE(ctx, if_bail);
+
+                            state.dynamic_call_emitted = true;
+                        },
+                        .i64_ref, .bool_ref => return IrCodegenError.NotCompilable,
+                    }
+                } else if (std.mem.eql(u8, name, "times")) {
+                    if (sp.* < 2) return IrCodegenError.StackUnderflow;
+                    sp.* -= 2;
+                    const n_entry = stack[sp.*];
+                    const quot_entry = stack[sp.* + 1];
+
+                    const initial_n = try requireI64(n_entry, state);
+
+                    // Flush user stack to physical memory before the loop
+                    flushToPhysicalStack(state, stack, sp.*);
+
+                    // Write sp to memory so indirect calls can see it
+                    const pre_loop_sp_const = c.ir_const_addr(ctx, sp.*);
+                    const pre_loop_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, pre_loop_sp_const);
+                    c._ir_STORE(ctx, state.sp_ptr, pre_loop_sp);
+
+                    // Zero-iteration check: n > 0
+                    const zero = c.ir_const_i64(ctx, 0);
+                    const gt_zero = c.ir_fold2(ctx, c.IR_OPT(c.IR_GT, c.IR_BOOL), initial_n, zero);
+                    const if_skip = c._ir_IF(ctx, gt_zero);
+
+                    c._ir_IF_FALSE(ctx, if_skip);
+                    const skip_end = c._ir_END(ctx);
+
+                    c._ir_IF_TRUE(ctx, if_skip);
+                    const entry_end = c._ir_END(ctx);
+
+                    const loop_ref = c._ir_LOOP_BEGIN(ctx, entry_end);
+                    const counter_phi = c._ir_PHI_2(ctx, c.IR_I64, initial_n, c.IR_UNUSED);
+
+                    switch (quot_entry) {
+                        .quotation_body => |body| {
+                            // Reset stack entries to raw_at_slot for body
+                            const pre_body_sp = sp.*;
+                            for (0..sp.*) |i| {
+                                stack[i] = .{ .raw_at_slot = i };
+                            }
+                            try compileInstructions(state, body, stack, sp);
+                            if (sp.* != pre_body_sp) return IrCodegenError.StackShapeMismatch;
+                            // Flush body results back
+                            flushToPhysicalStack(state, stack, sp.*);
+                        },
+                        .raw_at_slot => |s| {
+                            try emitIndirectQuotCall(state, stack, sp, s);
+                        },
+                        else => return IrCodegenError.NotCompilable,
+                    }
+
+                    // Reset stack entries after body
+                    for (0..sp.*) |i| {
+                        stack[i] = .{ .raw_at_slot = i };
+                    }
+
+                    // Decrement counter
+                    const one = c.ir_const_i64(ctx, 1);
+                    const new_counter = c.ir_fold2(ctx, c.IR_OPT(c.IR_SUB, c.IR_I64), counter_phi, one);
+                    c._ir_PHI_SET_OP(ctx, counter_phi, 2, new_counter);
+
+                    // Continue if new_counter > 0
+                    const continue_cond = c.ir_fold2(ctx, c.IR_OPT(c.IR_GT, c.IR_BOOL), new_counter, zero);
+                    const if_continue = c._ir_IF(ctx, continue_cond);
+                    c._ir_IF_TRUE(ctx, if_continue);
+                    const loop_end = c._ir_LOOP_END(ctx);
+                    c.ir_set_op2(ctx, loop_ref, loop_end);
+
+                    c._ir_IF_FALSE(ctx, if_continue);
+                    const exit_end = c._ir_END(ctx);
+
+                    c._ir_MERGE_2(ctx, skip_end, exit_end);
+
+                    // After loop, reload sp from memory if dynamic calls were made
+                    if (state.dynamic_call_emitted) {
+                        // sp may have been modified by indirect calls; leave it
+                        // for the dynamic_call_emitted finalization path
+                    }
+                } else if (std.mem.eql(u8, name, "loop")) {
+                    if (sp.* < 1) return IrCodegenError.StackUnderflow;
+                    sp.* -= 1;
+                    const pred_entry = stack[sp.*];
+
+                    // Flush user stack to physical memory before the loop
+                    flushToPhysicalStack(state, stack, sp.*);
+
+                    const pre_loop_sp_const = c.ir_const_addr(ctx, sp.*);
+                    const pre_loop_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, pre_loop_sp_const);
+                    c._ir_STORE(ctx, state.sp_ptr, pre_loop_sp);
+
+                    const entry_end = c._ir_END(ctx);
+                    const loop_ref = c._ir_LOOP_BEGIN(ctx, entry_end);
+
+                    // Execute predicate body
+                    const pre_body_sp = sp.*;
+                    switch (pred_entry) {
+                        .quotation_body => |body| {
+                            for (0..sp.*) |i| {
+                                stack[i] = .{ .raw_at_slot = i };
+                            }
+                            try compileInstructions(state, body, stack, sp);
+                        },
+                        .raw_at_slot => |s| {
+                            try emitIndirectQuotCall(state, stack, sp, s);
+                            for (0..sp.*) |i| {
+                                stack[i] = .{ .raw_at_slot = i };
+                            }
+                        },
+                        else => return IrCodegenError.NotCompilable,
+                    }
+
+                    // Pred should push a boolean on top
+                    if (sp.* < pre_body_sp + 1) return IrCodegenError.StackShapeMismatch;
+                    sp.* -= 1;
+                    const cond_entry = stack[sp.*];
+                    if (sp.* != pre_body_sp) return IrCodegenError.StackShapeMismatch;
+
+                    const continue_cond = try emitTruthiness(state, cond_entry, base_addr);
+
+                    flushToPhysicalStack(state, stack, sp.*);
+                    for (0..sp.*) |i| {
+                        stack[i] = .{ .raw_at_slot = i };
+                    }
+
+                    const if_continue = c._ir_IF(ctx, continue_cond);
+                    c._ir_IF_TRUE(ctx, if_continue);
+                    const loop_end = c._ir_LOOP_END(ctx);
+                    c.ir_set_op2(ctx, loop_ref, loop_end);
+
+                    c._ir_IF_FALSE(ctx, if_continue);
+                } else if (std.mem.eql(u8, name, "while")) {
+                    if (sp.* < 2) return IrCodegenError.StackUnderflow;
+                    sp.* -= 2;
+                    const pred_entry = stack[sp.*];
+                    const body_entry = stack[sp.* + 1];
+
+                    // Flush user stack to physical memory before the loop
+                    flushToPhysicalStack(state, stack, sp.*);
+
+                    const pre_loop_sp_const = c.ir_const_addr(ctx, sp.*);
+                    const pre_loop_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, pre_loop_sp_const);
+                    c._ir_STORE(ctx, state.sp_ptr, pre_loop_sp);
+
+                    const entry_end = c._ir_END(ctx);
+                    const loop_ref = c._ir_LOOP_BEGIN(ctx, entry_end);
+
+                    // Execute predicate
+                    const pre_body_sp = sp.*;
+                    switch (pred_entry) {
+                        .quotation_body => |body| {
+                            for (0..sp.*) |i| {
+                                stack[i] = .{ .raw_at_slot = i };
+                            }
+                            try compileInstructions(state, body, stack, sp);
+                        },
+                        .raw_at_slot => |s| {
+                            try emitIndirectQuotCall(state, stack, sp, s);
+                            for (0..sp.*) |i| {
+                                stack[i] = .{ .raw_at_slot = i };
+                            }
+                        },
+                        else => return IrCodegenError.NotCompilable,
+                    }
+
+                    // Pred should push a boolean on top
+                    if (sp.* < pre_body_sp + 1) return IrCodegenError.StackShapeMismatch;
+                    sp.* -= 1;
+                    const cond_entry = stack[sp.*];
+                    if (sp.* != pre_body_sp) return IrCodegenError.StackShapeMismatch;
+
+                    const continue_cond = try emitTruthiness(state, cond_entry, base_addr);
+
+                    flushToPhysicalStack(state, stack, sp.*);
+
+                    const if_continue = c._ir_IF(ctx, continue_cond);
+
+                    c._ir_IF_TRUE(ctx, if_continue);
+
+                    // Execute body
+                    switch (body_entry) {
+                        .quotation_body => |body| {
+                            for (0..sp.*) |i| {
+                                stack[i] = .{ .raw_at_slot = i };
+                            }
+                            const body_pre_sp = sp.*;
+                            try compileInstructions(state, body, stack, sp);
+                            if (sp.* != body_pre_sp) return IrCodegenError.StackShapeMismatch;
+                            flushToPhysicalStack(state, stack, sp.*);
+                        },
+                        .raw_at_slot => |s| {
+                            try emitIndirectQuotCall(state, stack, sp, s);
+                        },
+                        else => return IrCodegenError.NotCompilable,
+                    }
+
+                    for (0..sp.*) |i| {
+                        stack[i] = .{ .raw_at_slot = i };
+                    }
+
+                    const loop_end = c._ir_LOOP_END(ctx);
+                    c.ir_set_op2(ctx, loop_ref, loop_end);
+
+                    c._ir_IF_FALSE(ctx, if_continue);
+                    for (0..sp.*) |i| {
+                        stack[i] = .{ .raw_at_slot = i };
+                    }
+                } else if (std.mem.eql(u8, name, "until")) {
+                    if (sp.* < 2) return IrCodegenError.StackUnderflow;
+                    sp.* -= 2;
+                    const pred_entry = stack[sp.*];
+                    const body_entry = stack[sp.* + 1];
+
+                    // Flush user stack to physical memory before the loop
+                    flushToPhysicalStack(state, stack, sp.*);
+
+                    const pre_loop_sp_const = c.ir_const_addr(ctx, sp.*);
+                    const pre_loop_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, pre_loop_sp_const);
+                    c._ir_STORE(ctx, state.sp_ptr, pre_loop_sp);
+
+                    const entry_end = c._ir_END(ctx);
+                    const loop_ref = c._ir_LOOP_BEGIN(ctx, entry_end);
+
+                    // Execute predicate
+                    const pre_body_sp = sp.*;
+                    switch (pred_entry) {
+                        .quotation_body => |body| {
+                            for (0..sp.*) |i| {
+                                stack[i] = .{ .raw_at_slot = i };
+                            }
+                            try compileInstructions(state, body, stack, sp);
+                        },
+                        .raw_at_slot => |s| {
+                            try emitIndirectQuotCall(state, stack, sp, s);
+                            for (0..sp.*) |i| {
+                                stack[i] = .{ .raw_at_slot = i };
+                            }
+                        },
+                        else => return IrCodegenError.NotCompilable,
+                    }
+
+                    // Pred should push a boolean on top
+                    if (sp.* < pre_body_sp + 1) return IrCodegenError.StackShapeMismatch;
+                    sp.* -= 1;
+                    const cond_entry = stack[sp.*];
+                    if (sp.* != pre_body_sp) return IrCodegenError.StackShapeMismatch;
+
+                    // until = while with negated condition
+                    const truthy = try emitTruthiness(state, cond_entry, base_addr);
+                    const continue_cond = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), truthy, c.ir_const_bool(ctx, false));
+
+                    flushToPhysicalStack(state, stack, sp.*);
+
+                    const if_continue = c._ir_IF(ctx, continue_cond);
+
+                    c._ir_IF_TRUE(ctx, if_continue);
+
+                    // Execute body
+                    switch (body_entry) {
+                        .quotation_body => |body| {
+                            for (0..sp.*) |i| {
+                                stack[i] = .{ .raw_at_slot = i };
+                            }
+                            const body_pre_sp = sp.*;
+                            try compileInstructions(state, body, stack, sp);
+                            if (sp.* != body_pre_sp) return IrCodegenError.StackShapeMismatch;
+                            flushToPhysicalStack(state, stack, sp.*);
+                        },
+                        .raw_at_slot => |s| {
+                            try emitIndirectQuotCall(state, stack, sp, s);
+                        },
+                        else => return IrCodegenError.NotCompilable,
+                    }
+
+                    for (0..sp.*) |i| {
+                        stack[i] = .{ .raw_at_slot = i };
+                    }
+
+                    const loop_end = c._ir_LOOP_END(ctx);
+                    c.ir_set_op2(ctx, loop_ref, loop_end);
+
+                    c._ir_IF_FALSE(ctx, if_continue);
+                    for (0..sp.*) |i| {
+                        stack[i] = .{ .raw_at_slot = i };
+                    }
+                } else if (isBinaryOp(name)) {
+                    if (sp.* < 2) return IrCodegenError.StackUnderflow;
+                    sp.* -= 2;
+                    const a = try requireI64(stack[sp.*], state);
+                    const b = try requireI64(stack[sp.* + 1], state);
+
+                    if (std.mem.eql(u8, name, "+")) {
+                        stack[sp.*] = .{ .i64_ref = emitOverflowCheckedBinary(ctx, c.IR_ADD_OV, a, b, bail_status) };
+                        sp.* += 1;
+                    } else if (std.mem.eql(u8, name, "-")) {
+                        stack[sp.*] = .{ .i64_ref = emitOverflowCheckedBinary(ctx, c.IR_SUB_OV, a, b, bail_status) };
+                        sp.* += 1;
+                    } else if (std.mem.eql(u8, name, "*")) {
+                        stack[sp.*] = .{ .i64_ref = emitOverflowCheckedBinary(ctx, c.IR_MUL_OV, a, b, bail_status) };
+                        sp.* += 1;
+                    } else if (std.mem.eql(u8, name, "/") or std.mem.eql(u8, name, "div")) {
+                        stack[sp.*] = .{ .i64_ref = emitDivision(ctx, a, b, bail_status) };
+                        sp.* += 1;
+                    } else if (std.mem.eql(u8, name, "rem")) {
+                        stack[sp.*] = .{ .i64_ref = emitRemainder(ctx, a, b, bail_status) };
+                        sp.* += 1;
+                    } else if (std.mem.eql(u8, name, "%")) {
+                        stack[sp.*] = .{ .i64_ref = emitEuclideanMod(ctx, a, b, bail_status) };
+                        sp.* += 1;
+                    }
+                } else {
+                    return IrCodegenError.NotCompilable;
+                }
+            },
+        }
+    }
+}
+
+/// Merge two stack entries from the true and false branches of an if.
+/// After an ir MERGE of two branches, a PHI node selects which branch's
+/// value to use based on which path was actually taken at runtime.
+/// For raw_at_slot merging is limited to same-slot cases: if both branches
+/// wrote to the same physical slot, no copy is needed since the taken branch
+/// already placed its value there.
+fn mergeEntries(
+    ctx: *c.ir_ctx,
+    true_entry: StackEntry,
+    false_entry: StackEntry,
+    slot: usize,
+    base_addr: c.ir_ref,
+) IrCodegenError!StackEntry {
+    switch (true_entry) {
+        .i64_ref => |true_ref| switch (false_entry) {
+            .i64_ref => |false_ref| return .{ .i64_ref = c._ir_PHI_2(ctx, c.IR_I64, true_ref, false_ref) },
+            else => return IrCodegenError.NotCompilable,
+        },
+        .bool_ref => |true_ref| switch (false_entry) {
+            .bool_ref => |false_ref| return .{ .bool_ref = c._ir_PHI_2(ctx, c.IR_BOOL, true_ref, false_ref) },
+            else => return IrCodegenError.NotCompilable,
+        },
+        .raw_at_slot => |true_slot| switch (false_entry) {
+            .raw_at_slot => |false_slot| {
+                if (true_slot == slot and false_slot == slot) {
+                    return .{ .raw_at_slot = slot };
+                }
+                // Both wrote to physical slots but at different positions;
+                // the last write from the taken branch is at the correct
+                // location since only one branch executes. However, we
+                // can't statically know which, so copy to canonical slot.
+                _ = base_addr;
+                return IrCodegenError.NotCompilable;
+            },
+            else => return IrCodegenError.NotCompilable,
+        },
+        .quotation_body => return IrCodegenError.NotCompilable,
+    }
+}
+
+/// The compiled function signature: operates directly on the per-task stack.
+///
+///   items_ptr: base of the Value array
+///   sp:        pointer to current stack depth (read and written)
+///   capacity:  current array capacity for bounds checking
+///   returns:   0 = success, 1 = bail (stack unchanged)
+pub const CompiledFn = *const fn ([*]Value, *usize, usize) callconv(.c) i32;
+
 /// Compile a word's instruction sequence into native code via the ir JIT.
-/// The compiled function has the signature:
-///   int32_t fn(i64 arg0, [i64 arg1, ...] i64 *result) -> 0=success, 1=bail
-/// Only supports push_literal of fixnums and call_word of supported arithmetic ops.
+/// The compiled function operates directly on the per-task Value stack.
+/// Supports push_literal of any Value variant and call_word of supported
+/// arithmetic ops (arithmetic still requires fixnum operands at runtime).
 pub fn compileWord(
     instructions: []const Instruction,
     input_count: u8,
     output_count: u8,
 ) IrCodegenError!CompiledWord {
-    if (output_count != 1) return IrCodegenError.NotCompilable;
+    ValueLayout.ensureInit();
+
     if (input_count > 8) return IrCodegenError.NotCompilable;
 
-    // Validate compilability
+    // Validate compilability: only supported call_words are checked here.
+    // Any Value variant is accepted for push_literal.
     for (instructions) |instr| {
         switch (instr.op) {
-            .push_literal => |val| {
-                if (val != .fixnum) return IrCodegenError.NotCompilable;
-            },
+            .push_literal => {},
             .call_word => |name| {
-                if (!isSupportedOp(name)) return IrCodegenError.NotCompilable;
+                if (!isSupportedOp(name) and !isStackOp(name)) return IrCodegenError.NotCompilable;
             },
         }
     }
@@ -71,110 +1206,118 @@ pub fn compileWord(
 
     c._ir_START(&ctx);
 
-    // Parameters: input_count i64 params + 1 pointer param for result
-    var params: [8]c.ir_ref = undefined;
-    if (input_count > 0) params[0] = c._ir_PARAM(&ctx, c.IR_I64, "a", 1);
-    if (input_count > 1) params[1] = c._ir_PARAM(&ctx, c.IR_I64, "b", 2);
-    if (input_count > 2) params[2] = c._ir_PARAM(&ctx, c.IR_I64, "c", 3);
-    if (input_count > 3) params[3] = c._ir_PARAM(&ctx, c.IR_I64, "d", 4);
-    if (input_count > 4) params[4] = c._ir_PARAM(&ctx, c.IR_I64, "e", 5);
-    if (input_count > 5) params[5] = c._ir_PARAM(&ctx, c.IR_I64, "f", 6);
-    if (input_count > 6) params[6] = c._ir_PARAM(&ctx, c.IR_I64, "g", 7);
-    if (input_count > 7) params[7] = c._ir_PARAM(&ctx, c.IR_I64, "h", 8);
-    const result_ptr_param = c._ir_PARAM(&ctx, c.IR_ADDR, "result_ptr", @intCast(input_count + 1));
+    // Parameters: items_ptr, sp_ptr, capacity
+    const items_ptr = c._ir_PARAM(&ctx, c.IR_ADDR, "items_ptr", 1);
+    const sp_ptr = c._ir_PARAM(&ctx, c.IR_ADDR, "sp_ptr", 2);
+    const capacity_param = c._ir_PARAM(&ctx, c.IR_ADDR, "capacity", 3);
 
-    // Symbolic stack of ir refs
-    var stack: [64]c.ir_ref = undefined;
-    var sp: usize = 0;
-
-    // Push input params onto symbolic stack (first param is deepest)
-    for (0..input_count) |i| {
-        stack[sp] = params[i];
-        sp += 1;
-    }
-
-    // Constant for bail return
     const bail_status = c.ir_const_i32(&ctx, 1);
     const ok_status = c.ir_const_i32(&ctx, 0);
 
-    // Process each instruction
-    for (instructions) |instr| {
-        switch (instr.op) {
-            .push_literal => |val| {
-                stack[sp] = c.ir_const_i64(&ctx, val.fixnum);
-                sp += 1;
-            },
-            .call_word => |name| {
-                if (std.mem.eql(u8, name, "abs")) {
-                    // Unary: abs
-                    if (sp < 1) return IrCodegenError.StackUnderflow;
-                    sp -= 1;
-                    const a = stack[sp];
+    // Load current stack depth
+    const sp_val = c._ir_LOAD(&ctx, c.IR_ADDR, sp_ptr);
 
-                    // Check for minInt(i64): bail since abs(minInt) overflows
-                    const min_val = c.ir_const_i64(&ctx, std.math.minInt(i64));
-                    const is_min = c.ir_fold2(&ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), a, min_val);
-                    const if_min = c._ir_IF(&ctx, is_min);
-                    c._ir_IF_TRUE_cold(&ctx, if_min);
-                    c._ir_RETURN(&ctx, bail_status);
-                    c._ir_IF_FALSE(&ctx, if_min);
-
-                    // abs(a) = a >= 0 ? a : -a
-                    const zero = c.ir_const_i64(&ctx, 0);
-                    const is_neg = c.ir_fold2(&ctx, c.IR_OPT(c.IR_LT, c.IR_BOOL), a, zero);
-                    const neg_a = c.ir_fold1(&ctx, c.IR_OPT(c.IR_NEG, c.IR_I64), a);
-                    const if_neg = c._ir_IF(&ctx, is_neg);
-                    c._ir_IF_TRUE(&ctx, if_neg);
-                    const end_true = c._ir_END(&ctx);
-                    c._ir_IF_FALSE(&ctx, if_neg);
-                    const end_false = c._ir_END(&ctx);
-                    c._ir_MERGE_2(&ctx, end_true, end_false);
-                    const result = c._ir_PHI_2(&ctx, c.IR_I64, neg_a, a);
-                    stack[sp] = result;
-                    sp += 1;
-                } else {
-                    // Binary op
-                    if (sp < 2) return IrCodegenError.StackUnderflow;
-                    sp -= 2;
-                    const a = stack[sp];
-                    const b = stack[sp + 1];
-
-                    if (std.mem.eql(u8, name, "+")) {
-                        const result = emitOverflowCheckedBinary(&ctx, c.IR_ADD_OV, a, b, bail_status);
-                        stack[sp] = result;
-                        sp += 1;
-                    } else if (std.mem.eql(u8, name, "-")) {
-                        const result = emitOverflowCheckedBinary(&ctx, c.IR_SUB_OV, a, b, bail_status);
-                        stack[sp] = result;
-                        sp += 1;
-                    } else if (std.mem.eql(u8, name, "*")) {
-                        const result = emitOverflowCheckedBinary(&ctx, c.IR_MUL_OV, a, b, bail_status);
-                        stack[sp] = result;
-                        sp += 1;
-                    } else if (std.mem.eql(u8, name, "/") or std.mem.eql(u8, name, "div")) {
-                        const result = emitDivision(&ctx, a, b, bail_status);
-                        stack[sp] = result;
-                        sp += 1;
-                    } else if (std.mem.eql(u8, name, "rem")) {
-                        const result = emitRemainder(&ctx, a, b, bail_status);
-                        stack[sp] = result;
-                        sp += 1;
-                    } else if (std.mem.eql(u8, name, "%")) {
-                        const result = emitEuclideanMod(&ctx, a, b, bail_status);
-                        stack[sp] = result;
-                        sp += 1;
-                    }
-                }
-            },
-        }
+    // Check stack has enough values (sp >= input_count)
+    if (input_count > 0) {
+        const min_sp = c.ir_const_addr(&ctx, input_count);
+        const sp_too_small = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ULT, c.IR_BOOL), sp_val, min_sp);
+        const if_underflow = c._ir_IF(&ctx, sp_too_small);
+        c._ir_IF_TRUE_cold(&ctx, if_underflow);
+        c._ir_RETURN(&ctx, bail_status);
+        c._ir_IF_FALSE(&ctx, if_underflow);
     }
 
-    // Final stack should have exactly 1 value
-    if (sp != 1) return IrCodegenError.StackShapeMismatch;
+    // Layout constants
+    const value_size_const = c.ir_const_addr(&ctx, ValueLayout.value_size);
+    const tag_offset_const = c.ir_const_addr(&ctx, ValueLayout.tag_offset);
+    const payload_offset_const = c.ir_const_addr(&ctx, ValueLayout.payload_offset);
+    const fixnum_tag_const = emitTagConst(&ctx, .fixnum);
+    const boolean_tag_const = emitTagConst(&ctx, .boolean);
 
-    // Store result and return success
-    c._ir_STORE(&ctx, result_ptr_param, stack[0]);
-    c._ir_RETURN(&ctx, ok_status);
+    // Precompute the base address for output writes:
+    // base_addr = items_ptr + (sp_val - input_count) * value_size
+    const input_count_const = c.ir_const_addr(&ctx, input_count);
+    const base_idx = c.ir_fold2(&ctx, c.IR_OPT(c.IR_SUB, c.IR_ADDR), sp_val, input_count_const);
+    const base_byte_offset = c.ir_fold2(&ctx, c.IR_OPT(c.IR_MUL, c.IR_ADDR), base_idx, value_size_const);
+    const base_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), items_ptr, base_byte_offset);
+
+    // Initialize inputs as raw_at_slot entries. Tag checking and unboxing
+    // happen lazily at use sites (e.g., when arithmetic needs a fixnum).
+    var stack: [64]StackEntry = undefined;
+    var sp: usize = 0;
+    for (0..input_count) |_| {
+        stack[sp] = .{ .raw_at_slot = sp };
+        sp += 1;
+    }
+
+    var state = CompileState{
+        .ctx = &ctx,
+        .base_addr = base_addr,
+        .tag_offset_const = tag_offset_const,
+        .payload_offset_const = payload_offset_const,
+        .fixnum_tag_const = fixnum_tag_const,
+        .boolean_tag_const = boolean_tag_const,
+        .bail_status = bail_status,
+        .ok_status = ok_status,
+        .items_ptr = items_ptr,
+        .sp_ptr = sp_ptr,
+        .capacity_param = capacity_param,
+        .sp_val = sp_val,
+        .base_idx = base_idx,
+        .value_size_const = value_size_const,
+    };
+
+    try compileInstructions(&state, instructions, &stack, &sp);
+
+    if (state.dynamic_call_emitted) {
+        // The callee updated sp_ptr and the physical stack directly.
+        // Just return success.
+        c._ir_RETURN(&ctx, ok_status);
+    } else {
+        if (sp != output_count) return IrCodegenError.StackShapeMismatch;
+
+        // Finalize each symbolic stack entry into a physical Value on the stack.
+        //   i64_ref       -- box with fixnum tag and write to the output slot
+        //   bool_ref      -- box with boolean tag and write to the output slot
+        //   raw_at_slot   -- already a physical Value; copy only if the slot
+        //                    index differs from the output position
+        //   quotation_body -- should have been consumed by `if` or `call`;
+        //                     reaching here means an unconsumed quotation
+        for (0..sp) |i| {
+            switch (stack[i]) {
+                .i64_ref => |ref| {
+                    const slot_byte_offset = c.ir_const_addr(&ctx, i * ValueLayout.value_size);
+                    const dest_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+                    emitBoxPayload(&ctx, dest_addr, tag_offset_const, payload_offset_const, fixnum_tag_const, ref);
+                },
+                .bool_ref => |ref| {
+                    const slot_byte_offset = c.ir_const_addr(&ctx, i * ValueLayout.value_size);
+                    const dest_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+                    emitBoxPayload(&ctx, dest_addr, tag_offset_const, payload_offset_const, boolean_tag_const, ref);
+                },
+                .quotation_body => return IrCodegenError.NotCompilable,
+                .raw_at_slot => |s| {
+                    if (s != i) {
+                        emitCopySlot(&ctx, base_addr, s, i);
+                    }
+                },
+            }
+        }
+
+        // Update sp: new_sp = sp_val - input_count + output_count
+        if (input_count > output_count) {
+            const sp_delta = c.ir_const_addr(&ctx, input_count - output_count);
+            const new_sp = c.ir_fold2(&ctx, c.IR_OPT(c.IR_SUB, c.IR_ADDR), sp_val, sp_delta);
+            c._ir_STORE(&ctx, sp_ptr, new_sp);
+        } else if (input_count < output_count) {
+            const sp_delta = c.ir_const_addr(&ctx, output_count - input_count);
+            const new_sp = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), sp_val, sp_delta);
+            c._ir_STORE(&ctx, sp_ptr, new_sp);
+        }
+        // else input_count == output_count: sp unchanged
+
+        c._ir_RETURN(&ctx, ok_status);
+    }
 
     // JIT compile
     var size: usize = 0;
@@ -300,71 +1443,23 @@ const JitDispatchTable = @import("jit_dispatch.zig").JitDispatchTable;
 /// Result of attempting compiled execution.
 pub const ExecResult = enum { ok, bail };
 
-/// Execute a JIT-compiled word. Pops inputs from the 1z stack, calls the
-/// compiled function, and pushes the result. Returns .bail if any input is
-/// not a fixnum or the compiled function signals overflow/error, in which
-/// case the stack is restored so the interpreter can re-execute the word.
+/// Execute a JIT-compiled word. The compiled function operates directly on
+/// the per-task Value stack: it reads inputs, checks fixnum tags, performs
+/// arithmetic, writes the result, and adjusts the stack pointer. Returns
+/// .bail if the compiled function signals a type mismatch or overflow, in
+/// which case the stack is unchanged.
 pub fn executeCompiled(ctx: *Context, word_id: u32) ExecResult {
     const entry = ctx.jit_dispatch.get(word_id) orelse return .bail;
     const code_ptr = entry.code_ptr orelse return .bail;
-    const n_in = entry.input_count;
 
-    // Pop input_count values, type-check fixnum
-    var raw_inputs: [8]i64 = undefined;
-    var saved_values: [8]Value = undefined;
-    var i: usize = n_in;
-    while (i > 0) {
-        i -= 1;
-        const val = ctx.stack.pop() catch return .bail;
-        saved_values[i] = val;
-        if (val != .fixnum) {
-            // Re-push all popped values
-            var j: usize = i;
-            while (j < n_in) : (j += 1) {
-                ctx.stack.push(saved_values[j]) catch return .bail;
-            }
-            return .bail;
-        }
-        raw_inputs[i] = val.fixnum;
-    }
+    const func: CompiledFn = @ptrCast(@alignCast(code_ptr));
+    const status = func(
+        ctx.stack.items.items.ptr,
+        &ctx.stack.items.items.len,
+        ctx.stack.items.capacity,
+    );
 
-    var result: i64 = undefined;
-    const status: i32 = switch (n_in) {
-        1 => blk: {
-            const func: *const fn (i64, *i64) callconv(.c) i32 = @ptrCast(@alignCast(code_ptr));
-            break :blk func(raw_inputs[0], &result);
-        },
-        2 => blk: {
-            const func: *const fn (i64, i64, *i64) callconv(.c) i32 = @ptrCast(@alignCast(code_ptr));
-            break :blk func(raw_inputs[0], raw_inputs[1], &result);
-        },
-        3 => blk: {
-            const func: *const fn (i64, i64, i64, *i64) callconv(.c) i32 = @ptrCast(@alignCast(code_ptr));
-            break :blk func(raw_inputs[0], raw_inputs[1], raw_inputs[2], &result);
-        },
-        4 => blk: {
-            const func: *const fn (i64, i64, i64, i64, *i64) callconv(.c) i32 = @ptrCast(@alignCast(code_ptr));
-            break :blk func(raw_inputs[0], raw_inputs[1], raw_inputs[2], raw_inputs[3], &result);
-        },
-        else => {
-            // Re-push values for unsupported arity
-            for (0..n_in) |j| {
-                ctx.stack.push(saved_values[j]) catch return .bail;
-            }
-            return .bail;
-        },
-    };
-
-    if (status != 0) {
-        // Bail: re-push all values for interpreter fallback
-        for (0..n_in) |j| {
-            ctx.stack.push(saved_values[j]) catch return .bail;
-        }
-        return .bail;
-    }
-
-    ctx.stack.push(.{ .fixnum = result }) catch return .bail;
-    return .ok;
+    return if (status == 0) .ok else .bail;
 }
 
 // =============================================================================
@@ -387,16 +1482,37 @@ fn makeInstructions(comptime ops: anytype) [ops.len]Instruction {
     return instrs;
 }
 
+/// Helper to call a compiled function with a Value stack.
+/// Sets up a stack with the given fixnum values, calls the function, and
+/// returns the status code. On success, `result` is set to the top fixnum.
+fn callCompiled(func: CompiledFn, inputs: []const i64, result: *i64) i32 {
+    var values: [16]Value = undefined;
+    for (inputs, 0..) |v, i| {
+        values[i] = .{ .fixnum = v };
+    }
+    var sp: usize = inputs.len;
+    const status = func(&values, &sp, values.len);
+    if (status == 0 and sp > 0) {
+        result.* = values[sp - 1].fixnum;
+    }
+    return status;
+}
+
+/// Helper to call a compiled function with raw Value stack for non-fixnum tests.
+fn callCompiledValues(func: CompiledFn, values: []Value, sp: *usize) i32 {
+    return func(values.ptr, sp, values.len);
+}
+
 test "compile double: 2 *" {
     const instrs = makeInstructions(.{ @as(i64, 2), "*" });
     const result = try compileWord(&instrs, 1, 1);
     defer result.jit_buf.deinit();
 
-    const func: *const fn (i64, *i64) callconv(.c) i32 = @ptrCast(@alignCast(result.code_ptr));
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
     var out: i64 = undefined;
-    try testing.expectEqual(@as(i32, 0), func(5, &out));
+    try testing.expectEqual(@as(i32, 0), callCompiled(func, &.{5}, &out));
     try testing.expectEqual(@as(i64, 10), out);
-    try testing.expectEqual(@as(i32, 0), func(-3, &out));
+    try testing.expectEqual(@as(i32, 0), callCompiled(func, &.{-3}, &out));
     try testing.expectEqual(@as(i64, -6), out);
 }
 
@@ -405,9 +1521,9 @@ test "compile (a+3)*4" {
     const result = try compileWord(&instrs, 1, 1);
     defer result.jit_buf.deinit();
 
-    const func: *const fn (i64, *i64) callconv(.c) i32 = @ptrCast(@alignCast(result.code_ptr));
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
     var out: i64 = undefined;
-    try testing.expectEqual(@as(i32, 0), func(7, &out));
+    try testing.expectEqual(@as(i32, 0), callCompiled(func, &.{7}, &out));
     try testing.expectEqual(@as(i64, 40), out);
 }
 
@@ -416,9 +1532,9 @@ test "compile a+b with two inputs" {
     const result = try compileWord(&instrs, 2, 1);
     defer result.jit_buf.deinit();
 
-    const func: *const fn (i64, i64, *i64) callconv(.c) i32 = @ptrCast(@alignCast(result.code_ptr));
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
     var out: i64 = undefined;
-    try testing.expectEqual(@as(i32, 0), func(17, 25, &out));
+    try testing.expectEqual(@as(i32, 0), callCompiled(func, &.{ 17, 25 }, &out));
     try testing.expectEqual(@as(i64, 42), out);
 }
 
@@ -427,12 +1543,24 @@ test "overflow bails out" {
     const result = try compileWord(&instrs, 1, 1);
     defer result.jit_buf.deinit();
 
-    const func: *const fn (i64, *i64) callconv(.c) i32 = @ptrCast(@alignCast(result.code_ptr));
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
     var out: i64 = undefined;
-    try testing.expectEqual(@as(i32, 1), func(1, &out));
-    // No overflow for small values
-    try testing.expectEqual(@as(i32, 0), func(0, &out));
+    try testing.expectEqual(@as(i32, 1), callCompiled(func, &.{1}, &out));
+    try testing.expectEqual(@as(i32, 0), callCompiled(func, &.{0}, &out));
     try testing.expectEqual(std.math.maxInt(i64), out);
+}
+
+test "overflow preserves sp" {
+    const instrs = makeInstructions(.{ std.math.maxInt(i64), "+" });
+    const result = try compileWord(&instrs, 1, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values = [_]Value{.{ .fixnum = 1 }};
+    var sp: usize = 1;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 1), status);
+    try testing.expectEqual(@as(usize, 1), sp);
 }
 
 test "division by zero bails out" {
@@ -440,10 +1568,10 @@ test "division by zero bails out" {
     const result = try compileWord(&instrs, 2, 1);
     defer result.jit_buf.deinit();
 
-    const func: *const fn (i64, i64, *i64) callconv(.c) i32 = @ptrCast(@alignCast(result.code_ptr));
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
     var out: i64 = undefined;
-    try testing.expectEqual(@as(i32, 1), func(10, 0, &out));
-    try testing.expectEqual(@as(i32, 0), func(10, 2, &out));
+    try testing.expectEqual(@as(i32, 1), callCompiled(func, &.{ 10, 0 }, &out));
+    try testing.expectEqual(@as(i32, 0), callCompiled(func, &.{ 10, 2 }, &out));
     try testing.expectEqual(@as(i64, 5), out);
 }
 
@@ -452,16 +1580,179 @@ test "division minInt/-1 bails out" {
     const result = try compileWord(&instrs, 2, 1);
     defer result.jit_buf.deinit();
 
-    const func: *const fn (i64, i64, *i64) callconv(.c) i32 = @ptrCast(@alignCast(result.code_ptr));
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
     var out: i64 = undefined;
-    try testing.expectEqual(@as(i32, 1), func(std.math.minInt(i64), -1, &out));
+    try testing.expectEqual(@as(i32, 1), callCompiled(func, &.{ std.math.minInt(i64), -1 }, &out));
 }
 
-test "reject non-compilable: string literal" {
+test "bail on non-fixnum input" {
+    const instrs = makeInstructions(.{ @as(i64, 1), "+" });
+    const result = try compileWord(&instrs, 1, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values = [_]Value{.{ .string = "hello" }};
+    var sp: usize = 1;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 1), status);
+    try testing.expectEqual(@as(usize, 1), sp);
+}
+
+test "bail on stack underflow" {
+    const instrs = makeInstructions(.{"+"});
+    const result = try compileWord(&instrs, 2, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values = [_]Value{.{ .fixnum = 42 }};
+    var sp: usize = 1;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 1), status);
+    try testing.expectEqual(@as(usize, 1), sp);
+}
+
+test "compile string literal" {
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = .{ .string = "hello" } }, .line = 1 },
     };
-    try testing.expectError(IrCodegenError.NotCompilable, compileWord(&instrs, 0, 1));
+    const result = try compileWord(&instrs, 0, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    var sp: usize = 0;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 0), status);
+    try testing.expectEqual(@as(usize, 1), sp);
+    try testing.expect(values[0] == .string);
+    try testing.expect(std.mem.eql(u8, "hello", values[0].string));
+}
+
+test "compile float literal" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .float = 3.14 } }, .line = 1 },
+    };
+    const result = try compileWord(&instrs, 0, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    var sp: usize = 0;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 0), status);
+    try testing.expectEqual(@as(usize, 1), sp);
+    try testing.expect(values[0] == .float);
+    try testing.expectEqual(@as(f64, 3.14), values[0].float);
+}
+
+test "compile boolean literal" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .boolean = true } }, .line = 1 },
+    };
+    const result = try compileWord(&instrs, 0, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    var sp: usize = 0;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 0), status);
+    try testing.expectEqual(@as(usize, 1), sp);
+    try testing.expect(values[0] == .boolean);
+    try testing.expectEqual(true, values[0].boolean);
+}
+
+test "compile symbol literal" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .symbol = "foo" } }, .line = 1 },
+    };
+    const result = try compileWord(&instrs, 0, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    var sp: usize = 0;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 0), status);
+    try testing.expectEqual(@as(usize, 1), sp);
+    try testing.expect(values[0] == .symbol);
+    try testing.expect(std.mem.eql(u8, "foo", values[0].symbol));
+}
+
+test "compile unit literal" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .unit }, .line = 1 },
+    };
+    const result = try compileWord(&instrs, 0, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    var sp: usize = 0;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 0), status);
+    try testing.expectEqual(@as(usize, 1), sp);
+    try testing.expect(values[0] == .unit);
+}
+
+test "arithmetic on opaque operand bails at runtime" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .string = "hello" } }, .line = 1 },
+        .{ .op = .{ .call_word = "+" }, .line = 2 },
+    };
+    const result = try compileWord(&instrs, 1, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    values[0] = .{ .fixnum = 1 };
+    var sp: usize = 1;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 1), status);
+    try testing.expectEqual(@as(usize, 1), sp);
+}
+
+test "bail on float input to arithmetic" {
+    const instrs = makeInstructions(.{ @as(i64, 1), "+" });
+    const result = try compileWord(&instrs, 1, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values = [_]Value{.{ .float = 2.5 }};
+    var sp: usize = 1;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 1), status);
+    try testing.expectEqual(@as(usize, 1), sp);
+}
+
+test "bail on boolean input to arithmetic" {
+    const instrs = makeInstructions(.{ @as(i64, 1), "+" });
+    const result = try compileWord(&instrs, 1, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values = [_]Value{.{ .boolean = true }};
+    var sp: usize = 1;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 1), status);
+    try testing.expectEqual(@as(usize, 1), sp);
+}
+
+test "fixnum literal still works after refactor" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 42 } }, .line = 1 },
+    };
+    const result = try compileWord(&instrs, 0, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    var sp: usize = 0;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 0), status);
+    try testing.expectEqual(@as(usize, 1), sp);
+    try testing.expect(values[0] == .fixnum);
+    try testing.expectEqual(@as(i64, 42), values[0].fixnum);
 }
 
 test "reject non-compilable: unsupported word" {
@@ -471,9 +1762,19 @@ test "reject non-compilable: unsupported word" {
     try testing.expectError(IrCodegenError.NotCompilable, compileWord(&instrs, 1, 1));
 }
 
-test "reject output_count != 1" {
-    const instrs = makeInstructions(.{@as(i64, 1)});
-    try testing.expectError(IrCodegenError.NotCompilable, compileWord(&instrs, 0, 2));
+test "compile with output_count 2" {
+    const instrs = makeInstructions(.{ @as(i64, 10), @as(i64, 20) });
+    const result = try compileWord(&instrs, 0, 2);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    var sp: usize = 0;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 0), status);
+    try testing.expectEqual(@as(usize, 2), sp);
+    try testing.expectEqual(@as(i64, 10), values[0].fixnum);
+    try testing.expectEqual(@as(i64, 20), values[1].fixnum);
 }
 
 test "rem with div-by-zero guard" {
@@ -481,11 +1782,382 @@ test "rem with div-by-zero guard" {
     const result = try compileWord(&instrs, 2, 1);
     defer result.jit_buf.deinit();
 
-    const func: *const fn (i64, i64, *i64) callconv(.c) i32 = @ptrCast(@alignCast(result.code_ptr));
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
     var out: i64 = undefined;
-    try testing.expectEqual(@as(i32, 0), func(7, 3, &out));
+    try testing.expectEqual(@as(i32, 0), callCompiled(func, &.{ 7, 3 }, &out));
     try testing.expectEqual(@as(i64, 1), out);
-    try testing.expectEqual(@as(i32, 0), func(-7, 3, &out));
+    try testing.expectEqual(@as(i32, 0), callCompiled(func, &.{ -7, 3 }, &out));
     try testing.expectEqual(@as(i64, -1), out);
-    try testing.expectEqual(@as(i32, 1), func(7, 0, &out));
+    try testing.expectEqual(@as(i32, 1), callCompiled(func, &.{ 7, 0 }, &out));
+}
+
+test "compile dup on fixnum" {
+    const instrs = makeInstructions(.{"dup"});
+    const result = try compileWord(&instrs, 1, 2);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    values[0] = .{ .fixnum = 7 };
+    var sp: usize = 1;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 0), status);
+    try testing.expectEqual(@as(usize, 2), sp);
+    try testing.expectEqual(@as(i64, 7), values[0].fixnum);
+    try testing.expectEqual(@as(i64, 7), values[1].fixnum);
+}
+
+test "compile drop on fixnum" {
+    const instrs = makeInstructions(.{"drop"});
+    const result = try compileWord(&instrs, 2, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values = [_]Value{ .{ .fixnum = 10 }, .{ .fixnum = 20 } };
+    var sp: usize = 2;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 0), status);
+    try testing.expectEqual(@as(usize, 1), sp);
+    try testing.expectEqual(@as(i64, 10), values[0].fixnum);
+}
+
+test "compile swap on fixnums" {
+    const instrs = makeInstructions(.{"swap"});
+    const result = try compileWord(&instrs, 2, 2);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values = [_]Value{ .{ .fixnum = 10 }, .{ .fixnum = 20 } };
+    var sp: usize = 2;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 0), status);
+    try testing.expectEqual(@as(usize, 2), sp);
+    try testing.expectEqual(@as(i64, 20), values[0].fixnum);
+    try testing.expectEqual(@as(i64, 10), values[1].fixnum);
+}
+
+test "compile over on fixnums" {
+    const instrs = makeInstructions(.{"over"});
+    const result = try compileWord(&instrs, 2, 3);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    values[0] = .{ .fixnum = 10 };
+    values[1] = .{ .fixnum = 20 };
+    var sp: usize = 2;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 0), status);
+    try testing.expectEqual(@as(usize, 3), sp);
+    try testing.expectEqual(@as(i64, 10), values[0].fixnum);
+    try testing.expectEqual(@as(i64, 20), values[1].fixnum);
+    try testing.expectEqual(@as(i64, 10), values[2].fixnum);
+}
+
+test "compile dup * (square)" {
+    const instrs = makeInstructions(.{ "dup", "*" });
+    const result = try compileWord(&instrs, 1, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var out: i64 = undefined;
+    try testing.expectEqual(@as(i32, 0), callCompiled(func, &.{5}, &out));
+    try testing.expectEqual(@as(i64, 25), out);
+    try testing.expectEqual(@as(i32, 0), callCompiled(func, &.{-3}, &out));
+    try testing.expectEqual(@as(i64, 9), out);
+}
+
+test "compile swap - (reverse subtract)" {
+    const instrs = makeInstructions(.{ "swap", "-" });
+    const result = try compileWord(&instrs, 2, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var out: i64 = undefined;
+    try testing.expectEqual(@as(i32, 0), callCompiled(func, &.{ 3, 10 }, &out));
+    try testing.expectEqual(@as(i64, 7), out);
+}
+
+test "compile swap drop (nip)" {
+    const instrs = makeInstructions(.{ "swap", "drop" });
+    const result = try compileWord(&instrs, 2, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var out: i64 = undefined;
+    try testing.expectEqual(@as(i32, 0), callCompiled(func, &.{ 3, 10 }, &out));
+    try testing.expectEqual(@as(i64, 10), out);
+}
+
+test "compile non-fixnum literal dup" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .string = "hello" } }, .line = 1 },
+        .{ .op = .{ .call_word = "dup" }, .line = 2 },
+    };
+    const result = try compileWord(&instrs, 0, 2);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    var sp: usize = 0;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 0), status);
+    try testing.expectEqual(@as(usize, 2), sp);
+    try testing.expect(values[0] == .string);
+    try testing.expect(std.mem.eql(u8, "hello", values[0].string));
+    try testing.expect(values[1] == .string);
+    try testing.expect(std.mem.eql(u8, "hello", values[1].string));
+}
+
+test "compile non-fixnum literal swap" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .string = "aaa" } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .string = "bbb" } }, .line = 2 },
+        .{ .op = .{ .call_word = "swap" }, .line = 3 },
+    };
+    const result = try compileWord(&instrs, 0, 2);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    var sp: usize = 0;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 0), status);
+    try testing.expectEqual(@as(usize, 2), sp);
+    try testing.expect(values[0] == .string);
+    try testing.expect(std.mem.eql(u8, "bbb", values[0].string));
+    try testing.expect(values[1] == .string);
+    try testing.expect(std.mem.eql(u8, "aaa", values[1].string));
+}
+
+test "compile = comparison" {
+    const instrs = makeInstructions(.{"="});
+    const result = try compileWord(&instrs, 2, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    var sp: usize = 0;
+
+    values[0] = .{ .fixnum = 5 };
+    values[1] = .{ .fixnum = 5 };
+    sp = 2;
+    try testing.expectEqual(@as(i32, 0), callCompiledValues(func, &values, &sp));
+    try testing.expectEqual(@as(usize, 1), sp);
+    try testing.expect(values[0] == .boolean);
+    try testing.expectEqual(true, values[0].boolean);
+
+    values[0] = .{ .fixnum = 3 };
+    values[1] = .{ .fixnum = 5 };
+    sp = 2;
+    try testing.expectEqual(@as(i32, 0), callCompiledValues(func, &values, &sp));
+    try testing.expectEqual(@as(usize, 1), sp);
+    try testing.expect(values[0] == .boolean);
+    try testing.expectEqual(false, values[0].boolean);
+}
+
+test "compile < comparison" {
+    const instrs = makeInstructions(.{"<"});
+    const result = try compileWord(&instrs, 2, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    var sp: usize = 0;
+
+    values[0] = .{ .fixnum = 3 };
+    values[1] = .{ .fixnum = 5 };
+    sp = 2;
+    try testing.expectEqual(@as(i32, 0), callCompiledValues(func, &values, &sp));
+    try testing.expect(values[0] == .boolean);
+    try testing.expectEqual(true, values[0].boolean);
+
+    values[0] = .{ .fixnum = 5 };
+    values[1] = .{ .fixnum = 3 };
+    sp = 2;
+    try testing.expectEqual(@as(i32, 0), callCompiledValues(func, &values, &sp));
+    try testing.expect(values[0] == .boolean);
+    try testing.expectEqual(false, values[0].boolean);
+}
+
+test "compile > comparison" {
+    const instrs = makeInstructions(.{">"});
+    const result = try compileWord(&instrs, 2, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    var sp: usize = 0;
+
+    values[0] = .{ .fixnum = 5 };
+    values[1] = .{ .fixnum = 3 };
+    sp = 2;
+    try testing.expectEqual(@as(i32, 0), callCompiledValues(func, &values, &sp));
+    try testing.expect(values[0] == .boolean);
+    try testing.expectEqual(true, values[0].boolean);
+
+    values[0] = .{ .fixnum = 3 };
+    values[1] = .{ .fixnum = 5 };
+    sp = 2;
+    try testing.expectEqual(@as(i32, 0), callCompiledValues(func, &values, &sp));
+    try testing.expect(values[0] == .boolean);
+    try testing.expectEqual(false, values[0].boolean);
+}
+
+test "compile comparison on non-fixnum bails" {
+    const instrs = makeInstructions(.{"="});
+    const result = try compileWord(&instrs, 2, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values = [_]Value{ .{ .string = "hello" }, .{ .fixnum = 5 } };
+    var sp: usize = 2;
+    try testing.expectEqual(@as(i32, 1), callCompiledValues(func, &values, &sp));
+    try testing.expectEqual(@as(usize, 2), sp);
+}
+
+test "compile if with bool condition" {
+    const true_body = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 10 } }, .line = 1 },
+    };
+    const false_body = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 20 } }, .line = 1 },
+    };
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .boolean = true } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = true_body } } }, .line = 2 },
+        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
+        .{ .op = .{ .call_word = "if" }, .line = 4 },
+    };
+    const result = try compileWord(&instrs, 0, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    var sp: usize = 0;
+    try testing.expectEqual(@as(i32, 0), callCompiledValues(func, &values, &sp));
+    try testing.expectEqual(@as(usize, 1), sp);
+    try testing.expect(values[0] == .fixnum);
+    try testing.expectEqual(@as(i64, 10), values[0].fixnum);
+}
+
+test "compile if with false condition" {
+    const true_body = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 10 } }, .line = 1 },
+    };
+    const false_body = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 20 } }, .line = 1 },
+    };
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .boolean = false } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = true_body } } }, .line = 2 },
+        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
+        .{ .op = .{ .call_word = "if" }, .line = 4 },
+    };
+    const result = try compileWord(&instrs, 0, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    var sp: usize = 0;
+    try testing.expectEqual(@as(i32, 0), callCompiledValues(func, &values, &sp));
+    try testing.expectEqual(@as(usize, 1), sp);
+    try testing.expect(values[0] == .fixnum);
+    try testing.expectEqual(@as(i64, 20), values[0].fixnum);
+}
+
+test "compile comparison + if" {
+    const true_body = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 10 } }, .line = 1 },
+    };
+    const false_body = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 20 } }, .line = 1 },
+    };
+    const instrs = [_]Instruction{
+        .{ .op = .{ .call_word = ">" }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = true_body } } }, .line = 2 },
+        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
+        .{ .op = .{ .call_word = "if" }, .line = 4 },
+    };
+    const result = try compileWord(&instrs, 2, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    var sp: usize = 0;
+
+    values[0] = .{ .fixnum = 5 };
+    values[1] = .{ .fixnum = 3 };
+    sp = 2;
+    try testing.expectEqual(@as(i32, 0), callCompiledValues(func, &values, &sp));
+    try testing.expectEqual(@as(usize, 1), sp);
+    try testing.expectEqual(@as(i64, 10), values[0].fixnum);
+
+    values[0] = .{ .fixnum = 3 };
+    values[1] = .{ .fixnum = 5 };
+    sp = 2;
+    try testing.expectEqual(@as(i32, 0), callCompiledValues(func, &values, &sp));
+    try testing.expectEqual(@as(usize, 1), sp);
+    try testing.expectEqual(@as(i64, 20), values[0].fixnum);
+}
+
+test "compile if with arithmetic in branches" {
+    const true_body = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 5 } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .fixnum = 3 } }, .line = 2 },
+        .{ .op = .{ .call_word = "+" }, .line = 3 },
+    };
+    const false_body = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 5 } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .fixnum = 3 } }, .line = 2 },
+        .{ .op = .{ .call_word = "-" }, .line = 3 },
+    };
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .boolean = true } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = true_body } } }, .line = 2 },
+        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
+        .{ .op = .{ .call_word = "if" }, .line = 4 },
+    };
+    const result = try compileWord(&instrs, 0, 1);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    var sp: usize = 0;
+    try testing.expectEqual(@as(i32, 0), callCompiledValues(func, &values, &sp));
+    try testing.expectEqual(@as(usize, 1), sp);
+    try testing.expectEqual(@as(i64, 8), values[0].fixnum);
+}
+
+test "compile if with stack shape mismatch fails" {
+    const true_body = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 10 } }, .line = 1 },
+    };
+    const false_body = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 20 } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .fixnum = 30 } }, .line = 2 },
+    };
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .boolean = true } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = true_body } } }, .line = 2 },
+        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
+        .{ .op = .{ .call_word = "if" }, .line = 4 },
+    };
+    try testing.expectError(IrCodegenError.StackShapeMismatch, compileWord(&instrs, 0, 1));
+}
+
+test "compile if with non-compilable body fails" {
+    const true_body = &[_]Instruction{
+        .{ .op = .{ .call_word = "print" }, .line = 1 },
+    };
+    const false_body = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 20 } }, .line = 1 },
+    };
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .boolean = true } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = true_body } } }, .line = 2 },
+        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
+        .{ .op = .{ .call_word = "if" }, .line = 4 },
+    };
+    try testing.expectError(IrCodegenError.NotCompilable, compileWord(&instrs, 0, 1));
 }
