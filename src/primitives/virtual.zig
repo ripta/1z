@@ -9,6 +9,9 @@ const StructInstance = value_mod.StructInstance;
 const Marker = value_mod.Marker;
 const MutableMap = value_mod.MutableMap;
 
+const BigIntManaged = value_mod.BigIntManaged;
+const Allocator = std.mem.Allocator;
+
 const helpers = @import("helpers.zig");
 const markers_mod = @import("markers.zig");
 const dispatch_mod = @import("../dispatch.zig");
@@ -23,6 +26,7 @@ const WordDefinition = dictionary_mod.WordDefinition;
 
 pub const primitives = [_]Primitive{
     .{ .name = "define-virtual", .stack_effect = "name: descriptor markers --", .doc = "Define a virtual type and its accessor words.", .func = nativeDefineVirtual },
+    .{ .name = "define-parameterized-type", .stack_effect = "name: base-type element-type --", .doc = "Define a parameterized virtual type with element validation.", .func = nativeDefineParameterizedType },
 };
 
 pub const registry_entries = [_]RegistryEntry{
@@ -33,6 +37,13 @@ pub const registry_entries = [_]RegistryEntry{
     .{ .name = "virtual-struct-unwrap", .func = virtualStructUnwrapHelper, .polymorphic = true },
     .{ .name = "virtual-struct-to-hash", .func = virtualStructToHashHelper, .stack_effect = "tagged vtype-ptr -- hash" },
     .{ .name = "virtual-struct-hash-wrap", .func = virtualStructHashWrapHelper, .stack_effect = "hash vtype-ptr -- tagged" },
+    .{ .name = "virtual-parameterized-wrap", .func = virtualParameterizedWrapHelper, .stack_effect = "value vtype-ptr -- tagged" },
+    .{ .name = "typed-validate-and-promote", .func = typedValidateAndPromote, .stack_effect = "value vtype-ptr -- promoted-value" },
+    .{ .name = "typed-validate-seq-elements", .func = typedValidateSeqElements, .stack_effect = "seq vtype-ptr -- seq" },
+    .{ .name = "typed-nth-mut-dispatch", .func = typedNthMutDispatch, .stack_effect = "typed-vec n elem vtype-ptr -- typed-vec" },
+    .{ .name = "typed-at-set-mut-dispatch", .func = typedAtSetMutDispatch, .stack_effect = "typed-mmap key value vtype-ptr -- typed-mmap" },
+    .{ .name = "typed-at-remove-mut-dispatch", .func = typedAtRemoveMutDispatch, .stack_effect = "typed-mmap key vtype-ptr -- typed-mmap" },
+    .{ .name = "typed-freeze-dispatch", .func = typedFreezeDispatch, .stack_effect = "typed-vec vtype-ptr -- typed-array" },
 };
 
 /// define-virtual ( name: descriptor markers -- ) - Define a virtual type and its accessor words
@@ -627,6 +638,646 @@ pub fn defineVirtualToHash(ctx: *Context, name: []const u8, vtype: *const Virtua
         .provenance = vtypeProvenance(vtype, "to-hash"),
         .action = .{ .compound = instrs },
     });
+}
+
+/// Attempt numeric tower promotion of a single element to the expected type.
+/// Returns the promoted value, or null if promotion is not possible.
+fn tryPromoteElement(alloc: Allocator, elem: Value, expected: []const u8) ?Value {
+    if (std.mem.eql(u8, expected, "float")) {
+        return switch (elem) {
+            .fixnum => |i| .{ .float = @floatFromInt(i) },
+            .bignum => |b| .{ .float = blk: {
+                const str = b.toConst().toStringAlloc(alloc, 10, .lower) catch break :blk std.math.nan(f64);
+                break :blk std.fmt.parseFloat(f64, str) catch std.math.nan(f64);
+            } },
+            else => null,
+        };
+    }
+    if (std.mem.eql(u8, expected, "bignum")) {
+        return switch (elem) {
+            .fixnum => |i| .{ .bignum = BigIntManaged.initSet(alloc, i) catch return null },
+            else => null,
+        };
+    }
+    return null;
+}
+
+/// Validate a single value against a parameterized type's element type,
+/// with numeric tower promotion. ( value vtype-ptr -- promoted-value )
+fn typedValidateAndPromote(ctx: *Context) anyerror!void {
+    const alloc = ctx.quotationAllocator();
+
+    const ptr_val = try helpers.popFixnum(ctx);
+    const vt: *const VirtualType = @ptrFromInt(@as(usize, @intCast(ptr_val)));
+
+    const val = try ctx.stack.pop();
+
+    const params = vt.type_params orelse {
+        try ctx.stack.push(val);
+        return;
+    };
+    if (params.len == 0) {
+        try ctx.stack.push(val);
+        return;
+    }
+
+    const expected = params[0].name;
+    const actual = dispatch_mod.dispatchTypeName(val);
+    if (std.mem.eql(u8, actual, expected)) {
+        try ctx.stack.push(val);
+        return;
+    }
+
+    if (tryPromoteElement(alloc, val, expected)) |promoted| {
+        try ctx.stack.push(promoted);
+        return;
+    }
+
+    helpers.setErrorContext(ctx, "{s} element has type {s}, expected {s}", .{ vt.name, actual, expected });
+    return error.TypeMismatch;
+}
+
+/// Validate all elements of a sequence against a parameterized type's
+/// element type, with numeric tower promotion. ( seq vtype-ptr -- seq )
+fn typedValidateSeqElements(ctx: *Context) anyerror!void {
+    const alloc = ctx.quotationAllocator();
+
+    const ptr_val = try helpers.popFixnum(ctx);
+    const vt: *const VirtualType = @ptrFromInt(@as(usize, @intCast(ptr_val)));
+
+    const seq = try ctx.stack.pop();
+
+    const params = vt.type_params orelse {
+        try ctx.stack.push(seq);
+        return;
+    };
+    if (params.len == 0) {
+        try ctx.stack.push(seq);
+        return;
+    }
+
+    const expected = params[0].name;
+    const items: []const Value = switch (seq) {
+        .array => |arr| arr,
+        .vector => |v| v.items,
+        else => {
+            try ctx.stack.push(seq);
+            return;
+        },
+    };
+
+    var promoted_items: ?std.ArrayListUnmanaged(Value) = null;
+    for (items, 0..) |elem, i| {
+        const actual = dispatch_mod.dispatchTypeName(elem);
+        if (!std.mem.eql(u8, actual, expected)) {
+            if (tryPromoteElement(alloc, elem, expected)) |promoted| {
+                if (promoted_items == null) {
+                    promoted_items = std.ArrayListUnmanaged(Value){};
+                    promoted_items.?.ensureTotalCapacity(alloc, items.len) catch return error.OutOfMemory;
+                    promoted_items.?.appendSlice(alloc, items[0..i]) catch return error.OutOfMemory;
+                }
+                promoted_items.?.append(alloc, promoted) catch return error.OutOfMemory;
+            } else {
+                helpers.setErrorContext(ctx, "{s} element at index {d} has type {s}, expected {s}", .{ vt.name, i, actual, expected });
+                return error.TypeMismatch;
+            }
+        } else if (promoted_items) |*pi| {
+            pi.append(alloc, elem) catch return error.OutOfMemory;
+        }
+    }
+
+    if (promoted_items) |pi| {
+        switch (seq) {
+            .array => try ctx.stack.push(.{ .array = pi.items }),
+            .vector => |v| {
+                v.items = pi.items;
+                try ctx.stack.push(.{ .vector = v });
+            },
+            else => try ctx.stack.push(seq),
+        }
+    } else {
+        try ctx.stack.push(seq);
+    }
+}
+
+/// Native dispatch helper for #nth! on typed vectors.
+/// Stack: typed-vec n elem vtype-ptr -- typed-vec
+///
+/// Validates and promotes elem, unwraps the typed vector, delegates to
+/// the raw #nth!, then rewraps.
+fn typedNthMutDispatch(ctx: *Context) anyerror!void {
+    const alloc = ctx.quotationAllocator();
+
+    const ptr_val = try helpers.popFixnum(ctx);
+    const vt: *const VirtualType = @ptrFromInt(@as(usize, @intCast(ptr_val)));
+
+    var elem = try ctx.stack.pop();
+    const n = try ctx.stack.pop();
+    const typed_vec = try ctx.stack.pop();
+
+    // Validate and promote element
+    if (vt.type_params) |params| {
+        if (params.len > 0) {
+            const expected = params[0].name;
+            const actual = dispatch_mod.dispatchTypeName(elem);
+            if (!std.mem.eql(u8, actual, expected)) {
+                if (tryPromoteElement(alloc, elem, expected)) |promoted| {
+                    elem = promoted;
+                } else {
+                    helpers.setErrorContext(ctx, "{s} element has type {s}, expected {s}", .{ vt.name, actual, expected });
+                    return error.TypeMismatch;
+                }
+            }
+        }
+    }
+
+    // Unwrap tagged vec to raw vec, push raw-vec n elem for #nth!
+    try ctx.stack.push(typed_vec.tagged.inner.*);
+    try ctx.stack.push(n);
+    try ctx.stack.push(elem);
+
+    // Delegate to the raw #nth!
+    const nth_mut_word = ctx.lookupWord("#nth!") orelse return error.WordNotFound;
+    switch (nth_mut_word.action) {
+        .native => |func| try func(ctx),
+        .compound => |instrs| try ctx.executeQuotation(.{ .instructions = instrs }),
+    }
+
+    // Rewrap: pop raw vec, wrap as tagged, push
+    const result_vec = try ctx.stack.pop();
+    const inner = try alloc.create(Value);
+    inner.* = result_vec;
+    try ctx.stack.push(.{ .tagged = .{ .tag = vt, .inner = inner } });
+}
+
+/// Native dispatch helper for @set! on typed mutable maps.
+/// Validates+promotes the value, unwraps the typed mmap, delegates to base @set!, rewraps.
+fn typedAtSetMutDispatch(ctx: *Context) anyerror!void {
+    const alloc = ctx.quotationAllocator();
+
+    const ptr_val = try helpers.popFixnum(ctx);
+    const vt: *const VirtualType = @ptrFromInt(@as(usize, @intCast(ptr_val)));
+
+    var new_value = try ctx.stack.pop();
+    const key = try ctx.stack.pop();
+    const typed_mmap = try ctx.stack.pop();
+
+    // Validate and promote value
+    if (vt.type_params) |params| {
+        if (params.len > 0) {
+            const expected = params[0].name;
+            const actual = dispatch_mod.dispatchTypeName(new_value);
+            if (!std.mem.eql(u8, actual, expected)) {
+                if (tryPromoteElement(alloc, new_value, expected)) |promoted| {
+                    new_value = promoted;
+                } else {
+                    helpers.setErrorContext(ctx, "{s} element has type {s}, expected {s}", .{ vt.name, actual, expected });
+                    return error.TypeMismatch;
+                }
+            }
+        }
+    }
+
+    // Unwrap typed mmap to raw mmap, push raw-mmap key value for @set!
+    try ctx.stack.push(typed_mmap.tagged.inner.*);
+    try ctx.stack.push(key);
+    try ctx.stack.push(new_value);
+
+    // Delegate to the raw @set!
+    const at_set_word = ctx.lookupWord("@set!") orelse return error.WordNotFound;
+    switch (at_set_word.action) {
+        .native => |func| try func(ctx),
+        .compound => |instrs| try ctx.executeQuotation(.{ .instructions = instrs }),
+    }
+
+    // Rewrap: pop raw mmap, wrap as tagged, push
+    const result_mmap = try ctx.stack.pop();
+    const inner = try alloc.create(Value);
+    inner.* = result_mmap;
+    try ctx.stack.push(.{ .tagged = .{ .tag = vt, .inner = inner } });
+}
+
+/// Native dispatch helper for @remove! on typed mutable maps.
+/// Unwraps the typed mmap, delegates to base @remove!, rewraps.
+fn typedAtRemoveMutDispatch(ctx: *Context) anyerror!void {
+    const alloc = ctx.quotationAllocator();
+
+    const ptr_val = try helpers.popFixnum(ctx);
+    const vt: *const VirtualType = @ptrFromInt(@as(usize, @intCast(ptr_val)));
+
+    const key = try ctx.stack.pop();
+    const typed_mmap = try ctx.stack.pop();
+
+    // Unwrap typed mmap to raw mmap, push raw-mmap key for @remove!
+    try ctx.stack.push(typed_mmap.tagged.inner.*);
+    try ctx.stack.push(key);
+
+    // Delegate to the raw @remove!
+    const at_remove_word = ctx.lookupWord("@remove!") orelse return error.WordNotFound;
+    switch (at_remove_word.action) {
+        .native => |func| try func(ctx),
+        .compound => |instrs| try ctx.executeQuotation(.{ .instructions = instrs }),
+    }
+
+    // Rewrap: pop raw mmap, wrap as tagged, push
+    const result_mmap = try ctx.stack.pop();
+    const inner = try alloc.create(Value);
+    inner.* = result_mmap;
+    try ctx.stack.push(.{ .tagged = .{ .tag = vt, .inner = inner } });
+}
+
+/// Native dispatch helper for freeze on typed vectors.
+/// Unwraps the typed vector, dupes items to create a raw array, then wraps
+/// as the corresponding typed array.
+fn typedFreezeDispatch(ctx: *Context) anyerror!void {
+    const alloc = ctx.quotationAllocator();
+
+    const ptr_val = try helpers.popFixnum(ctx);
+    const vt: *const VirtualType = @ptrFromInt(@as(usize, @intCast(ptr_val)));
+
+    const typed_vec = try ctx.stack.pop();
+
+    // Unwrap tagged vec to raw vec
+    const raw_vec = typed_vec.tagged.inner.*;
+    const vec = switch (raw_vec) {
+        .vector => |v| v,
+        else => {
+            helpers.setErrorContext(ctx, "freeze expected vector inside {s}, got {s}", .{ vt.name, helpers.valueTypeName(raw_vec) });
+            return error.TypeMismatch;
+        },
+    };
+
+    // Dupe items to create raw array
+    const items = try alloc.dupe(Value, vec.items);
+
+    // Construct target type name: "array(" ++ elem_type ++ ")"
+    const params = vt.type_params orelse {
+        helpers.setErrorContext(ctx, "freeze: {s} has no type parameters", .{vt.name});
+        return error.TypeMismatch;
+    };
+    const elem_type_name = params[0].name;
+    const target_wrap_name = try std.fmt.allocPrint(alloc, ">array({s})", .{elem_type_name});
+
+    const wrap_word = ctx.lookupWord(target_wrap_name) orelse {
+        helpers.setErrorContext(ctx, "freeze: no typed array defined for element type {s} (need to define array({s}))", .{ elem_type_name, elem_type_name });
+        return error.WordNotFound;
+    };
+
+    // Push raw array and execute the wrap word
+    try ctx.stack.push(.{ .array = items });
+    switch (wrap_word.action) {
+        .native => |func| try func(ctx),
+        .compound => |instrs| try ctx.executeQuotation(.{ .instructions = instrs }),
+    }
+}
+
+/// Trampoline helper ( value vtype-ptr -- tagged )
+///
+/// Like virtualWrapHelper but additionally validates that array elements
+/// match the parameterized type's type_params[0].
+fn virtualParameterizedWrapHelper(ctx: *Context) anyerror!void {
+    const alloc = ctx.quotationAllocator();
+
+    const ptr_val = try helpers.popFixnum(ctx);
+    const vt: *const VirtualType = @ptrFromInt(@as(usize, @intCast(ptr_val)));
+
+    var val = try ctx.stack.pop();
+
+    const actual_type: []const u8 = switch (val) {
+        .struct_instance => |si| si.struct_type.name,
+        .bignum => if (std.mem.eql(u8, vt.inner_type, "fixnum")) "fixnum" else "bignum",
+        else => helpers.valueTypeName(val),
+    };
+    if (!std.mem.eql(u8, actual_type, vt.inner_type)) {
+        helpers.setErrorContext(ctx, ">{s} expects {s}, got {s}", .{ vt.name, vt.inner_type, actual_type });
+        return error.TypeMismatch;
+    }
+
+    if (vt.type_params) |params| {
+        if (params.len > 0) {
+            const expected_elem_type = params[0].name;
+            switch (val) {
+                .array => |arr| {
+                    var promoted_arr: ?[]Value = null;
+                    for (arr, 0..) |elem, i| {
+                        const elem_type = dispatch_mod.dispatchTypeName(elem);
+                        if (!std.mem.eql(u8, elem_type, expected_elem_type)) {
+                            if (tryPromoteElement(alloc, elem, expected_elem_type)) |promoted| {
+                                if (promoted_arr == null) {
+                                    promoted_arr = try alloc.alloc(Value, arr.len);
+                                    @memcpy(promoted_arr.?[0..i], arr[0..i]);
+                                }
+                                promoted_arr.?[i] = promoted;
+                            } else {
+                                helpers.setErrorContext(ctx, ">{s} element at index {d} has type {s}, expected {s}", .{ vt.name, i, elem_type, expected_elem_type });
+                                return error.TypeMismatch;
+                            }
+                        } else if (promoted_arr) |pa| {
+                            pa[i] = elem;
+                        }
+                    }
+                    if (promoted_arr) |pa| {
+                        val = .{ .array = pa };
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    const inner = try alloc.create(Value);
+    inner.* = val;
+
+    try ctx.stack.push(.{ .tagged = .{ .tag = vt, .inner = inner } });
+}
+
+/// >NAME: ( value -- tagged ) - validating wrap for parameterized types
+pub fn defineParameterizedWrap(ctx: *Context, name: []const u8, vtype: *const VirtualType, markers: []const *Marker) !void {
+    const alloc = ctx.quotationAllocator();
+
+    const instrs = try alloc.alloc(Instruction, 2);
+    instrs[0] = .{ .op = .{ .push_literal = .{ .fixnum = @intCast(@intFromPtr(vtype)) } }, .line = 0 };
+    instrs[1] = .{ .op = .{ .call_word = "native.virtual-parameterized-wrap" }, .line = 0 };
+
+    const effect_str = try std.fmt.allocPrint(alloc, "value -- {s}", .{vtype.name});
+    try ctx.defineWord(name, .{
+        .name = name,
+        .stack_effect = try helpers.makeSimpleEffect(alloc, effect_str),
+        .markers = markers,
+        .provenance = vtypeProvenance(vtype, "wrap"),
+        .action = .{ .compound = instrs },
+    });
+}
+
+/// define-parameterized-type ( name: base-type element-type -- )
+///
+/// Defines a parameterized virtual type. The >name word validates that all
+/// elements of the inner value match the element type. The make-name word
+/// skips element validation.
+fn nativeDefineParameterizedType(ctx: *Context) anyerror!void {
+    const alloc = ctx.quotationAllocator();
+
+    const elem_type_val = try ctx.stack.pop();
+    const elem_tv = switch (elem_type_val) {
+        .type_val => |tv| tv,
+        else => {
+            helpers.setTypeMismatchError(ctx, "type", elem_type_val);
+            return error.TypeMismatch;
+        },
+    };
+
+    const base_type_val = try ctx.stack.pop();
+    const base_tv = switch (base_type_val) {
+        .type_val => |tv| tv,
+        else => {
+            helpers.setTypeMismatchError(ctx, "type", base_type_val);
+            return error.TypeMismatch;
+        },
+    };
+
+    const name_val = try ctx.stack.pop();
+    const name = switch (name_val) {
+        .symbol => |s| s,
+        else => {
+            helpers.setTypeMismatchError(ctx, "symbol", name_val);
+            return error.TypeMismatch;
+        },
+    };
+
+    const type_params = try alloc.alloc(*const value_mod.TypeValue, 1);
+    type_params[0] = elem_tv;
+
+    const vtype = try alloc.create(VirtualType);
+    vtype.* = .{
+        .name = name,
+        .inner_type = base_tv.name,
+        .base_type = base_tv,
+        .type_params = type_params,
+    };
+
+    const tv = try alloc.create(value_mod.TypeValue);
+    tv.* = .{ .name = name, .descriptor = null };
+    vtype.type_val = tv;
+
+    // NAME: ( -- type ) - parse-time const pushing TypeValue
+    const type_markers = try alloc.alloc(*Marker, 3);
+    type_markers[0] = @constCast(&markers_mod.parse_time_marker);
+    type_markers[1] = @constCast(&markers_mod.const_marker);
+    type_markers[2] = @constCast(&markers_mod.typed_marker);
+
+    const type_instrs = try alloc.alloc(Instruction, 1);
+    type_instrs[0] = .{ .op = .{ .push_literal = .{ .type_val = tv } }, .line = 0 };
+
+    try ctx.defineWord(name, .{
+        .name = name,
+        .parse_time = true,
+        .stack_effect = try helpers.makeSimpleEffect(alloc, "-- type"),
+        .markers = type_markers,
+        .provenance = .{ .generator = "virtual", .parent = name, .role = "type" },
+        .action = .{ .compound = type_instrs },
+    });
+
+    // >NAME: ( value -- tagged ) - validating wrap with element checking
+    const wrap_name = try std.fmt.allocPrint(alloc, ">{s}", .{name});
+    try defineParameterizedWrap(ctx, wrap_name, vtype, &.{});
+
+    // make-NAME: ( value -- tagged ) - raw wrap, no element validation
+    const make_name = try std.fmt.allocPrint(alloc, "make-{s}", .{name});
+    try defineWrap(ctx, make_name, vtype, &.{});
+
+    // unmake-NAME: ( tagged -- value ) - unwrap
+    const unmake_name = try std.fmt.allocPrint(alloc, "unmake-{s}", .{name});
+    try defineUnwrap(ctx, unmake_name, vtype, &.{});
+
+    // NAME?: ( value -- bool ) - predicate
+    const pred_name = try std.fmt.allocPrint(alloc, "{s}?", .{name});
+    try definePredicate(ctx, pred_name, vtype, &.{});
+
+    // Register type descriptor
+    const desc_map = try alloc.create(MutableMap);
+    desc_map.* = MutableMap{};
+    try desc_map.put(alloc, "inner-type", .{ .type_val = base_tv });
+    try desc_map.put(alloc, "element-type", .{ .type_val = elem_tv });
+
+    var generated_words = std.ArrayListUnmanaged(Value){};
+    try generated_words.append(alloc, .{ .string = name });
+    try generated_words.append(alloc, .{ .string = wrap_name });
+    try generated_words.append(alloc, .{ .string = make_name });
+    try generated_words.append(alloc, .{ .string = unmake_name });
+    try generated_words.append(alloc, .{ .string = pred_name });
+
+    // Register vector mutation dispatch entries when base type is vector
+    if (std.mem.eql(u8, base_tv.name, "vector")) {
+        try registerVectorMutationDispatches(ctx, alloc, name, vtype, &generated_words);
+    }
+
+    if (std.mem.eql(u8, base_tv.name, "mutable-map")) {
+        try registerMutableMapMutationDispatches(ctx, alloc, name, vtype, &generated_words);
+    }
+
+    const gw_slice = try generated_words.toOwnedSlice(alloc);
+    try desc_map.put(alloc, "generated-words", .{ .array = gw_slice });
+
+    const frozen_desc: *value_mod.HashTable = @ptrCast(desc_map);
+    try ctx.type_descriptors.put(ctx.allocator, name, frozen_desc);
+    vtype.type_val.?.descriptor = frozen_desc;
+}
+
+/// Register dispatch entries for vector mutation ops on a parameterized vector type.
+/// Each entry validates/promotes elements before delegating to the base vector op.
+fn registerVectorMutationDispatches(
+    ctx: *Context,
+    alloc: Allocator,
+    type_name: []const u8,
+    vtype: *const VirtualType,
+    generated_words: *std.ArrayListUnmanaged(Value),
+) !void {
+    const vtype_ptr: Value = .{ .fixnum = @intCast(@intFromPtr(vtype)) };
+
+    // Element-adding ops: #push!, #unshift!
+    // Stack: typed-vec elem
+    // Body: validate+promote elem, swap, unwrap vec, swap, base-op, rewrap
+    const adding_ops = [_][]const u8{ "#push!", "#unshift!" };
+    for (adding_ops) |op_name| {
+        const instrs = try alloc.alloc(Instruction, 9);
+        instrs[0] = .{ .op = .{ .push_literal = vtype_ptr }, .line = 0 };
+        instrs[1] = .{ .op = .{ .call_word = "native.typed-validate-and-promote" }, .line = 0 };
+        instrs[2] = .{ .op = .{ .call_word = "swap" }, .line = 0 };
+        instrs[3] = .{ .op = .{ .push_literal = vtype_ptr }, .line = 0 };
+        instrs[4] = .{ .op = .{ .call_word = "native.virtual-unwrap" }, .line = 0 };
+        instrs[5] = .{ .op = .{ .call_word = "swap" }, .line = 0 };
+        instrs[6] = .{ .op = .{ .call_word = op_name }, .line = 0 };
+        instrs[7] = .{ .op = .{ .push_literal = vtype_ptr }, .line = 0 };
+        instrs[8] = .{ .op = .{ .call_word = "native.virtual-wrap" }, .line = 0 };
+
+        try ctx.dispatch.register(.{
+            .word_name = op_name,
+            .type_a = type_name,
+            .type_b = dispatch_mod.unary_sentinel,
+        }, .{ .body = .{ .quotation = instrs } }, true);
+
+        try generated_words.append(alloc, .{ .string = op_name });
+    }
+
+    // Element-removing ops: #pop!, #shift!
+    // Stack: typed-vec
+    // Body: unwrap vec, base-op (leaves vec elem), swap, rewrap, swap
+    const removing_ops = [_][]const u8{ "#pop!", "#shift!" };
+    for (removing_ops) |op_name| {
+        const instrs = try alloc.alloc(Instruction, 7);
+        instrs[0] = .{ .op = .{ .push_literal = vtype_ptr }, .line = 0 };
+        instrs[1] = .{ .op = .{ .call_word = "native.virtual-unwrap" }, .line = 0 };
+        instrs[2] = .{ .op = .{ .call_word = op_name }, .line = 0 };
+        instrs[3] = .{ .op = .{ .call_word = "swap" }, .line = 0 };
+        instrs[4] = .{ .op = .{ .push_literal = vtype_ptr }, .line = 0 };
+        instrs[5] = .{ .op = .{ .call_word = "native.virtual-wrap" }, .line = 0 };
+        instrs[6] = .{ .op = .{ .call_word = "swap" }, .line = 0 };
+
+        try ctx.dispatch.register(.{
+            .word_name = op_name,
+            .type_a = type_name,
+            .type_b = dispatch_mod.unary_sentinel,
+        }, .{ .body = .{ .quotation = instrs } }, true);
+
+        try generated_words.append(alloc, .{ .string = op_name });
+    }
+
+    // #nth! -- Stack: typed-vec n elem
+    // Body: push vtype-ptr, call native helper that handles the full
+    // validate+unwrap+delegate+rewrap sequence
+    {
+        const instrs = try alloc.alloc(Instruction, 2);
+        instrs[0] = .{ .op = .{ .push_literal = vtype_ptr }, .line = 0 };
+        instrs[1] = .{ .op = .{ .call_word = "native.typed-nth-mut-dispatch" }, .line = 0 };
+
+        try ctx.dispatch.register(.{
+            .word_name = "#nth!",
+            .type_a = type_name,
+            .type_b = dispatch_mod.unary_sentinel,
+        }, .{ .body = .{ .quotation = instrs } }, true);
+
+        try generated_words.append(alloc, .{ .string = "#nth!" });
+    }
+
+    // #append! -- Stack: typed-vec seq
+    // Body: validate seq elements, swap, unwrap, swap, base-op, rewrap
+    {
+        const instrs = try alloc.alloc(Instruction, 9);
+        instrs[0] = .{ .op = .{ .push_literal = vtype_ptr }, .line = 0 };
+        instrs[1] = .{ .op = .{ .call_word = "native.typed-validate-seq-elements" }, .line = 0 };
+        instrs[2] = .{ .op = .{ .call_word = "swap" }, .line = 0 };
+        instrs[3] = .{ .op = .{ .push_literal = vtype_ptr }, .line = 0 };
+        instrs[4] = .{ .op = .{ .call_word = "native.virtual-unwrap" }, .line = 0 };
+        instrs[5] = .{ .op = .{ .call_word = "swap" }, .line = 0 };
+        instrs[6] = .{ .op = .{ .call_word = "#append!" }, .line = 0 };
+        instrs[7] = .{ .op = .{ .push_literal = vtype_ptr }, .line = 0 };
+        instrs[8] = .{ .op = .{ .call_word = "native.virtual-wrap" }, .line = 0 };
+
+        try ctx.dispatch.register(.{
+            .word_name = "#append!",
+            .type_a = type_name,
+            .type_b = dispatch_mod.unary_sentinel,
+        }, .{ .body = .{ .quotation = instrs } }, true);
+
+        try generated_words.append(alloc, .{ .string = "#append!" });
+    }
+
+    // freeze ( typed-vec -- typed-array )
+    {
+        const instrs = try alloc.alloc(Instruction, 2);
+        instrs[0] = .{ .op = .{ .push_literal = vtype_ptr }, .line = 0 };
+        instrs[1] = .{ .op = .{ .call_word = "native.typed-freeze-dispatch" }, .line = 0 };
+
+        try ctx.dispatch.register(.{
+            .word_name = "freeze",
+            .type_a = type_name,
+            .type_b = dispatch_mod.unary_sentinel,
+        }, .{ .body = .{ .quotation = instrs } }, true);
+
+        try generated_words.append(alloc, .{ .string = "freeze" });
+    }
+}
+
+/// Register dispatch entries for mutable-map mutation ops on a parameterized mutable-map type.
+/// Each entry delegates to a native helper that handles validate+unwrap+delegate+rewrap.
+fn registerMutableMapMutationDispatches(
+    ctx: *Context,
+    alloc: Allocator,
+    type_name: []const u8,
+    vtype: *const VirtualType,
+    generated_words: *std.ArrayListUnmanaged(Value),
+) !void {
+    const vtype_ptr: Value = .{ .fixnum = @intCast(@intFromPtr(vtype)) };
+
+    // @set! ( typed-mmap key value -- typed-mmap )
+    {
+        const instrs = try alloc.alloc(Instruction, 2);
+        instrs[0] = .{ .op = .{ .push_literal = vtype_ptr }, .line = 0 };
+        instrs[1] = .{ .op = .{ .call_word = "native.typed-at-set-mut-dispatch" }, .line = 0 };
+
+        try ctx.dispatch.register(.{
+            .word_name = "@set!",
+            .type_a = type_name,
+            .type_b = dispatch_mod.unary_sentinel,
+        }, .{ .body = .{ .quotation = instrs } }, true);
+
+        try generated_words.append(alloc, .{ .string = "@set!" });
+    }
+
+    // @remove! ( typed-mmap key -- typed-mmap )
+    {
+        const instrs = try alloc.alloc(Instruction, 2);
+        instrs[0] = .{ .op = .{ .push_literal = vtype_ptr }, .line = 0 };
+        instrs[1] = .{ .op = .{ .call_word = "native.typed-at-remove-mut-dispatch" }, .line = 0 };
+
+        try ctx.dispatch.register(.{
+            .word_name = "@remove!",
+            .type_a = type_name,
+            .type_b = dispatch_mod.unary_sentinel,
+        }, .{ .body = .{ .quotation = instrs } }, true);
+
+        try generated_words.append(alloc, .{ .string = "@remove!" });
+    }
 }
 
 /// Register a >hash dispatch entry for a type name, creating the generic `>hash` word if it doesn't exist yet.

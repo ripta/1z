@@ -26,13 +26,16 @@ const valueTypeName = helpers.valueTypeName;
 
 const Allocator = std.mem.Allocator;
 
+const unwrapBaseType = dispatch_mod.unwrapBaseType;
+
 /// Convert a sequence value to an ArrayIter. Returns null if the value is not
 /// a recognized sequence type. For arrays, wraps directly; for other types
 /// (string, vector, byte-array, set), materializes to a values array first.
 fn seqToArrayIter(seq: Value, alloc: Allocator) !?*Iterator {
-    const items: []const Value = switch (seq) {
+    const s = unwrapBaseType(seq);
+    const items: []const Value = switch (s) {
         .array => |arr| arr,
-        .string, .vector, .byte_array, .set => try sequenceToValues(seq, alloc),
+        .string, .vector, .byte_array, .set => try sequenceToValues(s, alloc),
         else => return null,
     };
     const iter = try alloc.create(Iterator);
@@ -43,7 +46,8 @@ fn seqToArrayIter(seq: Value, alloc: Allocator) !?*Iterator {
 const arithmetic = @import("arithmetic.zig");
 
 /// Materialize any iterable to a mutable []Value for in-place sorting.
-fn collectToMutableArray(seq: Value, ctx: *Context, alloc: Allocator) ![]Value {
+fn collectToMutableArray(in_seq: Value, ctx: *Context, alloc: Allocator) ![]Value {
+    const seq = unwrapBaseType(in_seq);
     switch (seq) {
         .array => |arr| {
             const result = alloc.alloc(Value, arr.len) catch return error.OutOfMemory;
@@ -491,6 +495,8 @@ pub const primitives = [_]Primitive{
     .{ .name = "#ends-with?", .stack_effect = "seq suffix -- ?", .doc = "Test if sequence ends with suffix.", .func = nativeEndsWith },
     .{ .name = "#in?", .stack_effect = "seq elem -- ?", .doc = "Test if sequence contains element (substring test for strings).", .func = nativeIn },
     .{ .name = "#index-of", .stack_effect = "seq elem -- n/f", .doc = "Find index of element, or f if not found.", .func = nativeIndexOf },
+    // Freeze
+    .{ .name = "freeze", .stack_effect = "vector -- array", .doc = "Convert a vector to an array (copy semantics).", .func = nativeFreeze },
 };
 
 /// #len ( seq -- n ) - Get length of sequence
@@ -513,7 +519,7 @@ pub fn nativeNth(ctx: *Context) anyerror!void {
 
 /// #nth! ( seq n value -- seq ) - Set element at index in mutable sequence
 fn nativeNthMut(ctx: *Context) anyerror!void {
-    // Dispatch for custom types: seq is at position 2 (below n and value)
+    // dispatch: seq is at position 2, below n and value
     if (ctx.stack.depth() >= 3) {
         const seq_peek = try ctx.stack.peekN(2);
         const a_type = dispatch_mod.dispatchTypeName(seq_peek);
@@ -523,6 +529,14 @@ fn nativeNthMut(ctx: *Context) anyerror!void {
         }
         if (dispatch_mod.dispatchEnumName(seq_peek)) |ae| {
             if (ctx.lookupUnaryDispatch("#nth!", ae)) |entry| {
+                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                return;
+            }
+        }
+        if (dispatch_mod.dispatchBaseTypeName(seq_peek)) |bt| {
+            if (ctx.lookupUnaryDispatch("#nth!", bt)) |entry| {
+                const len = ctx.stack.items.items.len;
+                ctx.stack.items.items[len - 3] = seq_peek.tagged.inner.*;
                 try dispatch_helpers.executeDispatchBody(ctx, entry.body);
                 return;
             }
@@ -607,8 +621,9 @@ pub fn nativeLast(ctx: *Context) anyerror!void {
 /// #each ( seq quot -- ) - Execute quotation for each element of sequence
 pub fn nativeEach(ctx: *Context) anyerror!void {
     const quot = try popQuotation(ctx);
-    const seq = try ctx.stack.pop();
+    const raw_seq = try ctx.stack.pop();
     const alloc = ctx.quotationAllocator();
+    const seq = unwrapBaseType(raw_seq);
 
     if (seq == .iterator) {
         while (try seq.iterator.next(ctx)) |elem| {
@@ -619,7 +634,7 @@ pub fn nativeEach(ctx: *Context) anyerror!void {
     }
 
     var iter = SequenceIterator.init(seq, alloc) orelse {
-        setErrorContext(ctx, "expected sequence, got {s}", .{valueTypeName(seq)});
+        setErrorContext(ctx, "expected sequence, got {s}", .{valueTypeName(raw_seq)});
         return error.TypeMismatch;
     };
     while (try iter.next()) |elem| {
@@ -676,8 +691,9 @@ pub fn nativeFilter(ctx: *Context) anyerror!void {
 pub fn nativeReduce(ctx: *Context) anyerror!void {
     const quot = try popQuotation(ctx);
     var acc = try ctx.stack.pop(); // initial accumulator
-    const seq = try ctx.stack.pop();
+    const raw_seq = try ctx.stack.pop();
     const alloc = ctx.quotationAllocator();
+    const seq = unwrapBaseType(raw_seq);
 
     if (seq == .iterator) {
         while (try seq.iterator.next(ctx)) |elem| {
@@ -902,6 +918,30 @@ pub fn nativeAppend(ctx: *Context) anyerror!void {
 
 /// #append! ( vec seq -- vec ) - Mutably append sequence elements to vector
 pub fn nativeAppendMut(ctx: *Context) anyerror!void {
+    // dispatch: vec is at position 1, below seq
+    if (ctx.stack.depth() >= 2) {
+        const seq_peek = try ctx.stack.peekN(1);
+        const a_type = dispatch_mod.dispatchTypeName(seq_peek);
+        if (ctx.lookupUnaryDispatch("#append!", a_type)) |entry| {
+            try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+            return;
+        }
+        if (dispatch_mod.dispatchEnumName(seq_peek)) |ae| {
+            if (ctx.lookupUnaryDispatch("#append!", ae)) |entry| {
+                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                return;
+            }
+        }
+        if (dispatch_mod.dispatchBaseTypeName(seq_peek)) |bt| {
+            if (ctx.lookupUnaryDispatch("#append!", bt)) |entry| {
+                const len = ctx.stack.items.items.len;
+                ctx.stack.items.items[len - 2] = seq_peek.tagged.inner.*;
+                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                return;
+            }
+        }
+    }
+
     const seq = try ctx.stack.pop();
     const vec = try popVector(ctx);
     const alloc = ctx.quotationAllocator();
@@ -1313,6 +1353,30 @@ fn nativeShift(ctx: *Context) anyerror!void {
 
 /// #push! ( vec elem -- vec ) - Mutate vec to add element to end
 fn nativePushMut(ctx: *Context) anyerror!void {
+    // dispatch: vec is at position 1, below elem
+    if (ctx.stack.depth() >= 2) {
+        const seq_peek = try ctx.stack.peekN(1);
+        const a_type = dispatch_mod.dispatchTypeName(seq_peek);
+        if (ctx.lookupUnaryDispatch("#push!", a_type)) |entry| {
+            try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+            return;
+        }
+        if (dispatch_mod.dispatchEnumName(seq_peek)) |ae| {
+            if (ctx.lookupUnaryDispatch("#push!", ae)) |entry| {
+                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                return;
+            }
+        }
+        if (dispatch_mod.dispatchBaseTypeName(seq_peek)) |bt| {
+            if (ctx.lookupUnaryDispatch("#push!", bt)) |entry| {
+                const len = ctx.stack.items.items.len;
+                ctx.stack.items.items[len - 2] = seq_peek.tagged.inner.*;
+                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                return;
+            }
+        }
+    }
+
     const elem = try ctx.stack.pop();
     const vec = try popVector(ctx);
     const alloc = ctx.quotationAllocator();
@@ -1323,6 +1387,30 @@ fn nativePushMut(ctx: *Context) anyerror!void {
 
 /// #pop! ( vec -- vec elem ) - Mutate vec to remove last element from vector
 fn nativePopMut(ctx: *Context) anyerror!void {
+    // dispatch: vec is at position 0
+    if (ctx.stack.depth() >= 1) {
+        const seq_peek = try ctx.stack.peek();
+        const a_type = dispatch_mod.dispatchTypeName(seq_peek);
+        if (ctx.lookupUnaryDispatch("#pop!", a_type)) |entry| {
+            try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+            return;
+        }
+        if (dispatch_mod.dispatchEnumName(seq_peek)) |ae| {
+            if (ctx.lookupUnaryDispatch("#pop!", ae)) |entry| {
+                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                return;
+            }
+        }
+        if (dispatch_mod.dispatchBaseTypeName(seq_peek)) |bt| {
+            if (ctx.lookupUnaryDispatch("#pop!", bt)) |entry| {
+                const len = ctx.stack.items.items.len;
+                ctx.stack.items.items[len - 1] = seq_peek.tagged.inner.*;
+                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                return;
+            }
+        }
+    }
+
     const vec = try popVector(ctx);
     if (vec.items.len == 0) {
         setErrorContext(ctx, "cannot #pop! from empty vector", .{});
@@ -1336,6 +1424,30 @@ fn nativePopMut(ctx: *Context) anyerror!void {
 
 /// #unshift! ( vec elem -- vec ) - Mutate vec to add element to start of vector
 fn nativeUnshiftMut(ctx: *Context) anyerror!void {
+    // dispatch: vec is at position 1, below elem
+    if (ctx.stack.depth() >= 2) {
+        const seq_peek = try ctx.stack.peekN(1);
+        const a_type = dispatch_mod.dispatchTypeName(seq_peek);
+        if (ctx.lookupUnaryDispatch("#unshift!", a_type)) |entry| {
+            try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+            return;
+        }
+        if (dispatch_mod.dispatchEnumName(seq_peek)) |ae| {
+            if (ctx.lookupUnaryDispatch("#unshift!", ae)) |entry| {
+                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                return;
+            }
+        }
+        if (dispatch_mod.dispatchBaseTypeName(seq_peek)) |bt| {
+            if (ctx.lookupUnaryDispatch("#unshift!", bt)) |entry| {
+                const len = ctx.stack.items.items.len;
+                ctx.stack.items.items[len - 2] = seq_peek.tagged.inner.*;
+                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                return;
+            }
+        }
+    }
+
     const elem = try ctx.stack.pop();
     const vec = try popVector(ctx);
     const alloc = ctx.quotationAllocator();
@@ -1346,6 +1458,30 @@ fn nativeUnshiftMut(ctx: *Context) anyerror!void {
 
 /// #shift! ( vec -- vec elem ) - Mutate vec to remove first element
 fn nativeShiftMut(ctx: *Context) anyerror!void {
+    // dispatch: vec is at position 0
+    if (ctx.stack.depth() >= 1) {
+        const seq_peek = try ctx.stack.peek();
+        const a_type = dispatch_mod.dispatchTypeName(seq_peek);
+        if (ctx.lookupUnaryDispatch("#shift!", a_type)) |entry| {
+            try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+            return;
+        }
+        if (dispatch_mod.dispatchEnumName(seq_peek)) |ae| {
+            if (ctx.lookupUnaryDispatch("#shift!", ae)) |entry| {
+                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                return;
+            }
+        }
+        if (dispatch_mod.dispatchBaseTypeName(seq_peek)) |bt| {
+            if (ctx.lookupUnaryDispatch("#shift!", bt)) |entry| {
+                const len = ctx.stack.items.items.len;
+                ctx.stack.items.items[len - 1] = seq_peek.tagged.inner.*;
+                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                return;
+            }
+        }
+    }
+
     const vec = try popVector(ctx);
     if (vec.items.len == 0) {
         setErrorContext(ctx, "cannot #shift! from empty vector", .{});
@@ -1914,6 +2050,24 @@ fn nativeGrowMut(ctx: *Context) anyerror!void {
         },
         else => {
             setErrorContext(ctx, "#grow! expected byte-array or vector, got {s}", .{valueTypeName(seq)});
+            return error.TypeMismatch;
+        },
+    }
+}
+
+/// freeze ( vector -- array ) - Convert a vector to an array (copy semantics)
+fn nativeFreeze(ctx: *Context) anyerror!void {
+    if (try dispatch_helpers.tryDispatchUnary(ctx, "freeze")) return;
+
+    const val = try ctx.stack.pop();
+    switch (val) {
+        .vector => |vec| {
+            const alloc = ctx.quotationAllocator();
+            const items = try alloc.dupe(Value, vec.items);
+            try ctx.stack.push(.{ .array = items });
+        },
+        else => {
+            setErrorContext(ctx, "freeze expected vector, got {s}", .{valueTypeName(val)});
             return error.TypeMismatch;
         },
     }
