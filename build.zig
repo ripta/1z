@@ -1,8 +1,4 @@
 const std = @import("std");
-
-/// The shared-library installs that FFI test cases dlopen. Each case waits for them.
-var case_library_installs: []const *std.Build.Step = &.{};
-
 const version = @import("build.zig.zon").version;
 
 pub fn build(b: *std.Build) void {
@@ -352,8 +348,10 @@ pub fn build(b: *std.Build) void {
     update_golden_step.dependOn(&install_lua_shared.step);
     var update_files = b.addUpdateSourceFiles();
 
-    case_library_installs = b.allocator.dupe(*std.Build.Step, &.{ &install_toy_shared.step, &install_lua_shared.step }) catch @panic("OOM");
-    addIntegrationTests(b, exe, test_case_helper, integration_test_step, &update_files, &integration_status_files, test_entries, has_diff, false, test_case_timeout_secs, verbose_test_reporting, slow_test_threshold_ms, test_filter, test_threads);
+    const exe_runner = ExeRunner.init(b, exe, install_exe);
+    const shared_lib_installs = [_]*std.Build.Step{ &install_toy_shared.step, &install_lua_shared.step };
+
+    addIntegrationTests(b, exe, exe_runner, &shared_lib_installs, test_case_helper, integration_test_step, &update_files, &integration_status_files, test_entries, has_diff, false, test_case_timeout_secs, verbose_test_reporting, slow_test_threshold_ms, test_filter, test_threads);
     if (verbose_test_reporting) addVerboseSummary(b, test_case_helper, integration_test_step, "integration", integration_status_files.items);
 
     update_golden_step.dependOn(&update_files.step);
@@ -378,7 +376,7 @@ pub fn build(b: *std.Build) void {
     eager_test_step.dependOn(&install_lua_shared.step);
     var eager_status_files = std.ArrayListUnmanaged(std.Build.LazyPath){};
 
-    addIntegrationTests(b, exe, test_case_helper, eager_test_step, null, &eager_status_files, test_entries, has_diff, true, test_case_timeout_secs, verbose_test_reporting, slow_test_threshold_ms, test_filter, test_threads);
+    addIntegrationTests(b, exe, exe_runner, &shared_lib_installs, test_case_helper, eager_test_step, null, &eager_status_files, test_entries, has_diff, true, test_case_timeout_secs, verbose_test_reporting, slow_test_threshold_ms, test_filter, test_threads);
     if (verbose_test_reporting) addVerboseSummary(b, test_case_helper, eager_test_step, "eager integration", eager_status_files.items);
 
     // Formatter tests
@@ -1393,9 +1391,53 @@ fn addVerboseSummary(
     test_step.dependOn(&summary.step);
 }
 
+/// Passes the installed interpreter to per-case test steps by path.
+///
+/// A run step that takes the binary as an artifact or file input hashes all of it into its own
+/// cache manifest. With hundreds of cases that hashing cost more CPU than the cases themselves. A
+/// single stamp step hashes the binary once, and every case takes the stamp as an input instead,
+/// so a rebuilt binary still invalidates every cached result.
+const ExeRunner = struct {
+    path: []const u8,
+    install: *std.Build.Step,
+    stamp: std.Build.LazyPath,
+
+    fn init(b: *std.Build, exe: *std.Build.Step.Compile, install: *std.Build.Step.InstallArtifact) ExeRunner {
+        const stamp_run = b.addSystemCommand(&.{"cksum"});
+        stamp_run.setName(b.fmt("stamp {s}", .{exe.name}));
+        stamp_run.addArtifactArg(exe);
+
+        return .{
+            .path = b.getInstallPath(.bin, exe.out_filename),
+            .install = &install.step,
+            .stamp = stamp_run.captureStdOut(),
+        };
+    }
+
+    /// A run step whose command is the installed binary.
+    fn addRun(self: ExeRunner, b: *std.Build) *std.Build.Step.Run {
+        const run = b.addSystemCommand(&.{self.path});
+        self.track(run);
+        return run;
+    }
+
+    /// Appends the installed binary's path to an existing run step's arguments.
+    fn addArgTo(self: ExeRunner, run: *std.Build.Step.Run) void {
+        run.addArg(self.path);
+        self.track(run);
+    }
+
+    fn track(self: ExeRunner, run: *std.Build.Step.Run) void {
+        run.step.dependOn(self.install);
+        run.addFileInput(self.stamp);
+    }
+};
+
 fn addIntegrationTests(
     b: *std.Build,
     artifact: *std.Build.Step.Compile,
+    runner: ExeRunner,
+    shared_lib_installs: []const *std.Build.Step,
     helper: *std.Build.Step.Compile,
     test_step: *std.Build.Step,
     update_files: ?**std.Build.Step.UpdateSourceFiles,
@@ -1429,7 +1471,7 @@ fn addIntegrationTests(
         const effective_timeout_secs = testTimeoutSeconds(te.flags_lines) orelse timeout_secs;
         const wrapper_timeout_secs = effective_timeout_secs +| 1;
         const test_run = if (te.direct_run)
-            b.addRunArtifact(artifact)
+            runner.addRun(b)
         else
             addWrappedCommand(
                 b,
@@ -1440,11 +1482,11 @@ fn addIntegrationTests(
                 slow_test_threshold_ms,
                 if (te.has_stdin) b.path(te.stdin_path) else null,
                 status_files,
-                &.{artifact.getEmittedBin()},
+                &.{},
                 false,
             );
         if (!te.direct_run) {
-            test_run.addArtifactArg(artifact);
+            runner.addArgTo(test_run);
         } else if (te.has_stdin) {
             test_run.setStdIn(.{ .bytes = te.stdin_content });
         }
@@ -1452,7 +1494,7 @@ fn addIntegrationTests(
 
         // FFI cases dlopen the shared libraries under zig-out/ext, so each case waits for their
         // installs. A dependency on the whole test step would not order the cases after them.
-        for (case_library_installs) |install| test_run.step.dependOn(install);
+        for (shared_lib_installs) |install| test_run.step.dependOn(install);
         if (te.serial) {
             if (previous_serial_test_run) |prev| {
                 test_run.step.dependOn(prev);
@@ -1517,8 +1559,8 @@ fn addIntegrationTests(
                 update_run.addFileArg(b.path(te.stdin_path));
             }
             update_run.addArg("--");
-            update_run.addFileInput(artifact.getEmittedBin());
-            update_run.addArtifactArg(artifact);
+            runner.addArgTo(update_run);
+            for (shared_lib_installs) |install| update_run.step.dependOn(install);
             configureIntegrationRun(b, update_run, te, timeout_secs, false, test_threads, artifact);
             uf_ptr.*.addCopyFileToSource(update_run.captureStdOut(), te.stdout_golden_path);
 
