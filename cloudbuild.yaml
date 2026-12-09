@@ -26,6 +26,5 @@ steps:
         mkdir -p /home/build/.cache/zig
         mkdir -p /home/build/.zig-cache
         make build
-        ./zig-out/bin/1z --allow-all-recursion --stdlib-path=lib diag_depth.1z
         ./zig-out/bin/1z --show-stack --stdlib-path=lib --allow-all-recursion tests/integration/stack_overflow.1z
         echo "exit $?"
