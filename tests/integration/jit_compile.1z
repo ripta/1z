@@ -377,7 +377,6 @@ while-two { } swap #push swap #push
 "while-two match" assert=
 
 "match: until + if interaction" test-section
-
 until-if: ( -- n ) [ 0 [ dup 10 > ] [ dup 2 % 0 = [ 3 + ] [ 1 + ] if ] until ] ;
 until-if
 until-if: compile!
