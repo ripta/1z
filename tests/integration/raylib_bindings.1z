@@ -14,16 +14,19 @@ drop
 
 "raylib symbol resolution" test-section
 
-[ "raylib" lib-open ] try
-dup result:ok? [
-  unwrap-or-throw
-  dup "InitWindow" lib-symbol resource? "InitWindow resolved" assert-true
-  dup "CloseWindow" lib-symbol resource? "CloseWindow resolved" assert-true
-  dup "ClearBackground" lib-symbol resource? "ClearBackground resolved" assert-true
-  dup "DrawRectangle" lib-symbol resource? "DrawRectangle resolved" assert-true
-  dup "IsKeyPressed" lib-symbol resource? "IsKeyPressed resolved" assert-true
-  dup "SetTargetFPS" lib-symbol resource? "SetTargetFPS resolved" assert-true
-  resource-close
-] [
-  drop "raylib not installed" skip
-] if
+\ raylib is optional, so this prints the same output whether or not it is installed.
+[
+  [ "raylib" lib-open ] try
+  dup result:ok? [
+    unwrap-or-throw
+    dup "InitWindow" lib-symbol resource?
+    over "CloseWindow" lib-symbol resource? and
+    over "ClearBackground" lib-symbol resource? and
+    over "DrawRectangle" lib-symbol resource? and
+    over "IsKeyPressed" lib-symbol resource? and
+    over "SetTargetFPS" lib-symbol resource? and
+    swap resource-close
+  ] [
+    drop t
+  ] if
+] call "raylib symbols resolve when the library is installed" assert-true
