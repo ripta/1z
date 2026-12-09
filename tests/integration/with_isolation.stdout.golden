@@ -1,0 +1,52 @@
+=== isolation discards types ===
+Stack: [ ]
+Stack: [ ]
+PASS: type defined in isolation is not visible after
+Stack: [ ]
+=== isolation discards dispatch ===
+Stack: [ ]
+Stack: [ ]
+PASS: dispatch works inside isolation
+Stack: [ ]
+PASS: dispatch registered in isolation is gone after
+Stack: [ ]
+=== stack values survive ===
+Stack: [ ]
+Stack: [ 1 2 3 ]
+PASS: third value survives isolation
+Stack: [ 1 2 ]
+PASS: second value survives isolation
+Stack: [ 1 ]
+PASS: first value survives isolation
+Stack: [ ]
+=== error propagation cleans up frames ===
+Stack: [ ]
+PASS: error propagates out of isolation
+Stack: [ ]
+Stack: [ ]
+PASS: types work after isolation error
+Stack: [ ]
+=== outer registries visible inside ===
+Stack: [ ]
+Stack: [ ]
+PASS: outer type visible inside isolation
+Stack: [ ]
+=== dangling reference detection ===
+Stack: [ ]
+PASS: isolated tagged value with effect triggers error
+Stack: [ ]
+Stack: [ <iso-pass 42> ]
+PASS: no-effect passthrough allows isolated type
+Stack: [ ]
+Stack: [ 99 ]
+PASS: plain value survives even with isolated types
+Stack: [ ]
+Stack: [ ]
+Stack: [ <outer-val-type "hi"> ]
+Stack: [ <outer-val-type "hi"> ]
+PASS: outer type in output is allowed
+Stack: [ ]
+PASS: isolated enum variant with effect triggers error
+Stack: [ ]
+PASS: nested isolated type in vector triggers error
+Stack: [ ]
