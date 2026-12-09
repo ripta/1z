@@ -188,6 +188,11 @@ pub const Context = struct {
     /// at the top level. All other runtime statements are skipped. Parse-time
     /// words still execute during parsing.
     check_mode: bool = false,
+    /// When true, disables both definition-time non-tail-recursion analysis
+    /// and the runtime marker consistency check.
+    allow_all_recursion: bool = false,
+    stack_limit: usize = 0,
+    stack_high: usize = 0,
     /// Parent context for dictionary and dispatch table lookup chaining.
     /// Task contexts walk this chain to find words and methods defined in
     /// ancestor scopes, up to the root context which holds primitives and
@@ -1590,6 +1595,23 @@ pub const Context = struct {
                                     return self.wordErrorCleanup(name, error.TypeError);
                                 }
                             }
+
+                            if (!self.allow_all_recursion) {
+                                const has_non_tco = for (word.markers) |mk| {
+                                    if (mk == &markers_mod.recursive_non_tco_marker) break true;
+                                } else false;
+
+                                if (has_non_tco) {
+                                    const has_stack_recursive = for (word.markers) |mk| {
+                                        if (markers_mod.isStackRecursiveMarker(mk)) break true;
+                                    } else false;
+
+                                    if (!has_stack_recursive) {
+                                        self.pending_error_message = "word has recursive-non-tco marker but lacks stack-recursive marker";
+                                        return self.wordErrorCleanup(name, error.NonTailRecursion);
+                                    }
+                                }
+                            }
                         }
 
                         if (is_last) {
@@ -1610,6 +1632,28 @@ pub const Context = struct {
                                 },
                             }
                         } else {
+                            if (self.stack_limit != 0) {
+                                const sp = @frameAddress();
+                                const usage = self.stack_high -| sp;
+                                if (self.scheduler) |sched| {
+                                    if (sched.current_task) |task| {
+                                        if (usage > task.peak_stack_usage) {
+                                            task.peak_stack_usage = usage;
+                                        }
+                                    }
+                                }
+                                if (sp <= self.stack_limit) {
+                                    const used = self.stack_high -| sp;
+                                    const total = self.stack_high -| self.stack_limit +| (32 * 1024);
+                                    self.pending_error_message = std.fmt.allocPrint(
+                                        self.arena.allocator(),
+                                        "stack overflow: {} of {} bytes used",
+                                        .{ used, total },
+                                    ) catch "stack overflow";
+                                    return self.wordErrorCleanup(name, error.StackOverflow);
+                                }
+                            }
+
                             const result = blk: {
                                 if (word.source_module) |mod| {
                                     switch (word.action) {

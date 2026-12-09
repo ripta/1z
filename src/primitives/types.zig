@@ -39,6 +39,9 @@ pub const InterpreterError = error{
     FFITypeMismatch,
     FFICallFailed,
     FFIRangeError,
+    // Recursion error types
+    NonTailRecursion,
+    StackOverflow,
 };
 
 const Marker = @import("../value.zig").Marker;

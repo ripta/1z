@@ -17,6 +17,13 @@ const StackEffectParam = @import("../stack_effect.zig").StackEffectParam;
 
 const task_stack_size: usize = 512 * 1024;
 
+const RegistryEntry = @import("types.zig").RegistryEntry;
+
+pub const registry_entries = [_]RegistryEntry{
+    .{ .name = "fake-clock", .func = nativeFakeClock },
+    .{ .name = "advance-clock", .func = nativeAdvanceClock },
+};
+
 pub const primitives = [_]Primitive{
     .{ .name = "task-scope", .stack_effect = "quot --", .doc = "Run quotation in a structured concurrency scope.", .func = nativeTaskScope },
     .{ .name = "spawn", .stack_effect = "quot -- task", .doc = "Spawn a new task from a quotation.", .func = nativeSpawn },
@@ -30,6 +37,7 @@ pub const primitives = [_]Primitive{
     .{ .name = "with-timeout", .stack_effect = "quot duration -- value", .doc = "Run a quotation with a timeout duration.", .func = nativeWithTimeout },
     .{ .name = "multiplexer-stats", .stack_effect = "-- hash", .doc = "Return a hash of I/O multiplexer statistics. Requires an active task-scope.", .func = nativeMultiplexerStats },
     .{ .name = "cancelled?", .stack_effect = "-- bool", .doc = "Push t if the current task has a pending cancellation, f otherwise.", .func = nativeCancelledQuery },
+    .{ .name = "task-stack-peak", .stack_effect = "-- n", .doc = "Return the current task's peak native stack usage in bytes.", .func = nativeTaskStackPeak },
 };
 
 /// Allocate a Task and its Context on the heap, wire up the ucontext, and
@@ -61,6 +69,10 @@ fn allocateTask(
         .scope = scope,
         .quotation = quotation,
     };
+
+    const reserve: usize = 32 * 1024;
+    task_ctx.stack_high = @intFromPtr(stack_mem.ptr) + stack_mem.len;
+    task_ctx.stack_limit = @intFromPtr(stack_mem.ptr) + reserve;
 
     task_mod.initTaskContext(task, &task_mod.taskEntryPoint, &scheduler.scheduler_uctx);
     try scheduler.all_tasks.append(ctx.allocator, task);
@@ -132,6 +144,13 @@ fn nativeTaskScope(ctx: *Context) anyerror!void {
     try scheduler.enqueue(scope_task);
 
     scheduler.runLoop();
+
+    if (ctx.benchmark) |bench| {
+        if (scheduler.peak_task_stack_usage > bench.peak_task_stack_usage) {
+            bench.peak_task_stack_usage = scheduler.peak_task_stack_usage;
+        }
+    }
+
     if (scope.failed_error) |err_obj| {
         ctx.thrown_error = err_obj;
         return error.UserThrown;
@@ -764,6 +783,51 @@ fn nativeCancelledQuery(ctx: *Context) anyerror!void {
     else
         false;
     try ctx.stack.push(.{ .boolean = cancelled });
+}
+
+fn nativeTaskStackPeak(ctx: *Context) anyerror!void {
+    const sched = ctx.scheduler orelse {
+        ctx.pending_error_message = "task-stack-peak requires a task context";
+        return error.InvalidState;
+    };
+    const task = sched.current_task orelse {
+        ctx.pending_error_message = "task-stack-peak requires a task context";
+        return error.InvalidState;
+    };
+    try ctx.stack.push(.{ .fixnum = @intCast(task.peak_stack_usage) });
+}
+
+/// fake-clock ( -- )
+///
+/// Switch the scheduler's clock to fake mode, starting at time 0.
+/// Must be called within a task-scope.
+fn nativeFakeClock(ctx: *Context) anyerror!void {
+    const scheduler = ctx.scheduler orelse {
+        ctx.pending_error_message = "fake-clock requires task-scope";
+        return error.InvalidState;
+    };
+    scheduler.clock = .{ .fake = 0 };
+}
+
+/// advance-clock ( duration -- )
+///
+/// Advance the fake clock by the given duration. Errors if the clock
+/// is not in fake mode.
+fn nativeAdvanceClock(ctx: *Context) anyerror!void {
+    const dur = try helpers.popDuration(ctx);
+
+    const scheduler = ctx.scheduler orelse {
+        ctx.pending_error_message = "advance-clock requires task-scope";
+        return error.InvalidState;
+    };
+
+    switch (scheduler.clock) {
+        .fake => scheduler.advanceClock(dur.ns),
+        .real => {
+            ctx.pending_error_message = "clock is not in fake mode";
+            return error.InvalidState;
+        },
+    }
 }
 
 /// multiplexer-stats ( -- hash )
