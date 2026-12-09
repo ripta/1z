@@ -26,8 +26,7 @@ steps:
         mkdir -p /home/build/.cache/zig
         mkdir -p /home/build/.zig-cache
         make build
-        timeout -s QUIT 90 ./zig-out/bin/1z --show-stack --stdlib-path=lib tests/integration/jit_compile.1z
-        echo "jit_compile exit=$$?"
-        for f in tests/integration/*.1z; do s=$$(date +%s); timeout 60 ./zig-out/bin/1z --show-stack --stdlib-path=lib "$$f" < /dev/null > /dev/null 2>&1; rc=$$?; e=$$(date +%s); if [ $$rc -eq 124 ] || [ $$((e - s)) -ge 20 ]; then echo "SLOW $$f exit=$$rc secs=$$((e - s))"; fi; done
+        time timeout 300 zig build test
+        time timeout 1200 zig build integration-test --summary all 2>&1 | grep -v ' cached$$' | tail -400
 
 timeout: 3600s
