@@ -497,15 +497,41 @@ const ResolverState = struct {
     context: *Context,
 };
 
+fn hasQuotationParams(effect: @import("../stack_effect.zig").StackEffect) bool {
+    for (effect.inputs) |param| {
+        if (param.quotation_effect != null) return true;
+    }
+    return false;
+}
+
 fn resolveWordForDispatch(name: []const u8, user_data: *anyopaque) ?@import("../ir_codegen.zig").ResolvedWord {
     const ir_codegen = @import("../ir_codegen.zig");
+    const stack_effect_mod = @import("../stack_effect.zig");
     const state: *ResolverState = @ptrCast(@alignCast(user_data));
     const ctx = state.context;
     const callee = ctx.lookupWord(name) orelse return null;
 
+    const effect_ptr: ?usize = if (callee.stack_effect) |eff| blk: {
+        if (hasQuotationParams(eff)) {
+            const ptr = ctx.lookupWordStackEffectPtr(name) orelse break :blk @as(?usize, null);
+            break :blk @intFromPtr(ptr);
+        }
+        break :blk null;
+    } else null;
+
     switch (callee.action) {
         .compound => {},
-        .native => return null,
+        .native => |func| {
+            const effect = callee.stack_effect orelse return null;
+            if (stack_effect_mod.hasAnyRowVariable(effect)) return null;
+            return ir_codegen.ResolvedWord{
+                .word_id = 0,
+                .input_count = @intCast(effect.inputs.len),
+                .output_count = @intCast(effect.outputs.len),
+                .native_fn_ptr = @intFromPtr(func),
+                .stack_effect_ptr = effect_ptr,
+            };
+        },
     }
 
     const effect = callee.stack_effect orelse return null;
@@ -520,6 +546,7 @@ fn resolveWordForDispatch(name: []const u8, user_data: *anyopaque) ?@import("../
         .word_id = word_id,
         .input_count = @intCast(effect.inputs.len),
         .output_count = @intCast(effect.outputs.len),
+        .stack_effect_ptr = effect_ptr,
     };
 }
 
@@ -561,7 +588,7 @@ fn nativeCompile(ctx: *Context) anyerror!void {
         .dispatch_table_ptr = @ptrCast(&ctx.jit_dispatch),
     };
 
-    const compiled = ir_codegen.compileWord(instrs, input_count, output_count, resolver) catch {
+    const compiled = ir_codegen.compileWord(instrs, input_count, output_count, resolver, sym, ctx) catch {
         ctx.pending_error_message = "compile!: word is not compilable (must use only fixnum literals and integer arithmetic)";
         return error.TypeMismatch;
     };
@@ -571,20 +598,35 @@ fn nativeCompile(ctx: *Context) anyerror!void {
         bm.recordJitCompile(after_ns - before_ns);
     }
 
-    if (word.word_id) |existing_id| {
-        ctx.jit_dispatch.update(existing_id, compiled.code_ptr, compiled.jit_buf);
-    } else {
+    const final_id = if (word.word_id) |existing_id| blk: {
+        if (ctx.jit_dispatch.get(existing_id) != null) {
+            ctx.jit_dispatch.update(existing_id, compiled.code_ptr, compiled.jit_buf);
+            break :blk existing_id;
+        }
         const new_id = ctx.jit_dispatch.assignId(sym) catch {
             compiled.jit_buf.deinit();
             return error.OutOfMemory;
         };
         ctx.jit_dispatch.update(new_id, compiled.code_ptr, compiled.jit_buf);
         propagateWordId(ctx, sym, new_id);
+        break :blk new_id;
+    } else blk: {
+        const new_id = ctx.jit_dispatch.assignId(sym) catch {
+            compiled.jit_buf.deinit();
+            return error.OutOfMemory;
+        };
+        ctx.jit_dispatch.update(new_id, compiled.code_ptr, compiled.jit_buf);
+        propagateWordId(ctx, sym, new_id);
+        break :blk new_id;
+    };
+    if (ctx.trace.trace_jit) {
+        var tw = trace_mod.TraceWriter.init();
+        trace_mod.traceJitCompile(&tw, sym, final_id);
     }
 }
 
 /// Write word_id to whichever scope lookupWord would find the word in:
-/// local frames (innermost first), then dictionary.
+/// local frames (innermost first), then dictionary, then parent contexts.
 fn propagateWordId(ctx: *Context, name: []const u8, word_id: u32) void {
     var i = ctx.local_frames.items.len;
     while (i > 0) {
@@ -596,6 +638,23 @@ fn propagateWordId(ctx: *Context, name: []const u8, word_id: u32) void {
     }
     if (ctx.dictionary.entries.getPtr(name)) |entry| {
         entry.word_id = word_id;
+        return;
+    }
+    var ancestor = ctx.parent_context;
+    while (ancestor) |anc| {
+        var j = anc.local_frames.items.len;
+        while (j > 0) {
+            j -= 1;
+            if (anc.local_frames.items[j].getPtr(name)) |entry| {
+                entry.word_id = word_id;
+                return;
+            }
+        }
+        if (anc.dictionary.entries.getPtr(name)) |entry| {
+            entry.word_id = word_id;
+            return;
+        }
+        ancestor = anc.parent_context;
     }
 }
 

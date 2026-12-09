@@ -13,6 +13,9 @@ const jit_dispatch_mod = @import("jit_dispatch.zig");
 const JitDispatchTable = jit_dispatch_mod.JitDispatchTable;
 const JitEntry = jit_dispatch_mod.JitEntry;
 
+const Context = @import("context.zig").Context;
+const StackEffect = @import("stack_effect.zig").StackEffect;
+
 pub const IrCodegenError = error{
     NotCompilable,
     CompilationFailed,
@@ -43,6 +46,9 @@ fn isSupportedOp(name: []const u8) bool {
     if (std.mem.eql(u8, name, "call")) return true;
     if (std.mem.eql(u8, name, "t") or std.mem.eql(u8, name, "f")) return true;
     if (isLoopOp(name)) return true;
+    if (isErrorHandlingOp(name)) return true;
+    if (isDynamicVarOp(name)) return true;
+    if (isIteratorOp(name)) return true;
     return false;
 }
 
@@ -76,6 +82,69 @@ fn isLoopOp(name: []const u8) bool {
         if (std.mem.eql(u8, name, op)) return true;
     }
     return false;
+}
+
+fn isErrorHandlingOp(name: []const u8) bool {
+    return std.mem.eql(u8, name, "recover") or std.mem.eql(u8, name, "cleanup");
+}
+
+fn isDynamicVarOp(name: []const u8) bool {
+    return std.mem.eql(u8, name, "get") or std.mem.eql(u8, name, "with-parameter");
+}
+
+const IteratorOpcode = enum(u8) {
+    next = 1,
+    collect = 2,
+    count = 3,
+    close_iterator = 4,
+    take = 5,
+    drop = 6,
+    each = 7,
+    map = 8,
+    filter = 9,
+    reduce = 10,
+};
+
+fn isIteratorOp(name: []const u8) bool {
+    return iteratorOpcodeFromName(name) != null;
+}
+
+fn iteratorOpcodeFromName(name: []const u8) ?IteratorOpcode {
+    // >iterator is a generic compound word in the prelude, not a pure
+    // native. Calling nativeToIterator directly would bypass generic
+    // dispatch, breaking user-defined >iterator methods on virtual types.
+    if (std.mem.eql(u8, name, "#next")) return .next;
+    if (std.mem.eql(u8, name, "#collect")) return .collect;
+    if (std.mem.eql(u8, name, "#count")) return .count;
+    if (std.mem.eql(u8, name, "close-iterator")) return .close_iterator;
+    if (std.mem.eql(u8, name, "#take")) return .take;
+    if (std.mem.eql(u8, name, "#drop")) return .drop;
+    if (std.mem.eql(u8, name, "#each")) return .each;
+    if (std.mem.eql(u8, name, "#map")) return .map;
+    if (std.mem.eql(u8, name, "#filter")) return .filter;
+    if (std.mem.eql(u8, name, "#reduce")) return .reduce;
+    return null;
+}
+
+const IteratorEffects = struct {
+    inputs: usize,
+    outputs: usize,
+    dynamic: bool,
+};
+
+fn iteratorEffects(opcode: IteratorOpcode) IteratorEffects {
+    return switch (opcode) {
+        .next => .{ .inputs = 1, .outputs = 1, .dynamic = false },
+        .collect => .{ .inputs = 1, .outputs = 1, .dynamic = false },
+        .count => .{ .inputs = 1, .outputs = 1, .dynamic = false },
+        .close_iterator => .{ .inputs = 1, .outputs = 0, .dynamic = false },
+        .take => .{ .inputs = 2, .outputs = 1, .dynamic = false },
+        .drop => .{ .inputs = 2, .outputs = 1, .dynamic = false },
+        .each => .{ .inputs = 2, .outputs = 0, .dynamic = true },
+        .map => .{ .inputs = 2, .outputs = 1, .dynamic = true },
+        .filter => .{ .inputs = 2, .outputs = 1, .dynamic = true },
+        .reduce => .{ .inputs = 3, .outputs = 1, .dynamic = true },
+    };
 }
 
 /// Layout of Value for use in generated IR code, determined at runtime
@@ -188,6 +257,8 @@ pub const ResolvedWord = struct {
     word_id: u32,
     input_count: u8,
     output_count: u8,
+    native_fn_ptr: ?usize = null,
+    stack_effect_ptr: ?usize = null,
 };
 
 /// Callback interface for resolving word names to dispatch table IDs.
@@ -453,6 +524,21 @@ const CompileState = struct {
     resolver: ?WordResolver = null,
     jit_ctx_ptr: c.ir_ref = c.IR_UNUSED,
     safepoint_fn: c.ir_ref = c.IR_UNUSED,
+    recover_fn: c.ir_ref = c.IR_UNUSED,
+    cleanup_fn: c.ir_ref = c.IR_UNUSED,
+    get_fn: c.ir_ref = c.IR_UNUSED,
+    with_parameter_fn: c.ir_ref = c.IR_UNUSED,
+    iterator_fn: c.ir_ref = c.IR_UNUSED,
+    native_call_fn: c.ir_ref = c.IR_UNUSED,
+    interpreted_call_fn: c.ir_ref = c.IR_UNUSED,
+    validate_params_fn: c.ir_ref = c.IR_UNUSED,
+    interp_ctx: ?*const Context = null,
+    error_propagate_status: c.ir_ref = c.IR_UNUSED,
+    self_name: ?[]const u8 = null,
+    loop_begin_ref: c.ir_ref = c.IR_UNUSED,
+    input_count: u8 = 0,
+    diverged: bool = false,
+    loop_end_set: bool = false,
 };
 
 /// Extract or emit an i64 IR ref from a stack entry. For raw_at_slot entries,
@@ -471,12 +557,43 @@ fn requireI64(entry: StackEntry, state: *CompileState) IrCodegenError!c.ir_ref {
     };
 }
 
+/// Materialize any quotation_body entries as raw Values on the physical stack.
+/// flushToPhysicalStack skips quotation_body since it's normally consumed by
+/// `if`/`call`, but callback-based ops need them as proper Values for the
+/// interpreter to pop.
+fn materializeQuotations(state: *CompileState, stack: *[64]StackEntry, sp: usize) void {
+    const ctx = state.ctx;
+    const base_addr = state.base_addr;
+    for (0..sp) |qi| {
+        switch (stack[qi]) {
+            .quotation_body => |body| {
+                const qval = Value{ .quotation = .{ .instructions = body, .code_ptr = null } };
+                const slot_byte_offset = c.ir_const_addr(ctx, qi * ValueLayout.value_size);
+                const dest_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+                emitPushValue(ctx, &qval, dest_addr);
+                stack[qi] = .{ .raw_at_slot = qi };
+            },
+            else => {},
+        }
+    }
+}
+
+/// Reset all stack entries from 0..sp to raw_at_slot identity (slot i = i).
+/// Used after operations that flush to physical memory, ensuring the abstract
+/// stack mirrors the physical layout.
+fn resetStackToPhysical(stack: *[64]StackEntry, sp: usize) void {
+    for (0..sp) |i| {
+        stack[i] = .{ .raw_at_slot = i };
+    }
+}
+
 /// Write all pending symbolic stack entries to their physical memory slots.
 /// After this, every entry is materialized in the Value array at base_addr.
 fn flushToPhysicalStack(state: *CompileState, stack: *[64]StackEntry, sp: usize) void {
     const ctx = state.ctx;
     const base_addr = state.base_addr;
 
+    // First pass: handle non-raw entries and detect swap patterns.
     for (0..sp) |i| {
         switch (stack[i]) {
             .i64_ref => |ref| {
@@ -492,12 +609,27 @@ fn flushToPhysicalStack(state: *CompileState, stack: *[64]StackEntry, sp: usize)
                 stack[i] = .{ .raw_at_slot = i };
             },
             .quotation_body => {},
+            .raw_at_slot => {},
+        }
+    }
+
+    // Second pass: resolve raw_at_slot entries, using swap for cross-references.
+    for (0..sp) |i| {
+        switch (stack[i]) {
             .raw_at_slot => |s| {
                 if (s != i) {
-                    emitCopySlot(ctx, base_addr, s, i);
-                    stack[i] = .{ .raw_at_slot = i };
+                    // Check for swap pattern: stack[i] -> s and stack[s] -> i
+                    if (s < sp and stack[s] == .raw_at_slot and stack[s].raw_at_slot == i) {
+                        emitSwapSlots(ctx, base_addr, i, s);
+                        stack[i] = .{ .raw_at_slot = i };
+                        stack[s] = .{ .raw_at_slot = s };
+                    } else {
+                        emitCopySlot(ctx, base_addr, s, i);
+                        stack[i] = .{ .raw_at_slot = i };
+                    }
                 }
             },
+            else => {},
         }
     }
 }
@@ -577,6 +709,85 @@ fn emitIndirectQuotCall(
     state.dynamic_call_emitted = true;
 }
 
+/// Compile a while/until loop: pred and body quotations with an optional
+/// condition negation for `until` semantics.
+fn compilePredBodyLoop(
+    state: *CompileState,
+    stack: *[64]StackEntry,
+    sp: *usize,
+    pred_entry: StackEntry,
+    body_entry: StackEntry,
+    negate_cond: bool,
+) IrCodegenError!void {
+    const ctx = state.ctx;
+    const base_addr = state.base_addr;
+
+    flushToPhysicalStack(state, stack, sp.*);
+
+    const pre_loop_sp_const = c.ir_const_addr(ctx, sp.*);
+    const pre_loop_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, pre_loop_sp_const);
+    c._ir_STORE(ctx, state.sp_ptr, pre_loop_sp);
+
+    const entry_end = c._ir_END(ctx);
+    const loop_ref = c._ir_LOOP_BEGIN(ctx, entry_end);
+
+    // Execute predicate
+    const pre_body_sp = sp.*;
+    switch (pred_entry) {
+        .quotation_body => |body| {
+            resetStackToPhysical(stack, sp.*);
+            try compileInstructions(state, body, stack, sp);
+        },
+        .raw_at_slot => |s| {
+            try emitIndirectQuotCall(state, stack, sp, s);
+            resetStackToPhysical(stack, sp.*);
+        },
+        else => return IrCodegenError.NotCompilable,
+    }
+
+    // Pred should push a boolean on top
+    if (sp.* < pre_body_sp + 1) return IrCodegenError.StackShapeMismatch;
+    sp.* -= 1;
+    const cond_entry = stack[sp.*];
+    if (sp.* != pre_body_sp) return IrCodegenError.StackShapeMismatch;
+
+    const truthy = try emitTruthiness(state, cond_entry, base_addr);
+    const continue_cond = if (negate_cond)
+        c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), truthy, c.ir_const_bool(ctx, false))
+    else
+        truthy;
+
+    flushToPhysicalStack(state, stack, sp.*);
+
+    const if_continue = c._ir_IF(ctx, continue_cond);
+
+    c._ir_IF_TRUE(ctx, if_continue);
+
+    // Execute body
+    switch (body_entry) {
+        .quotation_body => |body| {
+            resetStackToPhysical(stack, sp.*);
+            const body_pre_sp = sp.*;
+            try compileInstructions(state, body, stack, sp);
+            if (sp.* != body_pre_sp) return IrCodegenError.StackShapeMismatch;
+            flushToPhysicalStack(state, stack, sp.*);
+        },
+        .raw_at_slot => |s| {
+            try emitIndirectQuotCall(state, stack, sp, s);
+        },
+        else => return IrCodegenError.NotCompilable,
+    }
+
+    resetStackToPhysical(stack, sp.*);
+
+    emitSafepointCall(state);
+    const loop_end = c._ir_LOOP_END(ctx);
+    c.ir_set_op2(ctx, loop_ref, loop_end);
+
+    c._ir_IF_FALSE(ctx, if_continue);
+    resetStackToPhysical(stack, sp.*);
+}
+
 /// Compile a sequence of instructions, updating the abstract stack.
 /// Used both for top-level word bodies and for inlined quotation bodies.
 fn compileInstructions(
@@ -589,7 +800,7 @@ fn compileInstructions(
     const base_addr = state.base_addr;
     const bail_status = state.bail_status;
 
-    for (instructions) |instr| {
+    for (instructions, 0..) |instr, idx| {
         if (state.dynamic_call_emitted) return IrCodegenError.NotCompilable;
 
         switch (instr.op) {
@@ -637,24 +848,10 @@ fn compileInstructions(
                     if (sp.* < 2) return IrCodegenError.StackUnderflow;
                     const top = stack[sp.* - 1];
                     const second = stack[sp.* - 2];
-                    const top_is_physical = (top == .raw_at_slot);
-                    const second_is_physical = (second == .raw_at_slot);
-                    if (top_is_physical and second_is_physical) {
-                        emitSwapSlots(ctx, base_addr, top.raw_at_slot, second.raw_at_slot);
-                        stack[sp.* - 2] = .{ .raw_at_slot = second.raw_at_slot };
-                        stack[sp.* - 1] = .{ .raw_at_slot = top.raw_at_slot };
-                    } else if (top_is_physical) {
-                        emitCopySlot(ctx, base_addr, top.raw_at_slot, sp.* - 2);
-                        stack[sp.* - 2] = .{ .raw_at_slot = sp.* - 2 };
-                        stack[sp.* - 1] = second;
-                    } else if (second_is_physical) {
-                        emitCopySlot(ctx, base_addr, second.raw_at_slot, sp.* - 1);
-                        stack[sp.* - 2] = top;
-                        stack[sp.* - 1] = .{ .raw_at_slot = sp.* - 1 };
-                    } else {
-                        stack[sp.* - 2] = top;
-                        stack[sp.* - 1] = second;
-                    }
+                    // Track swap abstractly without physical modification.
+                    // flushToPhysicalStack resolves cross-references later.
+                    stack[sp.* - 2] = top;
+                    stack[sp.* - 1] = second;
                 } else if (std.mem.eql(u8, name, "over")) {
                     if (sp.* < 2) return IrCodegenError.StackUnderflow;
                     switch (stack[sp.* - 2]) {
@@ -787,29 +984,54 @@ fn compileInstructions(
                     // Save stack state for the false branch
                     const saved_sp = sp.*;
                     var saved_stack = stack.*;
+                    const saved_diverged = state.diverged;
+                    const saved_loop_end_set = state.loop_end_set;
 
                     // Emit true branch
                     const if_ref = c._ir_IF(ctx, cond_ref);
                     c._ir_IF_TRUE(ctx, if_ref);
+                    state.diverged = false;
                     try compileInstructions(state, true_body, stack, sp);
-                    flushToPhysicalStack(state, stack, sp.*);
-                    const end_true = c._ir_END(ctx);
+                    const true_diverged = state.diverged;
+                    var end_true: c.ir_ref = c.IR_UNUSED;
+                    if (!true_diverged) {
+                        flushToPhysicalStack(state, stack, sp.*);
+                        end_true = c._ir_END(ctx);
+                    }
 
                     // Emit false branch
                     c._ir_IF_FALSE(ctx, if_ref);
                     var false_sp = saved_sp;
+                    state.diverged = false;
                     try compileInstructions(state, false_body, &saved_stack, &false_sp);
-                    flushToPhysicalStack(state, &saved_stack, false_sp);
-                    const end_false = c._ir_END(ctx);
+                    const false_diverged = state.diverged;
 
-                    c._ir_MERGE_2(ctx, end_true, end_false);
-
-                    if (sp.* != false_sp) return IrCodegenError.StackShapeMismatch;
-
-                    // Both branches flushed to physical memory, so all
-                    // entries are raw_at_slot after the merge.
-                    for (0..sp.*) |i| {
-                        stack[i] = .{ .raw_at_slot = i };
+                    if (true_diverged and false_diverged) {
+                        // Both branches diverged via LOOP_END
+                        state.diverged = true;
+                    } else if (true_diverged) {
+                        // Only false path continues. No END or MERGE needed:
+                        // the false branch code just falls through after IF_FALSE.
+                        // The same pattern as the exit path of a compiled loop.
+                        flushToPhysicalStack(state, &saved_stack, false_sp);
+                        sp.* = false_sp;
+                        stack.* = saved_stack;
+                        resetStackToPhysical(stack, sp.*);
+                        state.diverged = saved_diverged;
+                    } else if (false_diverged) {
+                        // Only true path continues. No END or MERGE needed.
+                        flushToPhysicalStack(state, stack, sp.*);
+                        resetStackToPhysical(stack, sp.*);
+                        state.diverged = saved_diverged;
+                    } else {
+                        // Neither diverged: normal merge
+                        flushToPhysicalStack(state, &saved_stack, false_sp);
+                        const end_false = c._ir_END(ctx);
+                        c._ir_MERGE_2(ctx, end_true, end_false);
+                        if (sp.* != false_sp) return IrCodegenError.StackShapeMismatch;
+                        resetStackToPhysical(stack, sp.*);
+                        state.diverged = saved_diverged;
+                        state.loop_end_set = saved_loop_end_set;
                     }
                 } else if (std.mem.eql(u8, name, "call")) {
                     if (sp.* < 1) return IrCodegenError.StackUnderflow;
@@ -820,7 +1042,6 @@ fn compileInstructions(
                             try compileInstructions(state, body, stack, sp);
                         },
                         .raw_at_slot => |s| {
-                            // Bail-safe checks first (no side effects on the physical stack)
                             const slot_byte_offset = c.ir_const_addr(ctx, s * ValueLayout.value_size);
                             const elem_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
 
@@ -833,33 +1054,41 @@ fn compileInstructions(
                             const code_ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, code_ptr_off);
                             const code_ptr_val = c._ir_LOAD(ctx, c.IR_ADDR, code_ptr_addr);
 
-                            // Null-check code_ptr (bail if quotation wasn't compiled)
+                            // Null-check code_ptr: fallback to interpreter if quotation not compiled
                             const null_addr = c.ir_const_addr(ctx, 0);
                             const is_null = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), code_ptr_val, null_addr);
                             const if_null = c._ir_IF(ctx, is_null);
+
+                            // Cold path: quotation not compiled, call interpreter fallback
                             c._ir_IF_TRUE_cold(ctx, if_null);
-                            c._ir_RETURN(ctx, bail_status);
+                            {
+                                // Flush stack with the quotation included at TOS for
+                                // the interpreter's native call handler.
+                                sp.* += 1;
+                                flushToPhysicalStack(state, stack, sp.*);
+                                const ctx_val = emitCallbackPreamble(state, sp.*);
+                                sp.* -= 1;
+                                const call_quot_fn = c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
+                                const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
+                                emitCallbackPostCheck(state, fb_result, state.error_propagate_status);
+                            }
+                            const end_fallback = c._ir_END(ctx);
+
+                            // Hot path: quotation is compiled, call directly
                             c._ir_IF_FALSE(ctx, if_null);
+                            {
+                                flushToPhysicalStack(state, stack, sp.*);
 
-                            // All checks passed. Now commit side effects:
-                            // flush pending values and update sp before the indirect call.
-                            flushToPhysicalStack(state, stack, sp.*);
+                                const new_sp_const = c.ir_const_addr(ctx, sp.*);
+                                const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, new_sp_const);
+                                c._ir_STORE(ctx, state.sp_ptr, new_sp);
 
-                            const new_sp_const = c.ir_const_addr(ctx, sp.*);
-                            const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, new_sp_const);
-                            c._ir_STORE(ctx, state.sp_ptr, new_sp);
+                                const call_result = c._ir_CALL_1(ctx, c.IR_I32, code_ptr_val, state.jit_ctx_ptr);
+                                emitCallbackPostCheck(state, call_result, call_result);
+                            }
+                            const end_compiled = c._ir_END(ctx);
 
-                            // Indirect call via jit_ctx_ptr
-                            const call_result = c._ir_CALL_1(ctx, c.IR_I32, code_ptr_val, state.jit_ctx_ptr);
-
-                            // If call failed, bail (callee may have modified sp,
-                            // but the interpreter will re-execute the whole word)
-                            const zero_status = c.ir_const_i32(ctx, 0);
-                            const call_failed = c.ir_fold2(ctx, c.IR_OPT(c.IR_NE, c.IR_BOOL), call_result, zero_status);
-                            const if_bail = c._ir_IF(ctx, call_failed);
-                            c._ir_IF_TRUE_cold(ctx, if_bail);
-                            c._ir_RETURN(ctx, bail_status);
-                            c._ir_IF_FALSE(ctx, if_bail);
+                            c._ir_MERGE_2(ctx, end_fallback, end_compiled);
 
                             state.dynamic_call_emitted = true;
                         },
@@ -899,9 +1128,7 @@ fn compileInstructions(
                         .quotation_body => |body| {
                             // Reset stack entries to raw_at_slot for body
                             const pre_body_sp = sp.*;
-                            for (0..sp.*) |i| {
-                                stack[i] = .{ .raw_at_slot = i };
-                            }
+                            resetStackToPhysical(stack, sp.*);
                             try compileInstructions(state, body, stack, sp);
                             if (sp.* != pre_body_sp) return IrCodegenError.StackShapeMismatch;
                             // Flush body results back
@@ -914,9 +1141,7 @@ fn compileInstructions(
                     }
 
                     // Reset stack entries after body
-                    for (0..sp.*) |i| {
-                        stack[i] = .{ .raw_at_slot = i };
-                    }
+                    resetStackToPhysical(stack, sp.*);
 
                     // Decrement counter
                     const one = c.ir_const_i64(ctx, 1);
@@ -960,16 +1185,12 @@ fn compileInstructions(
                     const pre_body_sp = sp.*;
                     switch (pred_entry) {
                         .quotation_body => |body| {
-                            for (0..sp.*) |i| {
-                                stack[i] = .{ .raw_at_slot = i };
-                            }
+                            resetStackToPhysical(stack, sp.*);
                             try compileInstructions(state, body, stack, sp);
                         },
                         .raw_at_slot => |s| {
                             try emitIndirectQuotCall(state, stack, sp, s);
-                            for (0..sp.*) |i| {
-                                stack[i] = .{ .raw_at_slot = i };
-                            }
+                            resetStackToPhysical(stack, sp.*);
                         },
                         else => return IrCodegenError.NotCompilable,
                     }
@@ -983,9 +1204,7 @@ fn compileInstructions(
                     const continue_cond = try emitTruthiness(state, cond_entry, base_addr);
 
                     flushToPhysicalStack(state, stack, sp.*);
-                    for (0..sp.*) |i| {
-                        stack[i] = .{ .raw_at_slot = i };
-                    }
+                    resetStackToPhysical(stack, sp.*);
 
                     const if_continue = c._ir_IF(ctx, continue_cond);
                     c._ir_IF_TRUE(ctx, if_continue);
@@ -994,162 +1213,12 @@ fn compileInstructions(
                     c.ir_set_op2(ctx, loop_ref, loop_end);
 
                     c._ir_IF_FALSE(ctx, if_continue);
-                } else if (std.mem.eql(u8, name, "while")) {
+                } else if (std.mem.eql(u8, name, "while") or std.mem.eql(u8, name, "until")) {
                     if (sp.* < 2) return IrCodegenError.StackUnderflow;
                     sp.* -= 2;
                     const pred_entry = stack[sp.*];
                     const body_entry = stack[sp.* + 1];
-
-                    // Flush user stack to physical memory before the loop
-                    flushToPhysicalStack(state, stack, sp.*);
-
-                    const pre_loop_sp_const = c.ir_const_addr(ctx, sp.*);
-                    const pre_loop_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, pre_loop_sp_const);
-                    c._ir_STORE(ctx, state.sp_ptr, pre_loop_sp);
-
-                    const entry_end = c._ir_END(ctx);
-                    const loop_ref = c._ir_LOOP_BEGIN(ctx, entry_end);
-
-                    // Execute predicate
-                    const pre_body_sp = sp.*;
-                    switch (pred_entry) {
-                        .quotation_body => |body| {
-                            for (0..sp.*) |i| {
-                                stack[i] = .{ .raw_at_slot = i };
-                            }
-                            try compileInstructions(state, body, stack, sp);
-                        },
-                        .raw_at_slot => |s| {
-                            try emitIndirectQuotCall(state, stack, sp, s);
-                            for (0..sp.*) |i| {
-                                stack[i] = .{ .raw_at_slot = i };
-                            }
-                        },
-                        else => return IrCodegenError.NotCompilable,
-                    }
-
-                    // Pred should push a boolean on top
-                    if (sp.* < pre_body_sp + 1) return IrCodegenError.StackShapeMismatch;
-                    sp.* -= 1;
-                    const cond_entry = stack[sp.*];
-                    if (sp.* != pre_body_sp) return IrCodegenError.StackShapeMismatch;
-
-                    const continue_cond = try emitTruthiness(state, cond_entry, base_addr);
-
-                    flushToPhysicalStack(state, stack, sp.*);
-
-                    const if_continue = c._ir_IF(ctx, continue_cond);
-
-                    c._ir_IF_TRUE(ctx, if_continue);
-
-                    // Execute body
-                    switch (body_entry) {
-                        .quotation_body => |body| {
-                            for (0..sp.*) |i| {
-                                stack[i] = .{ .raw_at_slot = i };
-                            }
-                            const body_pre_sp = sp.*;
-                            try compileInstructions(state, body, stack, sp);
-                            if (sp.* != body_pre_sp) return IrCodegenError.StackShapeMismatch;
-                            flushToPhysicalStack(state, stack, sp.*);
-                        },
-                        .raw_at_slot => |s| {
-                            try emitIndirectQuotCall(state, stack, sp, s);
-                        },
-                        else => return IrCodegenError.NotCompilable,
-                    }
-
-                    for (0..sp.*) |i| {
-                        stack[i] = .{ .raw_at_slot = i };
-                    }
-
-                    emitSafepointCall(state);
-                    const loop_end = c._ir_LOOP_END(ctx);
-                    c.ir_set_op2(ctx, loop_ref, loop_end);
-
-                    c._ir_IF_FALSE(ctx, if_continue);
-                    for (0..sp.*) |i| {
-                        stack[i] = .{ .raw_at_slot = i };
-                    }
-                } else if (std.mem.eql(u8, name, "until")) {
-                    if (sp.* < 2) return IrCodegenError.StackUnderflow;
-                    sp.* -= 2;
-                    const pred_entry = stack[sp.*];
-                    const body_entry = stack[sp.* + 1];
-
-                    // Flush user stack to physical memory before the loop
-                    flushToPhysicalStack(state, stack, sp.*);
-
-                    const pre_loop_sp_const = c.ir_const_addr(ctx, sp.*);
-                    const pre_loop_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, pre_loop_sp_const);
-                    c._ir_STORE(ctx, state.sp_ptr, pre_loop_sp);
-
-                    const entry_end = c._ir_END(ctx);
-                    const loop_ref = c._ir_LOOP_BEGIN(ctx, entry_end);
-
-                    // Execute predicate
-                    const pre_body_sp = sp.*;
-                    switch (pred_entry) {
-                        .quotation_body => |body| {
-                            for (0..sp.*) |i| {
-                                stack[i] = .{ .raw_at_slot = i };
-                            }
-                            try compileInstructions(state, body, stack, sp);
-                        },
-                        .raw_at_slot => |s| {
-                            try emitIndirectQuotCall(state, stack, sp, s);
-                            for (0..sp.*) |i| {
-                                stack[i] = .{ .raw_at_slot = i };
-                            }
-                        },
-                        else => return IrCodegenError.NotCompilable,
-                    }
-
-                    // Pred should push a boolean on top
-                    if (sp.* < pre_body_sp + 1) return IrCodegenError.StackShapeMismatch;
-                    sp.* -= 1;
-                    const cond_entry = stack[sp.*];
-                    if (sp.* != pre_body_sp) return IrCodegenError.StackShapeMismatch;
-
-                    // until = while with negated condition
-                    const truthy = try emitTruthiness(state, cond_entry, base_addr);
-                    const continue_cond = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), truthy, c.ir_const_bool(ctx, false));
-
-                    flushToPhysicalStack(state, stack, sp.*);
-
-                    const if_continue = c._ir_IF(ctx, continue_cond);
-
-                    c._ir_IF_TRUE(ctx, if_continue);
-
-                    // Execute body
-                    switch (body_entry) {
-                        .quotation_body => |body| {
-                            for (0..sp.*) |i| {
-                                stack[i] = .{ .raw_at_slot = i };
-                            }
-                            const body_pre_sp = sp.*;
-                            try compileInstructions(state, body, stack, sp);
-                            if (sp.* != body_pre_sp) return IrCodegenError.StackShapeMismatch;
-                            flushToPhysicalStack(state, stack, sp.*);
-                        },
-                        .raw_at_slot => |s| {
-                            try emitIndirectQuotCall(state, stack, sp, s);
-                        },
-                        else => return IrCodegenError.NotCompilable,
-                    }
-
-                    for (0..sp.*) |i| {
-                        stack[i] = .{ .raw_at_slot = i };
-                    }
-
-                    emitSafepointCall(state);
-                    const loop_end = c._ir_LOOP_END(ctx);
-                    c.ir_set_op2(ctx, loop_ref, loop_end);
-
-                    c._ir_IF_FALSE(ctx, if_continue);
-                    for (0..sp.*) |i| {
-                        stack[i] = .{ .raw_at_slot = i };
-                    }
+                    try compilePredBodyLoop(state, stack, sp, pred_entry, body_entry, std.mem.eql(u8, name, "until"));
                 } else if (isBinaryOp(name)) {
                     if (sp.* < 2) return IrCodegenError.StackUnderflow;
                     sp.* -= 2;
@@ -1175,55 +1244,194 @@ fn compileInstructions(
                         stack[sp.*] = .{ .i64_ref = emitEuclideanMod(ctx, a, b, bail_status) };
                         sp.* += 1;
                     }
+                } else if (isErrorHandlingOp(name)) {
+                    if (sp.* < 2) return IrCodegenError.StackUnderflow;
+
+                    materializeQuotations(state, stack, sp.*);
+                    flushToPhysicalStack(state, stack, sp.*);
+                    const ctx_val = emitCallbackPreamble(state, sp.*);
+
+                    const callback_fn = if (std.mem.eql(u8, name, "recover"))
+                        state.recover_fn
+                    else
+                        state.cleanup_fn;
+
+                    const call_result = c._ir_CALL_1(ctx, c.IR_I32, callback_fn, ctx_val);
+                    emitCallbackPostCheck(state, call_result, call_result);
+
+                    sp.* -= 2;
+                    state.dynamic_call_emitted = true;
+                } else if (isDynamicVarOp(name)) {
+                    const is_get = std.mem.eql(u8, name, "get");
+                    const required: usize = if (is_get) 1 else 3;
+                    if (sp.* < required) return IrCodegenError.StackUnderflow;
+
+                    materializeQuotations(state, stack, sp.*);
+                    flushToPhysicalStack(state, stack, sp.*);
+                    const ctx_val = emitCallbackPreamble(state, sp.*);
+
+                    const callback_fn = if (is_get) state.get_fn else state.with_parameter_fn;
+                    const call_result = c._ir_CALL_1(ctx, c.IR_I32, callback_fn, ctx_val);
+                    emitCallbackPostCheck(state, call_result, call_result);
+
+                    if (is_get) {
+                        // get: pops 1 param, pushes 1 value (net 0)
+                        resetStackToPhysical(stack, sp.*);
+                    } else {
+                        // with-parameter: body quotation has unknown stack effects
+                        sp.* -= 3;
+                        state.dynamic_call_emitted = true;
+                    }
+                } else if (isIteratorOp(name)) {
+                    const opcode = iteratorOpcodeFromName(name).?;
+                    const effects = iteratorEffects(opcode);
+                    if (sp.* < effects.inputs) return IrCodegenError.StackUnderflow;
+
+                    materializeQuotations(state, stack, sp.*);
+                    flushToPhysicalStack(state, stack, sp.*);
+                    const ctx_val = emitCallbackPreamble(state, sp.*);
+
+                    if (effects.dynamic) {
+                        if (state.interp_ctx) |ictx| {
+                            if (ictx.lookupWordStackEffectPtr(name)) |eff_ptr| {
+                                emitParamValidation(state, @intFromPtr(eff_ptr));
+                            }
+                        }
+                    }
+
+                    const opcode_const = c.ir_const_addr(ctx, @intFromEnum(opcode));
+                    const call_result = c._ir_CALL_2(ctx, c.IR_I32, state.iterator_fn, ctx_val, opcode_const);
+                    emitCallbackPostCheck(state, call_result, call_result);
+
+                    if (effects.dynamic) {
+                        sp.* -= effects.inputs;
+                        state.dynamic_call_emitted = true;
+                    } else {
+                        sp.* = sp.* - effects.inputs + effects.outputs;
+                        resetStackToPhysical(stack, sp.*);
+                    }
+                } else if (
+                // oh, yuck
+                state.self_name != null and
+                    state.loop_begin_ref != c.IR_UNUSED and
+                    idx == instructions.len - 1 and
+                    std.mem.eql(u8, name, state.self_name.?))
+                {
+                    // Self-recursive tail call: emit back-edge to LOOP_BEGIN
+                    const ic = state.input_count;
+                    if (sp.* < ic) return IrCodegenError.StackUnderflow;
+
+                    // Bail if both if-branches already set a loop end
+                    if (state.loop_end_set) return IrCodegenError.NotCompilable;
+
+                    // Flush symbolic stack to physical memory
+                    flushToPhysicalStack(state, stack, sp.*);
+
+                    // Copy new arguments to input slots (positions 0..input_count-1)
+                    const arg_base = sp.* - ic;
+                    if (arg_base > 0) {
+                        for (0..ic) |i| {
+                            emitCopySlot(ctx, base_addr, arg_base + i, i);
+                        }
+                    }
+
+                    // Reset sp to its original value (the word always starts
+                    // with sp_val items on the physical stack)
+                    c._ir_STORE(ctx, state.sp_ptr, state.sp_val);
+
+                    // Safepoint before looping back
+                    emitSafepointCall(state);
+
+                    // Emit back-edge
+                    const loop_end = c._ir_LOOP_END(ctx);
+                    c.ir_set_op2(ctx, state.loop_begin_ref, loop_end);
+                    state.loop_end_set = true;
+                    state.diverged = true;
+
+                    // Reset abstract stack for code after this point
+                    // (unreachable, but keeps state consistent)
+                    sp.* = ic;
+                    resetStackToPhysical(stack, sp.*);
                 } else {
                     // Unrecognized word: try dispatch table call if a resolver is available
                     const res = state.resolver orelse return IrCodegenError.NotCompilable;
                     const resolved = res.resolve(name, res.user_data) orelse return IrCodegenError.NotCompilable;
 
-                    DispatchLayout.ensureInit();
+                    if (resolved.native_fn_ptr) |fn_ptr| {
+                        // Generic native word callback
+                        if (sp.* < resolved.input_count) return IrCodegenError.StackUnderflow;
 
-                    // Validate the callee's stack effect against our abstract stack
-                    if (sp.* < resolved.input_count) return IrCodegenError.StackUnderflow;
+                        materializeQuotations(state, stack, sp.*);
+                        flushToPhysicalStack(state, stack, sp.*);
+                        const ctx_val = emitCallbackPreamble(state, sp.*);
 
-                    // Flush virtual stack and update sp in memory
-                    flushToPhysicalStack(state, stack, sp.*);
-                    const sp_const = c.ir_const_addr(ctx, sp.*);
-                    const new_sp_before = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, sp_const);
-                    c._ir_STORE(ctx, state.sp_ptr, new_sp_before);
+                        if (resolved.stack_effect_ptr) |eff_ptr| {
+                            emitParamValidation(state, eff_ptr);
+                        }
 
-                    // Load entries.items.ptr from the dispatch table
-                    const dispatch_ptr = state.dispatch_ptr;
-                    const items_ptr_off = c.ir_const_addr(ctx, DispatchLayout.items_ptr_offset);
-                    const entries_ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), dispatch_ptr, items_ptr_off);
-                    const entries_ptr = c._ir_LOAD(ctx, c.IR_ADDR, entries_ptr_addr);
+                        const fn_ptr_const = c.ir_const_addr(ctx, fn_ptr);
+                        const call_result = c._ir_CALL_2(ctx, c.IR_I32, state.native_call_fn, ctx_val, fn_ptr_const);
+                        emitCallbackPostCheck(state, call_result, call_result);
 
-                    // Index into entries array: entries_ptr + word_id * entry_size + code_ptr_offset
-                    const entry_byte_off = c.ir_const_addr(ctx, resolved.word_id * DispatchLayout.entry_size + DispatchLayout.code_ptr_offset);
-                    const code_ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), entries_ptr, entry_byte_off);
-                    const callee_code_ptr = c._ir_LOAD(ctx, c.IR_ADDR, code_ptr_addr);
+                        // Adjust abstract stack by declared effect
+                        sp.* = sp.* - resolved.input_count + resolved.output_count;
+                        resetStackToPhysical(stack, sp.*);
+                    } else {
+                        // Compound word: dispatch table indirect call
+                        DispatchLayout.ensureInit();
 
-                    // Null-check code_ptr: bail if callee not compiled
-                    const null_addr = c.ir_const_addr(ctx, 0);
-                    const is_null = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), callee_code_ptr, null_addr);
-                    const if_null = c._ir_IF(ctx, is_null);
-                    c._ir_IF_TRUE_cold(ctx, if_null);
-                    c._ir_RETURN(ctx, bail_status);
-                    c._ir_IF_FALSE(ctx, if_null);
+                        if (sp.* < resolved.input_count) return IrCodegenError.StackUnderflow;
 
-                    // Call the callee via jit_ctx_ptr
-                    const call_result = c._ir_CALL_1(ctx, c.IR_I32, callee_code_ptr, state.jit_ctx_ptr);
+                        materializeQuotations(state, stack, sp.*);
+                        flushToPhysicalStack(state, stack, sp.*);
+                        _ = emitCallbackPreamble(state, sp.*);
 
-                    const zero_status = c.ir_const_i32(ctx, 0);
-                    const call_failed = c.ir_fold2(ctx, c.IR_OPT(c.IR_NE, c.IR_BOOL), call_result, zero_status);
-                    const if_bail = c._ir_IF(ctx, call_failed);
-                    c._ir_IF_TRUE_cold(ctx, if_bail);
-                    c._ir_RETURN(ctx, bail_status);
-                    c._ir_IF_FALSE(ctx, if_bail);
+                        if (resolved.stack_effect_ptr) |eff_ptr| {
+                            emitParamValidation(state, eff_ptr);
+                        }
 
-                    // Adjust abstract stack based on callee's known stack effect
-                    sp.* = sp.* - resolved.input_count + resolved.output_count;
-                    for (0..sp.*) |i| {
-                        stack[i] = .{ .raw_at_slot = i };
+                        // Load entries.items.ptr from the dispatch table
+                        const dispatch_ptr = state.dispatch_ptr;
+                        const items_ptr_off = c.ir_const_addr(ctx, DispatchLayout.items_ptr_offset);
+                        const entries_ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), dispatch_ptr, items_ptr_off);
+                        const entries_ptr = c._ir_LOAD(ctx, c.IR_ADDR, entries_ptr_addr);
+
+                        // Index into entries array: entries_ptr + word_id * entry_size + code_ptr_offset
+                        const entry_byte_off = c.ir_const_addr(ctx, resolved.word_id * DispatchLayout.entry_size + DispatchLayout.code_ptr_offset);
+                        const code_ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), entries_ptr, entry_byte_off);
+                        const callee_code_ptr = c._ir_LOAD(ctx, c.IR_ADDR, code_ptr_addr);
+
+                        // Null-check code_ptr: fallback to interpreter if callee not compiled
+                        const null_addr = c.ir_const_addr(ctx, 0);
+                        const is_null = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), callee_code_ptr, null_addr);
+                        const if_null = c._ir_IF(ctx, is_null);
+
+                        // Cold path: callee not compiled, call interpreter fallback
+                        c._ir_IF_TRUE_cold(ctx, if_null);
+                        {
+                            JitContextLayout.ensureInit();
+                            const ctx_off = c.ir_const_addr(ctx, JitContextLayout.ctx_offset);
+                            const ctx_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
+                            const ctx_val = c._ir_LOAD(ctx, c.IR_ADDR, ctx_addr);
+                            const word_id_const = c.ir_const_addr(ctx, resolved.word_id);
+                            const fb_result = c._ir_CALL_2(ctx, c.IR_I32, state.interpreted_call_fn, ctx_val, word_id_const);
+                            emitCallbackPostCheck(state, fb_result, state.error_propagate_status);
+                        }
+                        const end_fallback = c._ir_END(ctx);
+
+                        // Hot path: callee is compiled, call directly
+                        c._ir_IF_FALSE(ctx, if_null);
+                        {
+                            const call_result = c._ir_CALL_1(ctx, c.IR_I32, callee_code_ptr, state.jit_ctx_ptr);
+                            emitCallbackPostCheck(state, call_result, call_result);
+                        }
+                        const end_compiled = c._ir_END(ctx);
+
+                        c._ir_MERGE_2(ctx, end_fallback, end_compiled);
+
+                        // Adjust abstract stack based on callee's known stack effect
+                        sp.* = sp.* - resolved.input_count + resolved.output_count;
+                        resetStackToPhysical(stack, sp.*);
                     }
                 }
             },
@@ -1303,32 +1511,96 @@ const JitContextLayout = struct {
 /// The compiled function signature: takes a single JitContext pointer.
 pub const CompiledFn = *const fn (*JitContext) callconv(.c) i32;
 
+/// Check whether any tail-position instruction is a self-call.
+/// "Tail position" means last instruction of the sequence, or last instruction
+/// inside a quotation argument to an `if` that is itself in tail position.
+fn hasSelfTailCall(instructions: []const Instruction, self_name: []const u8) bool {
+    if (instructions.len == 0) return false;
+    const last = instructions[instructions.len - 1];
+    switch (last.op) {
+        .call_word => |name| {
+            if (std.mem.eql(u8, name, self_name)) return true;
+            if (std.mem.eql(u8, name, "if")) {
+                // Check the two quotation literals preceding `if`
+                if (instructions.len < 3) return false;
+                const true_instr = instructions[instructions.len - 3];
+                const false_instr = instructions[instructions.len - 2];
+                const true_body = switch (true_instr.op) {
+                    .push_literal => |v| if (v == .quotation) v.quotation.instructions else return false,
+                    else => return false,
+                };
+                const false_body = switch (false_instr.op) {
+                    .push_literal => |v| if (v == .quotation) v.quotation.instructions else return false,
+                    else => return false,
+                };
+                return hasSelfTailCall(true_body, self_name) or hasSelfTailCall(false_body, self_name);
+            }
+            return false;
+        },
+        .push_literal => return false,
+    }
+}
+
+const PreScanFlags = struct {
+    needs_dispatch: bool = false,
+    needs_safepoint: bool = false,
+    needs_error_handling: bool = false,
+    needs_dynamic_vars: bool = false,
+    needs_iterators: bool = false,
+    needs_native_call: bool = false,
+    needs_param_validation: bool = false,
+
+    fn needsErrorPropagation(self: PreScanFlags) bool {
+        return self.needs_error_handling or self.needs_safepoint or
+            self.needs_dynamic_vars or self.needs_iterators or
+            self.needs_native_call or self.needs_dispatch or
+            self.needs_param_validation;
+    }
+};
+
 /// Recursively scan instructions and quotation bodies for dispatch calls
 /// and loop ops.
 fn preScanInstructions(
     instructions: []const Instruction,
     resolver: ?WordResolver,
-    needs_dispatch: *bool,
-    needs_safepoint: *bool,
+    flags: *PreScanFlags,
+    in_quotation: bool,
 ) IrCodegenError!void {
     for (instructions) |instr| {
         switch (instr.op) {
             .push_literal => |val| {
                 if (val == .quotation) {
-                    try preScanInstructions(val.quotation.instructions, resolver, needs_dispatch, needs_safepoint);
+                    try preScanInstructions(val.quotation.instructions, resolver, flags, true);
                 }
             },
             .call_word => |name| {
                 if (isLoopOp(name)) {
-                    needs_safepoint.* = true;
+                    flags.needs_safepoint = true;
+                } else if (isErrorHandlingOp(name)) {
+                    flags.needs_error_handling = true;
+                } else if (isDynamicVarOp(name)) {
+                    flags.needs_dynamic_vars = true;
+                } else if (isIteratorOp(name)) {
+                    flags.needs_iterators = true;
+                    const opcode = iteratorOpcodeFromName(name).?;
+                    if (iteratorEffects(opcode).dynamic) {
+                        flags.needs_param_validation = true;
+                    }
                 } else if (!isSupportedOp(name) and !isStackOp(name)) {
                     if (resolver) |res| {
-                        if (res.resolve(name, res.user_data)) |_| {
-                            needs_dispatch.* = true;
-                        } else {
+                        if (res.resolve(name, res.user_data)) |resolved| {
+                            if (resolved.native_fn_ptr != null) {
+                                flags.needs_native_call = true;
+                            } else {
+                                flags.needs_dispatch = true;
+                            }
+                            if (resolved.stack_effect_ptr != null) {
+                                flags.needs_param_validation = true;
+                            }
+                        } else if (!in_quotation) {
                             return IrCodegenError.NotCompilable;
                         }
-                    } else {
+                    } else if (!in_quotation) {
                         return IrCodegenError.NotCompilable;
                     }
                 }
@@ -1346,6 +1618,8 @@ pub fn compileWord(
     input_count: u8,
     output_count: u8,
     resolver: ?WordResolver,
+    self_name: ?[]const u8,
+    interp_ctx: ?*const Context,
 ) IrCodegenError!CompiledWord {
     ValueLayout.ensureInit();
 
@@ -1353,9 +1627,8 @@ pub fn compileWord(
 
     // Pre-scan: check if any call_word needs dispatch table resolution
     // or contains loops (which need safepoints).
-    var needs_dispatch = false;
-    var needs_safepoint = false;
-    try preScanInstructions(instructions, resolver, &needs_dispatch, &needs_safepoint);
+    var scan_flags = PreScanFlags{};
+    try preScanInstructions(instructions, resolver, &scan_flags, false);
 
     var ctx: c.ir_ctx = undefined;
     c.ir_init(&ctx, c.IR_FUNCTION | c.IR_OPT_FOLDING, c.IR_CONSTS_LIMIT_MIN, c.IR_INSNS_LIMIT_MIN);
@@ -1378,19 +1651,59 @@ pub fn compileWord(
     const capacity_param = c._ir_LOAD(&ctx, c.IR_ADDR, cap_addr);
 
     // Bake dispatch table pointer as a constant if dispatch calls are needed.
-    const dispatch_ptr = if (needs_dispatch)
+    const dispatch_ptr = if (scan_flags.needs_dispatch)
         c.ir_const_addr(&ctx, @intFromPtr(resolver.?.dispatch_table_ptr))
     else
         c.IR_UNUSED;
 
     // Bake safepoint function pointer as a constant if loops are present.
-    const safepoint_fn = if (needs_safepoint)
+    const safepoint_fn = if (scan_flags.needs_safepoint)
         c.ir_const_addr(&ctx, @intFromPtr(&jitSafepoint))
+    else
+        c.IR_UNUSED;
+
+    // Bake error handling callback pointers if recover/cleanup are used.
+    const recover_fn = if (scan_flags.needs_error_handling)
+        c.ir_const_addr(&ctx, @intFromPtr(&jitRecover))
+    else
+        c.IR_UNUSED;
+    const cleanup_fn = if (scan_flags.needs_error_handling)
+        c.ir_const_addr(&ctx, @intFromPtr(&jitCleanup))
+    else
+        c.IR_UNUSED;
+
+    const get_fn = if (scan_flags.needs_dynamic_vars)
+        c.ir_const_addr(&ctx, @intFromPtr(&jitGet))
+    else
+        c.IR_UNUSED;
+    const with_parameter_fn = if (scan_flags.needs_dynamic_vars)
+        c.ir_const_addr(&ctx, @intFromPtr(&jitWithParameter))
+    else
+        c.IR_UNUSED;
+
+    const iterator_fn = if (scan_flags.needs_iterators)
+        c.ir_const_addr(&ctx, @intFromPtr(&jitIteratorOp))
+    else
+        c.IR_UNUSED;
+
+    const native_call_fn = if (scan_flags.needs_native_call)
+        c.ir_const_addr(&ctx, @intFromPtr(&jitNativeCall))
+    else
+        c.IR_UNUSED;
+
+    const interpreted_call_fn = if (scan_flags.needs_dispatch)
+        c.ir_const_addr(&ctx, @intFromPtr(&jitInterpretedCall))
+    else
+        c.IR_UNUSED;
+
+    const validate_params_fn = if (scan_flags.needs_param_validation)
+        c.ir_const_addr(&ctx, @intFromPtr(&jitValidateParamEffects))
     else
         c.IR_UNUSED;
 
     const bail_status = c.ir_const_i32(&ctx, 1);
     const ok_status = c.ir_const_i32(&ctx, 0);
+    const error_propagate_status = c.ir_const_i32(&ctx, 2);
 
     // Load current stack depth
     const sp_val = c._ir_LOAD(&ctx, c.IR_ADDR, sp_ptr);
@@ -1447,11 +1760,41 @@ pub fn compileWord(
         .resolver = resolver,
         .jit_ctx_ptr = jit_ctx_ptr,
         .safepoint_fn = safepoint_fn,
+        .recover_fn = recover_fn,
+        .cleanup_fn = cleanup_fn,
+        .get_fn = get_fn,
+        .with_parameter_fn = with_parameter_fn,
+        .iterator_fn = iterator_fn,
+        .native_call_fn = native_call_fn,
+        .interpreted_call_fn = interpreted_call_fn,
+        .validate_params_fn = validate_params_fn,
+        .interp_ctx = interp_ctx,
+        .error_propagate_status = error_propagate_status,
     };
+
+    // If this word contains a self-tail-call, wrap the body in a LOOP_BEGIN
+    // so the self-call becomes a back-edge instead of a recursive native call.
+    if (self_name) |sn| {
+        if (hasSelfTailCall(instructions, sn)) {
+            const entry_end = c._ir_END(&ctx);
+            state.loop_begin_ref = c._ir_LOOP_BEGIN(&ctx, entry_end);
+            state.self_name = sn;
+            state.input_count = input_count;
+            scan_flags.needs_safepoint = true;
+            if (state.safepoint_fn == c.IR_UNUSED) {
+                state.safepoint_fn = c.ir_const_addr(&ctx, @intFromPtr(&jitSafepoint));
+                state.error_propagate_status = c.ir_const_i32(&ctx, 2);
+            }
+        }
+    }
 
     try compileInstructions(&state, instructions, &stack, &sp);
 
-    if (state.dynamic_call_emitted) {
+    if (state.diverged) {
+        // All paths loop back (no base case fell through).
+        // Emit unreachable fallback return.
+        c._ir_RETURN(&ctx, ok_status);
+    } else if (state.dynamic_call_emitted) {
         // The callee updated sp_ptr and the physical stack directly.
         // Just return success.
         c._ir_RETURN(&ctx, ok_status);
@@ -1480,13 +1823,22 @@ pub fn compileWord(
                 .quotation_body => return IrCodegenError.NotCompilable,
                 .raw_at_slot => |s| {
                     if (s != i) {
-                        emitCopySlot(&ctx, base_addr, s, i);
+                        // Check for swap pattern: stack[i] -> s and stack[s] -> i
+                        if (s < sp and stack[s] == .raw_at_slot and stack[s].raw_at_slot == i) {
+                            emitSwapSlots(&ctx, base_addr, i, s);
+                            stack[s] = .{ .raw_at_slot = s };
+                        } else {
+                            emitCopySlot(&ctx, base_addr, s, i);
+                        }
                     }
                 },
             }
         }
 
         // Update sp: new_sp = sp_val - input_count + output_count
+        // Always store back to sp_ptr because intermediate callbacks
+        // (compound word dispatch, iterator ops, native calls) may have
+        // written to sp_ptr during execution.
         if (input_count > output_count) {
             const sp_delta = c.ir_const_addr(&ctx, input_count - output_count);
             const new_sp = c.ir_fold2(&ctx, c.IR_OPT(c.IR_SUB, c.IR_ADDR), sp_val, sp_delta);
@@ -1495,8 +1847,9 @@ pub fn compileWord(
             const sp_delta = c.ir_const_addr(&ctx, output_count - input_count);
             const new_sp = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), sp_val, sp_delta);
             c._ir_STORE(&ctx, sp_ptr, new_sp);
+        } else {
+            c._ir_STORE(&ctx, sp_ptr, sp_val);
         }
-        // else input_count == output_count: sp unchanged
 
         c._ir_RETURN(&ctx, ok_status);
     }
@@ -1612,6 +1965,33 @@ fn emitEuclideanMod(
 // Safepoint
 // =============================================================================
 
+/// Store the current sp to memory and load the interpreter Context pointer
+/// from the JitContext struct. This is the standard preamble before calling
+/// any interpreter callback from compiled code.
+fn emitCallbackPreamble(state: *CompileState, sp: usize) c.ir_ref {
+    const ctx = state.ctx;
+    const sp_const = c.ir_const_addr(ctx, sp);
+    const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, sp_const);
+    c._ir_STORE(ctx, state.sp_ptr, new_sp);
+
+    JitContextLayout.ensureInit();
+    const ctx_off = c.ir_const_addr(ctx, JitContextLayout.ctx_offset);
+    const ctx_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
+    return c._ir_LOAD(ctx, c.IR_ADDR, ctx_addr);
+}
+
+/// Check if a callback returned non-zero and bail with the callback's return
+/// code if so. Used after interpreter callbacks from compiled code.
+fn emitCallbackPostCheck(state: *CompileState, call_result: c.ir_ref, return_status: c.ir_ref) void {
+    const ctx = state.ctx;
+    const zero_status = c.ir_const_i32(ctx, 0);
+    const call_failed = c.ir_fold2(ctx, c.IR_OPT(c.IR_NE, c.IR_BOOL), call_result, zero_status);
+    const if_bail = c._ir_IF(ctx, call_failed);
+    c._ir_IF_TRUE_cold(ctx, if_bail);
+    c._ir_RETURN(ctx, return_status);
+    c._ir_IF_FALSE(ctx, if_bail);
+}
+
 /// Emit a safepoint call at the current IR position. Loads the ctx field
 /// from the JitContext struct and calls jitSafepoint.
 fn emitSafepointCall(state: *CompileState) void {
@@ -1620,27 +2000,241 @@ fn emitSafepointCall(state: *CompileState) void {
     const ctx_off = c.ir_const_addr(state.ctx, JitContextLayout.ctx_offset);
     const ctx_addr = c.ir_fold2(state.ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
     const ctx_val = c._ir_LOAD(state.ctx, c.IR_ADDR, ctx_addr);
-    _ = c._ir_CALL_1(state.ctx, c.IR_VOID, state.safepoint_fn, ctx_val);
+    const call_result = c._ir_CALL_1(state.ctx, c.IR_I32, state.safepoint_fn, ctx_val);
+    emitCallbackPostCheck(state, call_result, state.error_propagate_status);
+}
+
+/// Emit a parameter effect validation call at the current IR position.
+/// Takes a stable pointer to the word's StackEffect and calls
+/// jitValidateParamEffects to check quotation arguments on the stack.
+fn emitParamValidation(state: *CompileState, effect_ptr: usize) void {
+    if (state.validate_params_fn == c.IR_UNUSED) return;
+    JitContextLayout.ensureInit();
+    const ctx_off = c.ir_const_addr(state.ctx, JitContextLayout.ctx_offset);
+    const ctx_addr = c.ir_fold2(state.ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
+    const ctx_val = c._ir_LOAD(state.ctx, c.IR_ADDR, ctx_addr);
+    const effect_const = c.ir_const_addr(state.ctx, effect_ptr);
+    const call_result = c._ir_CALL_2(state.ctx, c.IR_I32, state.validate_params_fn, ctx_val, effect_const);
+    emitCallbackPostCheck(state, call_result, state.error_propagate_status);
 }
 
 // =============================================================================
 // Trampoline
 // =============================================================================
 
-const Context = @import("context.zig").Context;
 const Scheduler = @import("scheduler.zig").Scheduler;
 
-fn jitSafepoint(ctx_raw: usize) callconv(.c) void {
-    if (ctx_raw == 0) return;
+const helpers = @import("primitives/helpers.zig");
+
+fn jitSafepoint(ctx_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 0;
     const ctx: *Context = @ptrFromInt(ctx_raw);
-    const scheduler: *Scheduler = ctx.scheduler orelse return;
-    if (scheduler.run_queue.items.len > 0) {
+    const scheduler: *Scheduler = ctx.scheduler orelse return 0;
+    const should_yield = scheduler.run_queue.items.len > 0 or scheduler.sleep_queue.count() > 0;
+    if (should_yield) {
         scheduler.yieldCurrentTask();
+    }
+    helpers.checkCancellation(ctx) catch |err| {
+        if (ctx.trace.trace_jit) {
+            const trace_mod = @import("trace.zig");
+            var tw = trace_mod.TraceWriter.init();
+            trace_mod.traceJitSafepoint(&tw, should_yield, true);
+        }
+        ctx.jit_pending_error = err;
+        return 2;
+    };
+    if (ctx.trace.trace_jit) {
+        const trace_mod = @import("trace.zig");
+        var tw = trace_mod.TraceWriter.init();
+        trace_mod.traceJitSafepoint(&tw, should_yield, false);
+    }
+    return 0;
+}
+
+const dynamic_vars_mod = @import("primitives/dynamic_vars.zig");
+
+fn jitGet(ctx_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    dynamic_vars_mod.nativeGet(ctx) catch |err| {
+        ctx.jit_pending_error = err;
+        return 2;
+    };
+    return 0;
+}
+
+fn jitWithParameter(ctx_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    dynamic_vars_mod.nativeWithParameter(ctx) catch |err| {
+        ctx.jit_pending_error = err;
+        return 2;
+    };
+    return 0;
+}
+
+const errors_mod = @import("primitives/errors.zig");
+
+fn jitRecover(ctx_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    errors_mod.nativeRecover(ctx) catch |err| {
+        ctx.jit_pending_error = err;
+        return 2;
+    };
+    return 0;
+}
+
+fn jitCleanup(ctx_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    errors_mod.nativeCleanup(ctx) catch |err| {
+        ctx.jit_pending_error = err;
+        return 2;
+    };
+    return 0;
+}
+
+const iterators_mod = @import("primitives/iterators.zig");
+const sequences_mod = @import("primitives/sequences.zig");
+
+fn jitValidateParamEffects(ctx_raw: usize, effect_ptr_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const effect: *const StackEffect = @ptrFromInt(effect_ptr_raw);
+    ctx.validateParameterEffects(effect) catch |err| {
+        ctx.jit_pending_error = err;
+        return 2;
+    };
+    return 0;
+}
+
+fn jitIteratorOp(ctx_raw: usize, opcode_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const opcode = std.meta.intToEnum(IteratorOpcode, opcode_raw) catch return 1;
+    const func: *const fn (*Context) anyerror!void = switch (opcode) {
+        .next => &iterators_mod.nativeNext,
+        .collect => &iterators_mod.nativeCollect,
+        .count => &iterators_mod.nativeCount,
+        .close_iterator => &iterators_mod.nativeCloseIterator,
+        .take => &sequences_mod.nativeTake,
+        .drop => &sequences_mod.nativeDrop,
+        .each => &sequences_mod.nativeEach,
+        .map => &sequences_mod.nativeMap,
+        .filter => &sequences_mod.nativeFilter,
+        .reduce => &sequences_mod.nativeReduce,
+    };
+    func(ctx) catch |err| {
+        ctx.jit_pending_error = err;
+        return 2;
+    };
+    return 0;
+}
+
+fn jitNativeCall(ctx_raw: usize, fn_ptr_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const func: *const fn (*Context) anyerror!void = @ptrFromInt(fn_ptr_raw);
+    func(ctx) catch |err| {
+        ctx.jit_pending_error = err;
+        return 2;
+    };
+    return 0;
+}
+
+fn jitCallQuotation(ctx_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const control = @import("primitives/control.zig");
+    control.nativeCall(ctx) catch |err| {
+        ctx.jit_pending_error = err;
+        return 2;
+    };
+    return 0;
+}
+
+fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const word_id: u32 = @intCast(word_id_raw);
+    const entry = ctx.jit_dispatch.get(word_id) orelse return 1;
+    const word_name = entry.word_name;
+    const word = ctx.lookupWord(word_name) orelse return 1;
+
+    ctx.pushCallFrame(word_name, 0, 0);
+
+    if (word.stack_effect) |effect| {
+        ctx.validateParameterEffects(&effect) catch |err| {
+            ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, err);
+            return 2;
+        };
+    }
+
+    const dispatch_helpers = @import("primitives/dispatch_helpers.zig");
+    const markers_mod = @import("primitives/markers.zig");
+
+    if (word.action == .compound) {
+        const has_generic = for (word.markers) |mk| {
+            if (markers_mod.isGenericMarker(mk)) break true;
+        } else false;
+
+        if (has_generic) {
+            const dispatched = dispatch_helpers.tryDispatchGenericWithPic(ctx, word_name, null) catch |err| {
+                ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, err);
+                return 2;
+            };
+            if (dispatched) {
+                ctx.wordSuccessCleanup(word_name, null) catch |err| {
+                    ctx.jit_pending_error = err;
+                    return 2;
+                };
+                return 0;
+            }
+            if (word.action.compound.len == 0) {
+                ctx.pending_error_message = "no method found for given argument types";
+                ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, error.TypeError);
+                return 2;
+            }
+        }
+    }
+
+    const result = blk: {
+        if (word.source_module) |mod| {
+            switch (word.action) {
+                .compound => |instrs| {
+                    ctx.pushModuleDepsFrame(mod) catch |e| break :blk @as(anyerror!void, e);
+                    defer ctx.popModuleDepsFrameTraced(mod);
+                    break :blk ctx.executeQuotationWithPic(.{ .instructions = instrs }, null);
+                },
+                .native => |func| break :blk func(ctx),
+            }
+        } else {
+            break :blk switch (word.action) {
+                .native => |func| func(ctx),
+                .compound => |instrs| ctx.executeQuotationWithPic(.{ .instructions = instrs }, null),
+            };
+        }
+    };
+
+    if (result) |_| {
+        ctx.consumePropagatedTailCall(word_name) catch |err| {
+            ctx.jit_pending_error = err;
+            return 2;
+        };
+        ctx.wordSuccessCleanup(word_name, word.stack_effect) catch |err| {
+            ctx.jit_pending_error = err;
+            return 2;
+        };
+        return 0;
+    } else |err| {
+        ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, err);
+        return 2;
     }
 }
 
 /// Result of attempting compiled execution.
-pub const ExecResult = enum { ok, bail };
+pub const ExecResult = enum { ok, bail, error_propagate };
 
 /// Execute a JIT-compiled word. The compiled function operates directly on
 /// the per-task Value stack: it reads inputs, checks fixnum tags, performs
@@ -1652,6 +2246,7 @@ pub fn executeCompiled(ctx: *Context, word_id: u32) ExecResult {
     const code_ptr = entry.code_ptr orelse return .bail;
 
     const func: CompiledFn = @ptrCast(@alignCast(code_ptr));
+    const saved_sp = ctx.stack.items.items.len;
     var jit_ctx = JitContext{
         .items_ptr = ctx.stack.items.items.ptr,
         .sp_ptr = &ctx.stack.items.items.len,
@@ -1660,7 +2255,14 @@ pub fn executeCompiled(ctx: *Context, word_id: u32) ExecResult {
     };
     const status = func(&jit_ctx);
 
-    return if (status == 0) .ok else .bail;
+    return switch (status) {
+        0 => .ok,
+        2 => .error_propagate,
+        else => blk: {
+            ctx.stack.items.items.len = saved_sp;
+            break :blk .bail;
+        },
+    };
 }
 
 // =============================================================================
@@ -1718,7 +2320,7 @@ fn callCompiledValues(func: CompiledFn, values: []Value, sp: *usize) i32 {
 
 test "compile double: 2 *" {
     const instrs = makeInstructions(.{ @as(i64, 2), "*" });
-    const result = try compileWord(&instrs, 1, 1, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1731,7 +2333,7 @@ test "compile double: 2 *" {
 
 test "compile (a+3)*4" {
     const instrs = makeInstructions(.{ @as(i64, 3), "+", @as(i64, 4), "*" });
-    const result = try compileWord(&instrs, 1, 1, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1742,7 +2344,7 @@ test "compile (a+3)*4" {
 
 test "compile a+b with two inputs" {
     const instrs = makeInstructions(.{"+"});
-    const result = try compileWord(&instrs, 2, 1, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1753,7 +2355,7 @@ test "compile a+b with two inputs" {
 
 test "overflow bails out" {
     const instrs = makeInstructions(.{ std.math.maxInt(i64), "+" });
-    const result = try compileWord(&instrs, 1, 1, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1765,7 +2367,7 @@ test "overflow bails out" {
 
 test "overflow preserves sp" {
     const instrs = makeInstructions(.{ std.math.maxInt(i64), "+" });
-    const result = try compileWord(&instrs, 1, 1, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1778,7 +2380,7 @@ test "overflow preserves sp" {
 
 test "division by zero bails out" {
     const instrs = makeInstructions(.{"/"});
-    const result = try compileWord(&instrs, 2, 1, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1790,7 +2392,7 @@ test "division by zero bails out" {
 
 test "division minInt/-1 bails out" {
     const instrs = makeInstructions(.{"/"});
-    const result = try compileWord(&instrs, 2, 1, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1800,7 +2402,7 @@ test "division minInt/-1 bails out" {
 
 test "bail on non-fixnum input" {
     const instrs = makeInstructions(.{ @as(i64, 1), "+" });
-    const result = try compileWord(&instrs, 1, 1, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1813,7 +2415,7 @@ test "bail on non-fixnum input" {
 
 test "bail on stack underflow" {
     const instrs = makeInstructions(.{"+"});
-    const result = try compileWord(&instrs, 2, 1, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1828,7 +2430,7 @@ test "compile string literal" {
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = .{ .string = "hello" } }, .line = 1 },
     };
-    const result = try compileWord(&instrs, 0, 1, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1845,7 +2447,7 @@ test "compile float literal" {
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = .{ .float = 3.14 } }, .line = 1 },
     };
-    const result = try compileWord(&instrs, 0, 1, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1862,7 +2464,7 @@ test "compile boolean literal" {
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = .{ .boolean = true } }, .line = 1 },
     };
-    const result = try compileWord(&instrs, 0, 1, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1879,7 +2481,7 @@ test "compile symbol literal" {
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = .{ .symbol = "foo" } }, .line = 1 },
     };
-    const result = try compileWord(&instrs, 0, 1, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1896,7 +2498,7 @@ test "compile unit literal" {
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = .unit }, .line = 1 },
     };
-    const result = try compileWord(&instrs, 0, 1, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1913,7 +2515,7 @@ test "arithmetic on opaque operand bails at runtime" {
         .{ .op = .{ .push_literal = .{ .string = "hello" } }, .line = 1 },
         .{ .op = .{ .call_word = "+" }, .line = 2 },
     };
-    const result = try compileWord(&instrs, 1, 1, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1927,7 +2529,7 @@ test "arithmetic on opaque operand bails at runtime" {
 
 test "bail on float input to arithmetic" {
     const instrs = makeInstructions(.{ @as(i64, 1), "+" });
-    const result = try compileWord(&instrs, 1, 1, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1940,7 +2542,7 @@ test "bail on float input to arithmetic" {
 
 test "bail on boolean input to arithmetic" {
     const instrs = makeInstructions(.{ @as(i64, 1), "+" });
-    const result = try compileWord(&instrs, 1, 1, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1955,7 +2557,7 @@ test "fixnum literal still works after refactor" {
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = .{ .fixnum = 42 } }, .line = 1 },
     };
-    const result = try compileWord(&instrs, 0, 1, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1972,12 +2574,12 @@ test "reject non-compilable: unsupported word" {
     const instrs = [_]Instruction{
         .{ .op = .{ .call_word = "print" }, .line = 1 },
     };
-    try testing.expectError(IrCodegenError.NotCompilable, compileWord(&instrs, 1, 1, null));
+    try testing.expectError(IrCodegenError.NotCompilable, compileWord(&instrs, 1, 1, null, null, null));
 }
 
 test "compile with output_count 2" {
     const instrs = makeInstructions(.{ @as(i64, 10), @as(i64, 20) });
-    const result = try compileWord(&instrs, 0, 2, null);
+    const result = try compileWord(&instrs, 0, 2, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -1992,7 +2594,7 @@ test "compile with output_count 2" {
 
 test "rem with div-by-zero guard" {
     const instrs = makeInstructions(.{"rem"});
-    const result = try compileWord(&instrs, 2, 1, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -2006,7 +2608,7 @@ test "rem with div-by-zero guard" {
 
 test "compile dup on fixnum" {
     const instrs = makeInstructions(.{"dup"});
-    const result = try compileWord(&instrs, 1, 2, null);
+    const result = try compileWord(&instrs, 1, 2, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -2022,7 +2624,7 @@ test "compile dup on fixnum" {
 
 test "compile drop on fixnum" {
     const instrs = makeInstructions(.{"drop"});
-    const result = try compileWord(&instrs, 2, 1, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -2036,7 +2638,7 @@ test "compile drop on fixnum" {
 
 test "compile swap on fixnums" {
     const instrs = makeInstructions(.{"swap"});
-    const result = try compileWord(&instrs, 2, 2, null);
+    const result = try compileWord(&instrs, 2, 2, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -2051,7 +2653,7 @@ test "compile swap on fixnums" {
 
 test "compile over on fixnums" {
     const instrs = makeInstructions(.{"over"});
-    const result = try compileWord(&instrs, 2, 3, null);
+    const result = try compileWord(&instrs, 2, 3, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -2069,7 +2671,7 @@ test "compile over on fixnums" {
 
 test "compile dup * (square)" {
     const instrs = makeInstructions(.{ "dup", "*" });
-    const result = try compileWord(&instrs, 1, 1, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -2082,7 +2684,7 @@ test "compile dup * (square)" {
 
 test "compile swap - (reverse subtract)" {
     const instrs = makeInstructions(.{ "swap", "-" });
-    const result = try compileWord(&instrs, 2, 1, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -2093,7 +2695,7 @@ test "compile swap - (reverse subtract)" {
 
 test "compile swap drop (nip)" {
     const instrs = makeInstructions(.{ "swap", "drop" });
-    const result = try compileWord(&instrs, 2, 1, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -2107,7 +2709,7 @@ test "compile non-fixnum literal dup" {
         .{ .op = .{ .push_literal = .{ .string = "hello" } }, .line = 1 },
         .{ .op = .{ .call_word = "dup" }, .line = 2 },
     };
-    const result = try compileWord(&instrs, 0, 2, null);
+    const result = try compileWord(&instrs, 0, 2, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -2128,7 +2730,7 @@ test "compile non-fixnum literal swap" {
         .{ .op = .{ .push_literal = .{ .string = "bbb" } }, .line = 2 },
         .{ .op = .{ .call_word = "swap" }, .line = 3 },
     };
-    const result = try compileWord(&instrs, 0, 2, null);
+    const result = try compileWord(&instrs, 0, 2, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -2145,7 +2747,7 @@ test "compile non-fixnum literal swap" {
 
 test "compile = comparison" {
     const instrs = makeInstructions(.{"="});
-    const result = try compileWord(&instrs, 2, 1, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -2171,7 +2773,7 @@ test "compile = comparison" {
 
 test "compile < comparison" {
     const instrs = makeInstructions(.{"<"});
-    const result = try compileWord(&instrs, 2, 1, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -2195,7 +2797,7 @@ test "compile < comparison" {
 
 test "compile > comparison" {
     const instrs = makeInstructions(.{">"});
-    const result = try compileWord(&instrs, 2, 1, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -2219,7 +2821,7 @@ test "compile > comparison" {
 
 test "compile comparison on non-fixnum bails" {
     const instrs = makeInstructions(.{"="});
-    const result = try compileWord(&instrs, 2, 1, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -2242,7 +2844,7 @@ test "compile if with bool condition" {
         .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
         .{ .op = .{ .call_word = "if" }, .line = 4 },
     };
-    const result = try compileWord(&instrs, 0, 1, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -2267,7 +2869,7 @@ test "compile if with false condition" {
         .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
         .{ .op = .{ .call_word = "if" }, .line = 4 },
     };
-    const result = try compileWord(&instrs, 0, 1, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -2292,7 +2894,7 @@ test "compile comparison + if" {
         .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
         .{ .op = .{ .call_word = "if" }, .line = 4 },
     };
-    const result = try compileWord(&instrs, 2, 1, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -2331,7 +2933,7 @@ test "compile if with arithmetic in branches" {
         .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
         .{ .op = .{ .call_word = "if" }, .line = 4 },
     };
-    const result = try compileWord(&instrs, 0, 1, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -2356,7 +2958,7 @@ test "compile if with stack shape mismatch fails" {
         .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
         .{ .op = .{ .call_word = "if" }, .line = 4 },
     };
-    try testing.expectError(IrCodegenError.StackShapeMismatch, compileWord(&instrs, 0, 1, null));
+    try testing.expectError(IrCodegenError.StackShapeMismatch, compileWord(&instrs, 0, 1, null, null, null));
 }
 
 test "compile if with non-compilable body fails" {
@@ -2372,5 +2974,5 @@ test "compile if with non-compilable body fails" {
         .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
         .{ .op = .{ .call_word = "if" }, .line = 4 },
     };
-    try testing.expectError(IrCodegenError.NotCompilable, compileWord(&instrs, 0, 1, null));
+    try testing.expectError(IrCodegenError.NotCompilable, compileWord(&instrs, 0, 1, null, null, null));
 }

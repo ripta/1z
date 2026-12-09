@@ -179,6 +179,10 @@ pub const Context = struct {
     dispatch: DispatchTable,
     /// JIT dispatch table mapping word IDs to compiled code pointers.
     jit_dispatch: JitDispatchTable,
+    /// Pending error from a JIT error-handling callback (recover/cleanup).
+    /// Set by the callback when it returns error_propagate status, consumed
+    /// by the interpreter dispatch loop.
+    jit_pending_error: ?anyerror = null,
     /// PIC cache mapping instruction slice pointers to their PIC tables.
     /// Lazily populated on first generic dispatch through a compound word body.
     pic_cache: std.AutoHashMapUnmanaged(usize, *PicTable) = .{},
@@ -215,6 +219,10 @@ pub const Context = struct {
     /// ancestor scopes, up to the root context which holds primitives and
     /// prelude words.
     parent_context: ?*const Context = null,
+    /// When true, every word defined via defineWord is automatically
+    /// JIT-compiled. Compilation failures are silently ignored and the
+    /// word falls back to the interpreter. Set via the -Djit-all build option.
+    compile_all: bool = false,
 
     /// Returns true when the instruction sequence ends with a call to `;`,
     /// which means it is a word definition and should be executed even in
@@ -663,6 +671,68 @@ pub const Context = struct {
         } else {
             try self.dictionary.put(name, def);
         }
+
+        if (self.compile_all) {
+            self.tryAutoCompile(name, def);
+        }
+    }
+
+    /// Attempt JIT compilation of a newly defined word. Silently ignores
+    /// all errors so the word falls back to the interpreter.
+    fn tryAutoCompile(self: *Context, name: []const u8, def: WordDefinition) void {
+        const instrs = switch (def.action) {
+            .compound => |i| i,
+            .native => return,
+        };
+
+        const effect = def.stack_effect orelse return;
+
+        for (def.markers) |mk| {
+            if (markers_mod.isParseTimeOnlyMarker(mk)) return;
+            if (markers_mod.isParseTimeMarker(mk)) return;
+            if (markers_mod.isGenericMarker(mk)) return;
+        }
+
+        if (stack_effect_mod.hasAnyRowVariable(effect)) return;
+
+        const input_count: u8 = @intCast(effect.inputs.len);
+        const output_count: u8 = @intCast(effect.outputs.len);
+
+        var resolver_ctx = ResolverState{ .context = self };
+        const resolver = ir_codegen.WordResolver{
+            .resolve = &resolveWordForDispatch,
+            .user_data = @ptrCast(&resolver_ctx),
+            .dispatch_table_ptr = @ptrCast(&self.jit_dispatch),
+        };
+
+        const compiled = ir_codegen.compileWord(instrs, input_count, output_count, resolver, name, self) catch return;
+
+        const final_id = if (def.word_id) |existing_id| blk: {
+            if (self.jit_dispatch.get(existing_id) != null) {
+                self.jit_dispatch.update(existing_id, compiled.code_ptr, compiled.jit_buf);
+                break :blk existing_id;
+            }
+            const new_id = self.jit_dispatch.assignId(name) catch {
+                compiled.jit_buf.deinit();
+                return;
+            };
+            self.jit_dispatch.update(new_id, compiled.code_ptr, compiled.jit_buf);
+            propagateWordId(self, name, new_id);
+            break :blk new_id;
+        } else blk: {
+            const new_id = self.jit_dispatch.assignId(name) catch {
+                compiled.jit_buf.deinit();
+                return;
+            };
+            self.jit_dispatch.update(new_id, compiled.code_ptr, compiled.jit_buf);
+            propagateWordId(self, name, new_id);
+            break :blk new_id;
+        };
+
+        if (self.trace.trace_jit) {
+            var tw = trace_mod.TraceWriter.init();
+            trace_mod.traceJitCompile(&tw, name, final_id);
+        }
     }
 
     /// Define a word via `import`. Writes to the import frame tracked by
@@ -737,6 +807,43 @@ pub const Context = struct {
                 if (ctx.local_frames.items[j].get(name)) |def| return def;
             }
             if (ctx.dictionary.get(name)) |def| return def;
+            ancestor = ctx.parent_context;
+        }
+
+        return null;
+    }
+
+    /// Look up a word and return a stable pointer to its stack effect field.
+    /// Used by the JIT compiler to bake effect pointers as compile-time constants.
+    pub fn lookupWordStackEffectPtr(self: *const Context, name: []const u8) ?*const StackEffect {
+        var i = self.local_frames.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.local_frames.items[i].getPtr(name)) |def| {
+                if (def.stack_effect) |*eff| return eff;
+                return null;
+            }
+        }
+
+        if (self.dictionary.getPtr(name)) |def| {
+            if (def.stack_effect) |*eff| return eff;
+            return null;
+        }
+
+        var ancestor = self.parent_context;
+        while (ancestor) |ctx| {
+            var j = ctx.local_frames.items.len;
+            while (j > 0) {
+                j -= 1;
+                if (ctx.local_frames.items[j].getPtr(name)) |def| {
+                    if (def.stack_effect) |*eff| return eff;
+                    return null;
+                }
+            }
+            if (ctx.dictionary.getPtr(name)) |def| {
+                if (def.stack_effect) |*eff| return eff;
+                return null;
+            }
             ancestor = ctx.parent_context;
         }
 
@@ -1050,7 +1157,7 @@ pub const Context = struct {
     }
 
     /// Push a call frame onto the call stack.
-    fn pushCallFrame(self: *Context, word_name: []const u8, line: usize, column: usize) void {
+    pub fn pushCallFrame(self: *Context, word_name: []const u8, line: usize, column: usize) void {
         self.call_stack.append(self.allocator, .{
             .word_name = word_name,
             .line = line,
@@ -1595,7 +1702,7 @@ pub const Context = struct {
     /// Uses static analysis to infer the quotation's stack delta and compares
     /// against the expected effect from the parameter annotation.
     /// Also validates that row variables in quotation effects are defined in the word's effect.
-    fn validateParameterEffects(self: *Context, effect: *const StackEffect) !void {
+    pub fn validateParameterEffects(self: *Context, effect: *const StackEffect) !void {
         // First, validate that all row variables in quotation effects are defined
         for (effect.inputs) |param| {
             if (param.quotation_effect) |quot_effect| {
@@ -1795,7 +1902,7 @@ pub const Context = struct {
     }
 
     /// Execute a quotation with an optional PIC table for inline caching.
-    fn executeQuotationWithPic(self: *Context, quotation: Quotation, pic_table: ?*PicTable) anyerror!void {
+    pub fn executeQuotationWithPic(self: *Context, quotation: Quotation, pic_table: ?*PicTable) anyerror!void {
         var current_instructions = quotation.instructions;
         var current_pic = pic_table;
         var current_module: ?*const value_mod.Module = null;
@@ -1924,7 +2031,7 @@ pub const Context = struct {
 
     /// End benchmark profiling, capture the call stack, pop the call frame,
     /// and propagate the error.
-    fn wordErrorCleanup(self: *Context, name: []const u8, err: anyerror) anyerror {
+    pub fn wordErrorCleanup(self: *Context, name: []const u8, err: anyerror) anyerror {
         if (self.benchmark) |b| b.endWordProfile(self.allocator, name);
         self.captureCallStackOnError(err);
         self.popCallFrame();
@@ -1933,7 +2040,7 @@ pub const Context = struct {
 
     /// Validate the stack effect (if declared), end benchmark profiling with
     /// peak-depth update, and pop the call frame.
-    fn wordSuccessCleanup(self: *Context, name: []const u8, stack_effect: ?StackEffect) !void {
+    pub fn wordSuccessCleanup(self: *Context, name: []const u8, stack_effect: ?StackEffect) !void {
         if (stack_effect) |effect| {
             const depth_after = self.stack.depth();
             if (depth_after < effect.concreteOutputCount()) {
@@ -1952,7 +2059,7 @@ pub const Context = struct {
 
     /// Pop a module deps local frame, emitting a trace log when module
     /// tracing is enabled.
-    fn popModuleDepsFrameTraced(self: *Context, mod: *const value_mod.Module) void {
+    pub fn popModuleDepsFrameTraced(self: *Context, mod: *const value_mod.Module) void {
         if (self.trace.trace_modules) {
             var tw = trace_mod.TraceWriter.init();
             trace_mod.traceModuleDepsPop(&tw, mod.name);
@@ -1981,7 +2088,7 @@ pub const Context = struct {
     /// via executeQuotationInline, consume it: pop the dangling call frame
     /// and execute the deferred instructions normally. This prevents invalid
     /// call stack frames from accumulating without bound.
-    fn consumePropagatedTailCall(self: *Context, name: []const u8) anyerror!void {
+    pub fn consumePropagatedTailCall(self: *Context, name: []const u8) anyerror!void {
         const tci = self.tail_call_instructions orelse return;
         self.popCallFrame();
         self.tail_call_instructions = null;
@@ -2040,9 +2147,28 @@ pub const Context = struct {
 
                         // Try JIT-compiled dispatch before interpreter path
                         if (word.word_id) |wid| {
-                            if (ir_codegen.executeCompiled(self, wid) == .ok) {
-                                if (self.benchmark) |bm| bm.endWordProfile(self.allocator, name);
-                                continue;
+                            if (word.stack_effect) |effect| {
+                                self.validateParameterEffects(&effect) catch |err| {
+                                    self.pushCallFrame(name, instr.line, instr.column);
+                                    return self.wordErrorCleanup(name, err);
+                                };
+                            }
+                            const jit_result = ir_codegen.executeCompiled(self, wid);
+                            if (self.trace.trace_jit) {
+                                var tw = trace_mod.TraceWriter.init();
+                                trace_mod.traceJitDispatch(&tw, name, wid, jit_result != .bail);
+                            }
+                            switch (jit_result) {
+                                .ok => {
+                                    if (self.benchmark) |bm| bm.endWordProfile(self.allocator, name);
+                                    continue;
+                                },
+                                .error_propagate => {
+                                    const err = self.jit_pending_error orelse error.UserThrown;
+                                    self.jit_pending_error = null;
+                                    return err;
+                                },
+                                .bail => {},
                             }
                         }
 
@@ -2237,6 +2363,80 @@ pub const Context = struct {
         }) catch {};
     }
 };
+
+// =============================================================================
+// JIT auto-compile helpers (used by Context.tryAutoCompile)
+// =============================================================================
+
+const ResolverState = struct {
+    context: *Context,
+};
+
+fn resolveWordForDispatch(name: []const u8, user_data: *anyopaque) ?ir_codegen.ResolvedWord {
+    const state: *ResolverState = @ptrCast(@alignCast(user_data));
+    const ctx = state.context;
+    const callee = ctx.lookupWord(name) orelse return null;
+
+    switch (callee.action) {
+        .compound => {},
+        .native => |func| {
+            const effect = callee.stack_effect orelse return null;
+            if (stack_effect_mod.hasAnyRowVariable(effect)) return null;
+            return ir_codegen.ResolvedWord{
+                .word_id = 0,
+                .input_count = @intCast(effect.inputs.len),
+                .output_count = @intCast(effect.outputs.len),
+                .native_fn_ptr = @intFromPtr(func),
+            };
+        },
+    }
+
+    const effect = callee.stack_effect orelse return null;
+    if (stack_effect_mod.hasAnyRowVariable(effect)) return null;
+
+    const word_id = if (callee.word_id) |id| id else blk: {
+        const id = ctx.jit_dispatch.assignId(name) catch return null;
+        propagateWordId(ctx, name, id);
+        break :blk id;
+    };
+
+    return ir_codegen.ResolvedWord{
+        .word_id = word_id,
+        .input_count = @intCast(effect.inputs.len),
+        .output_count = @intCast(effect.outputs.len),
+    };
+}
+
+fn propagateWordId(ctx: *Context, name: []const u8, word_id: u32) void {
+    var i = ctx.local_frames.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (ctx.local_frames.items[i].getPtr(name)) |entry| {
+            entry.word_id = word_id;
+            return;
+        }
+    }
+    if (ctx.dictionary.entries.getPtr(name)) |entry| {
+        entry.word_id = word_id;
+        return;
+    }
+    var ancestor = ctx.parent_context;
+    while (ancestor) |anc| {
+        var j = anc.local_frames.items.len;
+        while (j > 0) {
+            j -= 1;
+            if (anc.local_frames.items[j].getPtr(name)) |entry| {
+                entry.word_id = word_id;
+                return;
+            }
+        }
+        if (anc.dictionary.entries.getPtr(name)) |entry| {
+            entry.word_id = word_id;
+            return;
+        }
+        ancestor = anc.parent_context;
+    }
+}
 
 // =============================================================================
 // Tests
