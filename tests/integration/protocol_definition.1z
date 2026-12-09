@@ -2,7 +2,7 @@ use "testing" ;
 
 \ -- Iterable protocol --
 
-iterable: protocol{ >iterator } ;
+iterable: protocol{ >iterator: } ;
 
 \ Define a simple wrapper type and implement >iterator for it
 my-list: virtual{ array } ;
@@ -18,7 +18,7 @@ test-iterable-validates: ( -- ) [
 
 \ -- Custom protocol with multiple methods --
 
-shapeful: protocol{ perimeter area } ;
+shapeful: protocol{ perimeter: area: } ;
 
 circle: virtual{ fixnum } ;
 
@@ -47,7 +47,7 @@ test-shapeful-methods-work: ( -- ) [
 
 \ -- Single-method protocol --
 
-printable: protocol{ inspect } ;
+printable: protocol{ inspect: } ;
 
 my-label: virtual{ string } ;
 
@@ -64,7 +64,7 @@ test-single-method-validates: ( -- ) [
 
 \ -- Validation failure --
 
-showable: protocol{ show } ;
+showable: protocol{ show: } ;
 
 my-thing: virtual{ fixnum } ;
 
@@ -93,6 +93,160 @@ test-iterable-each: ( -- ) [
   6 "user-defined >iterator works with #reduce" assert=
 ] ;
 
+\ -- Typed protocol with self in both positions (same-type) --
+
+self-addable: protocol{ add: ( a: self b: self -- result ) } ;
+
+my-num: virtual{ fixnum } ;
+
+add: generic ( a b -- c ) [ drop ] ;
+
+add: method{ my-num my-num } [
+  unmake-my-num swap unmake-my-num + >my-num
+] ;
+
+test-typed-self-both: ( -- ) [
+  my-num: self-addable
+  t "typed protocol with self in both positions validates" assert-true
+] ;
+
+\ -- Typed protocol with self and any (cross-type) --
+
+scalable: protocol{ scale: ( a: self b: any -- result ) } ;
+
+scale: generic ( a b -- c ) [ drop ] ;
+
+scale: method{ my-num fixnum } [
+  swap unmake-my-num * >my-num
+] ;
+
+test-typed-self-any: ( -- ) [
+  my-num: scalable
+  t "typed protocol with self and any validates" assert-true
+] ;
+
+\ -- Mixed bare + typed methods in one protocol --
+
+inspect: method{ my-num } [
+  unmake-my-num inspect
+] ;
+
+mixed-proto: protocol{ inspect: add: ( a: self b: self -- result ) } ;
+
+test-mixed-protocol: ( -- ) [
+  my-num: mixed-proto
+  t "mixed bare + typed methods in one protocol validates" assert-true
+] ;
+
+\ -- Validation failure for typed protocol (missing cross-type registration) --
+
+cross-scalable: protocol{ scale: ( a: self b: fixnum -- result ) } ;
+
+my-other: virtual{ fixnum } ;
+
+test-typed-protocol-failure: ( -- ) [
+  [ my-other: cross-scalable ] "typed protocol fails for missing cross-type method" assert-error
+] ;
+
+\ -- Backward compat: bare symbol still checks unary/same-type-binary --
+
+bare-proto: protocol{ inspect: } ;
+
+test-bare-backward-compat: ( -- ) [
+  my-label: bare-proto
+  t "bare symbol backward compat validates" assert-true
+] ;
+
+\ -- Cross-type arithmetic protocol (positive) --
+
+cross-arith: protocol{
+  add: ( a: self b: any -- result )
+  mul: ( a: self b: any -- result )
+} ;
+
+ca-val: virtual{ fixnum } ;
+
+mul: generic ( a b -- c ) [ drop ] ;
+
+add: method{ ca-val fixnum } [
+  swap unmake-ca-val + >ca-val
+] ;
+
+mul: method{ ca-val fixnum } [
+  swap unmake-ca-val * >ca-val
+] ;
+
+test-cross-arith-validates: ( -- ) [
+  ca-val: cross-arith
+  t "cross-type arithmetic protocol validates with any" assert-true
+] ;
+
+\ -- any in first position (positive) --
+
+left-any-proto: protocol{ combine: ( a: any b: self -- result ) } ;
+
+combine: generic ( a b -- c ) [ drop ] ;
+
+la-val: virtual{ fixnum } ;
+
+combine: method{ fixnum la-val } [
+  unmake-la-val + >la-val
+] ;
+
+test-left-any-validates: ( -- ) [
+  la-val: left-any-proto
+  t "protocol with any in first position validates" assert-true
+] ;
+
+\ -- any wildcard with no matching registration (negative) --
+
+any-missing-proto: protocol{ transform: ( a: self b: any -- result ) } ;
+
+transform: generic ( a b -- c ) [ drop ] ;
+
+am-val: virtual{ fixnum } ;
+
+test-any-no-registration: ( -- ) [
+  [ am-val: any-missing-proto ] "any wildcard with no registration throws" assert-error
+] ;
+
+\ -- Multiple any-typed methods, partial registration (negative) --
+
+multi-any-proto: protocol{
+  op-a: ( a: self b: any -- result )
+  op-b: ( a: self b: any -- result )
+} ;
+
+op-a: generic ( a b -- c ) [ drop ] ;
+op-b: generic ( a b -- c ) [ drop ] ;
+
+ma-val: virtual{ fixnum } ;
+
+op-a: method{ ma-val fixnum } [
+  swap unmake-ma-val + >ma-val
+] ;
+
+test-partial-any-methods: ( -- ) [
+  [ ma-val: multi-any-proto ] "partial any-typed methods throws for missing method" assert-error
+] ;
+
+\ -- Error message content for cross-type failure --
+
+err-proto: protocol{ missing-op: ( a: self b: any -- result ) } ;
+
+missing-op: generic ( a b -- c ) [ drop ] ;
+
+err-val: virtual{ fixnum } ;
+
+test-error-message-content: ( -- ) [
+  [ err-val: err-proto ] [ ] recover
+  dup "error-type" @get protocol-error: "error type is protocol-error" assert=
+  "message" @get
+  dup "err-val" #in? "error message contains type name" assert-true
+  dup "missing-op" #in? "error message contains method name" assert-true
+  "err-proto" #in? "error message contains protocol name" assert-true
+] ;
+
 \ -- Run all tests --
 
 test-iterable-validates
@@ -104,3 +258,13 @@ test-shapeful-methods-work
 test-single-method-validates
 test-protocol-failure-throws
 test-protocol-failure-error-type
+test-typed-self-both
+test-typed-self-any
+test-mixed-protocol
+test-typed-protocol-failure
+test-bare-backward-compat
+test-cross-arith-validates
+test-left-any-validates
+test-any-no-registration
+test-partial-any-methods
+test-error-message-content
