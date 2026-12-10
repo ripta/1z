@@ -40,6 +40,7 @@ pub fn build(b: *std.Build) void {
     lsp_module.addCSourceFile(.{ .file = b.path("ext/toy/toy.c"), .flags = &.{} });
     lsp_module.addIncludePath(b.path("ext/toy"));
     lsp_module.linkSystemLibrary("ffi", .{});
+    addFfiIncludePath(b, lsp_module, target);
     addIrSources(b, lsp_module);
     lsp_module.addOptions("build_options", options);
 
@@ -62,6 +63,7 @@ pub fn build(b: *std.Build) void {
     capi_static_module.addCSourceFile(.{ .file = b.path("ext/toy/toy.c"), .flags = &.{} });
     capi_static_module.addIncludePath(b.path("ext/toy"));
     capi_static_module.linkSystemLibrary("ffi", .{});
+    addFfiIncludePath(b, capi_static_module, target);
     addIrSources(b, capi_static_module);
     capi_static_module.addOptions("build_options", options);
 
@@ -85,6 +87,7 @@ pub fn build(b: *std.Build) void {
     capi_shared_module.addCSourceFile(.{ .file = b.path("ext/toy/toy.c"), .flags = &.{} });
     capi_shared_module.addIncludePath(b.path("ext/toy"));
     capi_shared_module.linkSystemLibrary("ffi", .{});
+    addFfiIncludePath(b, capi_shared_module, target);
     addIrSources(b, capi_shared_module);
     capi_shared_module.addOptions("build_options", options);
 
@@ -146,6 +149,7 @@ pub fn build(b: *std.Build) void {
         .root_module = test_module,
     });
     const run_lib_unit_tests = b.addRunArtifact(lib_unit_tests);
+    restoreHostDeveloperDir(b, run_lib_unit_tests);
 
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_lib_unit_tests.step);
@@ -317,21 +321,53 @@ const ExeRunner = struct {
         run.setName(b.fmt("run {s} {s}", .{ self.name, name }));
         run.step.dependOn(self.install);
         run.addFileInput(self.stamp);
+        restoreHostDeveloperDir(b, run);
         return run;
     }
 };
+
+/// Give `run` the host's real `DEVELOPER_DIR`, for a step whose program shells out to the toolchain.
+///
+/// Zig picks a macOS SDK by matching the running OS and offers no override, so the Makefile hands
+/// it a `DEVELOPER_DIR` that xcrun rejects. Zig's own compile steps need that, and it has to be on
+/// zig's command line, because the build runner links before this file ever runs.
+///
+/// Everything the build then runs inherits the same rejected path and finds no SDK at all.
+/// `ONEZ_HOST_DEVELOPER_DIR` carries the real one past the override, for the spawned steps alone.
+fn restoreHostDeveloperDir(b: *std.Build, run: *std.Build.Step.Run) void {
+    const host = b.graph.env_map.get("ONEZ_HOST_DEVELOPER_DIR") orelse return;
+    if (host.len == 0) return;
+    run.setEnvironmentVariable("DEVELOPER_DIR", host);
+}
+
+/// The macOS SDK the build reads headers and stub libraries out of.
+///
+/// `ONEZ_MACOS_SDK` names it outright. Zig picks an SDK by matching the running OS and offers no
+/// override, and on a host whose newest SDK it cannot consume the only way through is to stop
+/// asking and name one. Unset, this falls back to whatever Zig would have chosen.
+fn macosSdk(b: *std.Build, target: std.Build.ResolvedTarget) ?[]const u8 {
+    if (b.graph.env_map.get("ONEZ_MACOS_SDK")) |pinned| {
+        if (pinned.len > 0) return pinned;
+    }
+    return std.zig.system.darwin.getSdk(b.allocator, &target.result);
+}
 
 fn addFfiIncludePath(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget) void {
     // @cInclude("ffi.h") needs an extra include path on macOS where the
     // SDK places ffi.h under <sysroot>/usr/include/ffi/.  On Linux the
     // header is already in the default multiarch search path.
-    if (target.result.os.tag.isDarwin()) {
-        if (std.zig.system.darwin.getSdk(b.allocator, &target.result)) |sdk| {
-            module.addSystemIncludePath(.{
-                .cwd_relative = b.fmt("{s}/usr/include/ffi", .{sdk}),
-            });
-        }
-    }
+    if (!target.result.os.tag.isDarwin()) return;
+
+    const sdk = macosSdk(b, target) orelse return;
+    module.addSystemIncludePath(.{
+        .cwd_relative = b.fmt("{s}/usr/include/ffi", .{sdk}),
+    });
+
+    // The link needs the SDK's stub directory named too. A build that pins the SDK is one where
+    // Zig found none of its own, so nothing else puts libffi on the search path.
+    module.addLibraryPath(.{
+        .cwd_relative = b.fmt("{s}/usr/lib", .{sdk}),
+    });
 }
 
 const TestEntry = struct {
