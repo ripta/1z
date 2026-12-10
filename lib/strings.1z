@@ -1,6 +1,12 @@
 \ lib/strings.1z - String manipulation utilities
+\
+\ Compositional layer above scanner and sequences: split, join, trim,
+\ and other compound string operations. Some languages place scanner
+\ above strings; here scanner is a thin native-level abstraction and
+\ strings composes it into higher-level words.
 
 use "sequences" ;
+use "scanner" ;
 
 \ Split string by delimiter (any string), keeping empty segments
 \ Examples:
@@ -9,49 +15,33 @@ use "sequences" ;
 \   "hello" "," split         →  { "hello" }
 \   "" "," split              →  { "" }
 \   "a::b::c" "::" split      →  { "a" "b" "c" }
-split: stack-recursive ( str delim -- array ) [
-  \ Compute rest of string after a delimiter match
-  split-rest: ( delim str idx -- delim rest ) [
-    [ swap dup #len ] dip
-    + swap
+split: ( str delim -- array ) [
+  (split-scan): stack-recursive ( str delim vec pos -- array ) [
+    3 pick-n 3 pick-n 2 pick-n #index-of-from
+    dup
     [
-      over #len over <=
-      [ 2drop "" ]
-      [ over #len #slice ]
-      if
-    ] dip
-    swap
+      \ Found at idx: push str[pos..idx] to vec, advance pos, recurse
+      4 pick-n 2 pick-n 2 pick-n #slice
+      3 pick-n swap #push! drop
+      3 pick-n #len + swap drop
+      (split-scan)
+    ]
+    [
+      \ Not found: push str[pos..end] to vec, freeze
+      drop
+      3 pick-n dup #len 2 pick-n swap #slice
+      2 pick-n swap #push! drop
+      drop nip nip >array
+    ]
+    if
   ] ;
 
-  over #len 0 =
-  [ 2drop { "" } ]
+  dup #len 0 =
+  [ drop 1array ]
   [
-    dup #len 0 =
-    [ drop 1array ]
-    [
-      2dup #index-of dup not
-      [ drop drop 1array ]
-      [
-        \ str delim idx   \ move delim to bottom
-        [ swap ] dip  \ delim str idx
-
-        \ Compute prefix = str[0..idx], guarding empty slice
-        dup 0 =
-        [ "" ]
-        [ 2dup 0 swap #slice ]
-        if  \ delim str idx prefix
-
-        \ Compute rest (replaces str idx, keeps delim at bottom)
-        [ split-rest ] dip  \ delim rest prefix
-
-        \ Recurse on rest and prepend prefix
-        swap                 \ delim prefix rest
-        -rot>                \ rest delim prefix
-        [ split ] dip        \ rest-parts prefix
-        1array swap #append  \ { prefix } ++ rest-parts
-      ]
-      if
-    ]
+    over #len 0 =
+    [ 2drop { "" } ]
+    [ V{ } 0 (split-scan) ]
     if
   ]
   if
@@ -135,18 +125,27 @@ trim: ( str -- str ) [ ltrim rtrim ] ;
 
 \\ Split on first occurrence of delimiter. Returns some of { before after } or none.
 split-once?: ( str delim -- option ) [
-  2dup #index-of dup not
-  [ 3drop option:none ]
-  [
-    -rot> #len <rot-     \ str dlen idx
-    2 pick-n over #take  \ str dlen idx before
-    [ + ] dip            \ str after-start before
-    [ #drop ] dip        \ after before
-    swap
-    [ 1array ] dip 1array #append
-    >option:some
-  ]
-  if
+  swap <scanner> swap
+  \ scanner delim
+  dup -rot>
+  \ delim scanner delim
+  take-until
+  \ delim scanner-at-match before  (found)
+  \ delim original-scanner f       (not found)
+  dup f = [
+    drop 2drop option:none
+  ] [
+    -rot>
+    \ before delim scanner-at-match
+    swap skip-exact
+    \ before scanner-past-delim/f
+    dup f = [
+      2drop option:none
+    ] [
+      rest
+      2 array-n >option:some
+    ] if
+  ] if
 ] ;
 
 \\ Split on first occurrence of delimiter, or throw if not found.
