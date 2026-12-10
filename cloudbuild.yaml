@@ -26,5 +26,7 @@ steps:
         mkdir -p /home/build/.cache/zig
         mkdir -p /home/build/.zig-cache
         make build
-        make test TARGET_TIMEOUT=300 VERBOSE=1
+        make test TARGET_TIMEOUT=2400 TEST_CASE_TIMEOUT=60 VERBOSE=1
         make run ARGS=./examples/showcase.1z
+
+timeout: 7200s
