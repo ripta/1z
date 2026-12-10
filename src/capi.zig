@@ -30,6 +30,8 @@ const MutableMap = value_mod.MutableMap;
 const Value = value_mod.Value;
 const TypeValue = value_mod.TypeValue;
 
+const debugger_mod = @import("debugger/mod.zig");
+
 const HostWordRegistration = struct {
     name: []const u8,
 };
@@ -56,6 +58,15 @@ const OnezHandle = struct {
         std.ArrayListUnmanaged(context_mod.ProtocolObligation),
     ) = .{},
     diagnostics: std.ArrayListUnmanaged(OwnedDiagnostic) = .{},
+
+    /// Heap-allocated debugger, created by onez_debug_enable. Persists across
+    /// enable/disable cycles so breakpoints and callbacks survive re-enable.
+    debugger: ?*debugger_mod.Debugger = null,
+
+    /// Stored C debug callback and userdata, wired into the debugger's
+    /// EventEmitter when the debugger is active.
+    debug_callback: ?OnezDebugCallbackFn = null,
+    debug_userdata: ?*anyopaque = null,
 };
 
 const page = std.heap.page_allocator;
@@ -96,6 +107,17 @@ pub const ONEZ_ERR_NOT_HOST_WORD: c_int = 7;
 pub const ONEZ_ERR_INVALID_EFFECT: c_int = 8;
 pub const ONEZ_ERR_WORD_NOT_FOUND: c_int = 9;
 pub const ONEZ_ERR_ISOLATION_UNDERFLOW: c_int = 10;
+pub const ONEZ_ERR_DEBUGGER_NOT_ACTIVE: c_int = 11;
+pub const ONEZ_ERR_BREAKPOINT_NOT_FOUND: c_int = 12;
+
+// Debug event constants for onez_debug_set_callback.
+pub const ONEZ_EVENT_PAUSED: c_int = 0;
+pub const ONEZ_EVENT_RESUMED: c_int = 1;
+pub const ONEZ_EVENT_BREAKPOINT_HIT: c_int = 2;
+pub const ONEZ_EVENT_STEP_COMPLETED: c_int = 3;
+
+// Debug callback function type.
+pub const OnezDebugCallbackFn = *const fn (c_int, ?*anyopaque, ?*anyopaque) callconv(.c) void;
 
 // Diagnostic severity constants returned by onez_diag_severity.
 // These match @intFromEnum of effect_inference.Severity by declaration order.
@@ -163,6 +185,13 @@ export fn onez_deinit(ptr: ?*anyopaque) void {
     clearLastError(handle);
     clearDiagnostics(handle);
     handle.diagnostics.deinit(allocator);
+
+    if (handle.debugger) |dbg| {
+        handle.ctx.debugger = null;
+        dbg.deinit();
+        allocator.destroy(dbg);
+        handle.debugger = null;
+    }
 
     for (handle.host_words.items) |entry| {
         allocator.free(entry.name);
@@ -1377,6 +1406,310 @@ export fn onez_set_static_libs(ptr: ?*anyopaque, names: [*]const [*:0]const u8, 
 export fn onez_set_interpreter_fallback(ptr: ?*anyopaque, allowed: bool) c_int {
     const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
     handle.ctx.allow_interpreted_fallback = allowed;
+    return ONEZ_OK;
+}
+
+// =========================================================================
+// Debugger
+// =========================================================================
+
+/// Activate the debugger. Allocates and attaches a Debugger to the context.
+/// If the debugger was previously disabled, reättaches the existing instance,
+/// preserving breakpoints and callbacks.
+export fn onez_debug_enable(ptr: ?*anyopaque) c_int {
+    const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
+    const allocator = handle.gpa.allocator();
+
+    if (handle.debugger == null) {
+        const dbg = allocator.create(debugger_mod.Debugger) catch return ONEZ_ERR_ALLOC;
+        dbg.* = debugger_mod.Debugger.init(allocator);
+        handle.debugger = dbg;
+    }
+
+    const dbg = handle.debugger.?;
+
+    // Wire up stored C callback if present.
+    if (handle.debug_callback) |cb| {
+        dbg.events.c_callback = cb;
+        dbg.events.c_handle = ptr;
+        dbg.events.c_userdata = handle.debug_userdata;
+    }
+
+    handle.ctx.debugger = dbg;
+    return ONEZ_OK;
+}
+
+/// Deactivate the debugger. Detaches from the context but preserves the
+/// debugger instance so breakpoints and callbacks survive re-enable.
+export fn onez_debug_disable(ptr: ?*anyopaque) c_int {
+    const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
+    if (handle.debugger == null) return ONEZ_ERR_DEBUGGER_NOT_ACTIVE;
+
+    handle.ctx.debugger = null;
+    return ONEZ_OK;
+}
+
+/// Register or replace the debug event callback. May be called before or
+/// after onez_debug_enable. The callback fires from within the execution
+/// loop when the debugger pauses; the host calls stepping APIs from within
+/// the callback to control what happens next.
+export fn onez_debug_set_callback(
+    ptr: ?*anyopaque,
+    callback: ?OnezDebugCallbackFn,
+    userdata: ?*anyopaque,
+) c_int {
+    const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
+
+    handle.debug_callback = callback;
+    handle.debug_userdata = userdata;
+
+    // If the debugger is already active, update the emitter immediately.
+    if (handle.debugger) |dbg| {
+        dbg.events.c_callback = callback;
+        dbg.events.c_handle = ptr;
+        dbg.events.c_userdata = userdata;
+    }
+
+    return ONEZ_OK;
+}
+
+/// Set stepper mode to step_into. Pauses before the next instruction.
+export fn onez_debug_step_into(ptr: ?*anyopaque) c_int {
+    const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
+    const dbg = handle.debugger orelse return ONEZ_ERR_DEBUGGER_NOT_ACTIVE;
+    dbg.stepper.mode = .step_into;
+    return ONEZ_OK;
+}
+
+/// Set stepper mode to step_over. Pauses when returning to the current
+/// call depth or shallower.
+export fn onez_debug_step_over(ptr: ?*anyopaque) c_int {
+    const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
+    const dbg = handle.debugger orelse return ONEZ_ERR_DEBUGGER_NOT_ACTIVE;
+    dbg.stepper.mode = .step_over;
+    dbg.stepper.target_depth = handle.ctx.call_stack.items.len;
+    return ONEZ_OK;
+}
+
+/// Set stepper mode to step_finish. Runs until the current word returns.
+export fn onez_debug_step_finish(ptr: ?*anyopaque) c_int {
+    const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
+    const dbg = handle.debugger orelse return ONEZ_ERR_DEBUGGER_NOT_ACTIVE;
+    dbg.stepper.mode = .step_finish;
+    dbg.stepper.target_depth = handle.ctx.call_stack.items.len;
+    return ONEZ_OK;
+}
+
+/// Set stepper mode to continue. Runs until the next breakpoint or end.
+export fn onez_debug_continue(ptr: ?*anyopaque) c_int {
+    const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
+    const dbg = handle.debugger orelse return ONEZ_ERR_DEBUGGER_NOT_ACTIVE;
+    dbg.stepper.mode = .continue_running;
+    return ONEZ_OK;
+}
+
+// =========================================================================
+// Breakpoints
+// =========================================================================
+
+/// Add a word-name breakpoint. Returns the breakpoint ID (>= 1), or 0
+/// if the debugger is not active or allocation fails.
+export fn onez_breakpoint_add_word(ptr: ?*anyopaque, name: ?[*:0]const u8) u32 {
+    const handle = castHandle(ptr) orelse return 0;
+    const dbg = handle.debugger orelse return 0;
+    const n = name orelse return 0;
+    return dbg.breakpoints.addWord(std.mem.sliceTo(n, 0));
+}
+
+/// Add a source-location breakpoint. Returns the breakpoint ID (>= 1),
+/// or 0 if the debugger is not active or allocation fails.
+export fn onez_breakpoint_add_source(
+    ptr: ?*anyopaque,
+    file: ?[*]const u8,
+    file_len: usize,
+    line: usize,
+) u32 {
+    const handle = castHandle(ptr) orelse return 0;
+    const dbg = handle.debugger orelse return 0;
+    const f = file orelse return 0;
+    return dbg.breakpoints.addSourceLocation(f[0..file_len], line);
+}
+
+/// Add a conditional breakpoint. Breaks on the named word when the 1z
+/// condition expression evaluates to true on a cloned stack. Returns the
+/// breakpoint ID (>= 1), or 0 on failure.
+export fn onez_breakpoint_add_conditional(
+    ptr: ?*anyopaque,
+    word: ?[*:0]const u8,
+    condition: ?[*:0]const u8,
+) u32 {
+    const handle = castHandle(ptr) orelse return 0;
+    const dbg = handle.debugger orelse return 0;
+    const w = word orelse return 0;
+    const c = condition orelse return 0;
+    return dbg.breakpoints.addConditional(
+        std.mem.sliceTo(w, 0),
+        std.mem.sliceTo(c, 0),
+    );
+}
+
+/// Enable a breakpoint by ID.
+export fn onez_breakpoint_enable(ptr: ?*anyopaque, id: u32) c_int {
+    const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
+    const dbg = handle.debugger orelse return ONEZ_ERR_DEBUGGER_NOT_ACTIVE;
+    if (dbg.breakpoints.enable(id)) return ONEZ_OK;
+    return ONEZ_ERR_BREAKPOINT_NOT_FOUND;
+}
+
+/// Disable a breakpoint by ID.
+export fn onez_breakpoint_disable(ptr: ?*anyopaque, id: u32) c_int {
+    const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
+    const dbg = handle.debugger orelse return ONEZ_ERR_DEBUGGER_NOT_ACTIVE;
+    if (dbg.breakpoints.disable(id)) return ONEZ_OK;
+    return ONEZ_ERR_BREAKPOINT_NOT_FOUND;
+}
+
+/// Delete a breakpoint by ID.
+export fn onez_breakpoint_delete(ptr: ?*anyopaque, id: u32) c_int {
+    const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
+    const dbg = handle.debugger orelse return ONEZ_ERR_DEBUGGER_NOT_ACTIVE;
+    if (dbg.breakpoints.delete(id)) return ONEZ_OK;
+    return ONEZ_ERR_BREAKPOINT_NOT_FOUND;
+}
+
+// =========================================================================
+// Debug state inspection
+// =========================================================================
+
+const ONEZ_LOCAL_COMPOUND: c_int = 0;
+const ONEZ_LOCAL_NATIVE: c_int = 1;
+
+/// Return the name of the word currently being executed.
+export fn onez_debug_current_word(ptr: ?*anyopaque) ?[*:0]const u8 {
+    const handle = castHandle(ptr) orelse return null;
+    if (handle.debugger == null) return null;
+    const stack = handle.ctx.call_stack.items;
+    if (stack.len == 0) return null;
+    const frame = stack[stack.len - 1];
+    const duped = handle.ctx.quotationAllocator().dupeZ(u8, frame.word_name) catch return null;
+    return duped.ptr;
+}
+
+/// Return the source location of the current instruction.
+export fn onez_debug_current_source(ptr: ?*anyopaque, out_file: *?[*:0]const u8, out_line: *c_uint, out_col: *c_uint) c_int {
+    const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
+    if (handle.debugger == null) return ONEZ_ERR_DEBUGGER_NOT_ACTIVE;
+    const stack = handle.ctx.call_stack.items;
+    if (stack.len == 0) return ONEZ_ERR_INDEX_OUT_OF_RANGE;
+    const frame = stack[stack.len - 1];
+    const duped = handle.ctx.quotationAllocator().dupeZ(u8, frame.source) catch return ONEZ_ERR_ALLOC;
+    out_file.* = duped.ptr;
+    out_line.* = @intCast(frame.line);
+    out_col.* = @intCast(frame.column);
+    return ONEZ_OK;
+}
+
+/// Return the number of frames on the call stack.
+export fn onez_debug_frame_count(ptr: ?*anyopaque) usize {
+    const handle = castHandle(ptr) orelse return 0;
+    if (handle.debugger == null) return 0;
+    return handle.ctx.call_stack.items.len;
+}
+
+/// Helper to access a call stack frame by debugger index (0 = innermost).
+fn getCallFrame(handle: *OnezHandle, index: usize) ?context_mod.CallFrame {
+    const stack = handle.ctx.call_stack.items;
+    if (index >= stack.len) return null;
+    return stack[stack.len - 1 - index];
+}
+
+/// Return the word name at call stack frame `index` (0 = innermost).
+export fn onez_debug_frame_word(ptr: ?*anyopaque, index: usize) ?[*:0]const u8 {
+    const handle = castHandle(ptr) orelse return null;
+    if (handle.debugger == null) return null;
+    const frame = getCallFrame(handle, index) orelse return null;
+    const duped = handle.ctx.quotationAllocator().dupeZ(u8, frame.word_name) catch return null;
+    return duped.ptr;
+}
+
+/// Return the source file at call stack frame `index` (0 = innermost).
+export fn onez_debug_frame_file(ptr: ?*anyopaque, index: usize) ?[*:0]const u8 {
+    const handle = castHandle(ptr) orelse return null;
+    if (handle.debugger == null) return null;
+    const frame = getCallFrame(handle, index) orelse return null;
+    const duped = handle.ctx.quotationAllocator().dupeZ(u8, frame.source) catch return null;
+    return duped.ptr;
+}
+
+/// Return the source line number at call stack frame `index` (0 = innermost).
+export fn onez_debug_frame_line(ptr: ?*anyopaque, index: usize) c_int {
+    const handle = castHandle(ptr) orelse return -1;
+    if (handle.debugger == null) return -1;
+    const frame = getCallFrame(handle, index) orelse return -1;
+    return @intCast(frame.line);
+}
+
+/// Return the source column at call stack frame `index` (0 = innermost).
+export fn onez_debug_frame_column(ptr: ?*anyopaque, index: usize) c_int {
+    const handle = castHandle(ptr) orelse return -1;
+    if (handle.debugger == null) return -1;
+    const frame = getCallFrame(handle, index) orelse return -1;
+    return @intCast(frame.column);
+}
+
+/// Helper to get the nth entry from the innermost local frame.
+fn getLocalEntry(handle: *OnezHandle, index: usize) ?struct { name: []const u8, kind: c_int } {
+    const frames = handle.ctx.local_frames.items;
+    if (frames.len == 0) return null;
+    const frame = frames[frames.len - 1];
+    var iter = frame.iterator();
+    var i: usize = 0;
+    while (iter.next()) |entry| {
+        if (i == index) {
+            const kind: c_int = switch (entry.value_ptr.*.action) {
+                .native, .host_callback => ONEZ_LOCAL_NATIVE,
+                .compound => ONEZ_LOCAL_COMPOUND,
+            };
+            return .{ .name = entry.key_ptr.*, .kind = kind };
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// Return the number of local bindings in the innermost local frame.
+export fn onez_debug_local_count(ptr: ?*anyopaque) usize {
+    const handle = castHandle(ptr) orelse return 0;
+    if (handle.debugger == null) return 0;
+    const frames = handle.ctx.local_frames.items;
+    if (frames.len == 0) return 0;
+    return frames[frames.len - 1].count();
+}
+
+/// Return the name of the local binding at `index` in the innermost frame.
+export fn onez_debug_local_name(ptr: ?*anyopaque, index: usize) ?[*:0]const u8 {
+    const handle = castHandle(ptr) orelse return null;
+    if (handle.debugger == null) return null;
+    const entry = getLocalEntry(handle, index) orelse return null;
+    const duped = handle.ctx.quotationAllocator().dupeZ(u8, entry.name) catch return null;
+    return duped.ptr;
+}
+
+/// Return the kind of the local binding at `index` in the innermost frame.
+export fn onez_debug_local_kind(ptr: ?*anyopaque, index: usize) c_int {
+    const handle = castHandle(ptr) orelse return -1;
+    if (handle.debugger == null) return -1;
+    const entry = getLocalEntry(handle, index) orelse return -1;
+    return entry.kind;
+}
+
+/// Non-destructive read of the value at stack position `index` (0 = top).
+export fn onez_stack_peek(ptr: ?*anyopaque, index: usize, out: *?*anyopaque) c_int {
+    const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
+    const val = handle.ctx.stack.peekN(index) catch return ONEZ_ERR_INDEX_OUT_OF_RANGE;
+    const slot = handle.ctx.quotationAllocator().create(Value) catch return ONEZ_ERR_ALLOC;
+    slot.* = val;
+    out.* = slot;
     return ONEZ_OK;
 }
 
@@ -3410,4 +3743,681 @@ test "check diagnostics survive intervening eval" {
     // Drain the stack so deinit sees a clean slate.
     var out: i64 = 0;
     try std.testing.expectEqual(ONEZ_OK, onez_pop_int(handle_ptr, &out));
+}
+
+// =========================================================================
+// Debugger tests
+// =========================================================================
+
+test "debug stepping APIs return DEBUGGER_NOT_ACTIVE before enable" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    try std.testing.expectEqual(ONEZ_ERR_DEBUGGER_NOT_ACTIVE, onez_debug_step_into(handle_ptr));
+    try std.testing.expectEqual(ONEZ_ERR_DEBUGGER_NOT_ACTIVE, onez_debug_step_over(handle_ptr));
+    try std.testing.expectEqual(ONEZ_ERR_DEBUGGER_NOT_ACTIVE, onez_debug_step_finish(handle_ptr));
+    try std.testing.expectEqual(ONEZ_ERR_DEBUGGER_NOT_ACTIVE, onez_debug_continue(handle_ptr));
+    try std.testing.expectEqual(ONEZ_ERR_DEBUGGER_NOT_ACTIVE, onez_debug_disable(handle_ptr));
+}
+
+test "debug enable and disable lifecycle" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_step_into(handle_ptr));
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_disable(handle_ptr));
+
+    // After disable, stepping fails again.
+    try std.testing.expectEqual(ONEZ_ERR_DEBUGGER_NOT_ACTIVE, onez_debug_step_into(handle_ptr));
+
+    // Re-enable works -- the debugger instance is preserved.
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_step_into(handle_ptr));
+}
+
+test "debug null handle returns NULL_HANDLE" {
+    try std.testing.expectEqual(ONEZ_ERR_NULL_HANDLE, onez_debug_enable(null));
+    try std.testing.expectEqual(ONEZ_ERR_NULL_HANDLE, onez_debug_disable(null));
+    try std.testing.expectEqual(ONEZ_ERR_NULL_HANDLE, onez_debug_step_into(null));
+    try std.testing.expectEqual(ONEZ_ERR_NULL_HANDLE, onez_debug_step_over(null));
+    try std.testing.expectEqual(ONEZ_ERR_NULL_HANDLE, onez_debug_step_finish(null));
+    try std.testing.expectEqual(ONEZ_ERR_NULL_HANDLE, onez_debug_continue(null));
+    try std.testing.expectEqual(ONEZ_ERR_NULL_HANDLE, onez_debug_set_callback(null, null, null));
+}
+
+var test_debug_event_count: usize = 0;
+var test_debug_last_event: c_int = -1;
+var test_debug_seen_handle: ?*anyopaque = null;
+
+fn resetDebugTestState() void {
+    test_debug_event_count = 0;
+    test_debug_last_event = -1;
+    test_debug_seen_handle = null;
+}
+
+fn debugTestCallback(event: c_int, handle: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    test_debug_event_count += 1;
+    test_debug_last_event = event;
+    test_debug_seen_handle = handle;
+
+    // On pause, set continue so execution doesn't stay in step_into forever.
+    if (event == ONEZ_EVENT_PAUSED) {
+        _ = onez_debug_continue(handle);
+    }
+}
+
+test "debug callback fires during eval" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    resetDebugTestState();
+
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_set_callback(handle_ptr, &debugTestCallback, null));
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
+
+    // step_into is the default mode, so the first instruction will pause.
+    const src = "1 2 +";
+    try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, src, src.len));
+
+    // The callback should have been invoked at least once with a paused event.
+    try std.testing.expect(test_debug_event_count > 0);
+    try std.testing.expectEqual(handle_ptr, test_debug_seen_handle);
+
+    // Drain the stack.
+    var out: i64 = 0;
+    try std.testing.expectEqual(ONEZ_OK, onez_pop_int(handle_ptr, &out));
+    try std.testing.expectEqual(@as(i64, 3), out);
+}
+
+var test_debug_step_into_pauses: usize = 0;
+
+fn debugStepIntoCallback(event: c_int, handle: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    if (event == ONEZ_EVENT_PAUSED) {
+        test_debug_step_into_pauses += 1;
+        // Keep stepping into so we pause on every instruction.
+        _ = onez_debug_step_into(handle);
+    }
+}
+
+test "debug step_into pauses on every instruction" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    test_debug_step_into_pauses = 0;
+
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_set_callback(handle_ptr, &debugStepIntoCallback, null));
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
+
+    // "1 2 +" has 3 instructions (push 1, push 2, call +).
+    const src = "1 2 +";
+    try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, src, src.len));
+
+    // Should pause at least 3 times (one per instruction in the top-level quotation).
+    try std.testing.expect(test_debug_step_into_pauses >= 3);
+
+    // Drain the stack.
+    var out: i64 = 0;
+    try std.testing.expectEqual(ONEZ_OK, onez_pop_int(handle_ptr, &out));
+}
+
+test "debug set_callback before enable wires up on enable" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    resetDebugTestState();
+
+    // Set callback BEFORE enable.
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_set_callback(handle_ptr, &debugTestCallback, null));
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
+
+    const src = "1";
+    try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, src, src.len));
+
+    try std.testing.expect(test_debug_event_count > 0);
+
+    // Drain.
+    var out: i64 = 0;
+    try std.testing.expectEqual(ONEZ_OK, onez_pop_int(handle_ptr, &out));
+}
+
+test "debug re-enable after disable preserves callback" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    resetDebugTestState();
+
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_set_callback(handle_ptr, &debugTestCallback, null));
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_disable(handle_ptr));
+
+    // Re-enable.
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
+
+    const src = "1";
+    try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, src, src.len));
+
+    try std.testing.expect(test_debug_event_count > 0);
+
+    // Drain.
+    var out: i64 = 0;
+    try std.testing.expectEqual(ONEZ_OK, onez_pop_int(handle_ptr, &out));
+}
+
+// Event sequence tracking for event-order tests.
+const max_tracked_events = 64;
+var tracked_events: [max_tracked_events]c_int = undefined;
+var tracked_event_count: usize = 0;
+
+fn resetTrackedEvents() void {
+    tracked_event_count = 0;
+}
+
+fn trackingCallback(event: c_int, handle: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    if (tracked_event_count < max_tracked_events) {
+        tracked_events[tracked_event_count] = event;
+        tracked_event_count += 1;
+    }
+    // Continue on pause so execution proceeds.
+    if (event == ONEZ_EVENT_PAUSED) {
+        _ = onez_debug_continue(handle);
+    }
+}
+
+test "debug callback receives RESUMED after PAUSED" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    resetTrackedEvents();
+
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_set_callback(handle_ptr, &trackingCallback, null));
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
+
+    const src = "1";
+    try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, src, src.len));
+
+    // Should have at least PAUSED, RESUMED, STEP_COMPLETED.
+    try std.testing.expect(tracked_event_count >= 3);
+
+    // Find the first PAUSED and verify RESUMED follows it.
+    var found_paused = false;
+    for (0..tracked_event_count - 1) |i| {
+        if (tracked_events[i] == ONEZ_EVENT_PAUSED) {
+            found_paused = true;
+            try std.testing.expectEqual(ONEZ_EVENT_RESUMED, tracked_events[i + 1]);
+            break;
+        }
+    }
+    try std.testing.expect(found_paused);
+
+    // Drain.
+    var out_val: i64 = 0;
+    try std.testing.expectEqual(ONEZ_OK, onez_pop_int(handle_ptr, &out_val));
+}
+
+test "debug callback receives STEP_COMPLETED" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    resetTrackedEvents();
+
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_set_callback(handle_ptr, &trackingCallback, null));
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
+
+    const src = "1 2 +";
+    try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, src, src.len));
+
+    // Verify STEP_COMPLETED appears in the event stream.
+    var found_step_completed = false;
+    for (0..tracked_event_count) |i| {
+        if (tracked_events[i] == ONEZ_EVENT_STEP_COMPLETED) {
+            found_step_completed = true;
+            break;
+        }
+    }
+    try std.testing.expect(found_step_completed);
+
+    // Verify event triplet pattern: PAUSED -> RESUMED -> STEP_COMPLETED.
+    var found_triplet = false;
+    if (tracked_event_count >= 3) {
+        for (0..tracked_event_count - 2) |i| {
+            if (tracked_events[i] == ONEZ_EVENT_PAUSED and
+                tracked_events[i + 1] == ONEZ_EVENT_RESUMED and
+                tracked_events[i + 2] == ONEZ_EVENT_STEP_COMPLETED)
+            {
+                found_triplet = true;
+                break;
+            }
+        }
+    }
+    try std.testing.expect(found_triplet);
+
+    // Drain.
+    var out_val: i64 = 0;
+    try std.testing.expectEqual(ONEZ_OK, onez_pop_int(handle_ptr, &out_val));
+}
+
+// =========================================================================
+// Breakpoint tests
+// =========================================================================
+
+// Callback that tracks BREAKPOINT_HIT events and continues.
+var bp_hit_count: usize = 0;
+
+fn resetBpTestState() void {
+    bp_hit_count = 0;
+    resetTrackedEvents();
+}
+
+fn bpTrackingCallback(event: c_int, handle: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    if (event == ONEZ_EVENT_BREAKPOINT_HIT) {
+        bp_hit_count += 1;
+    }
+    if (tracked_event_count < max_tracked_events) {
+        tracked_events[tracked_event_count] = event;
+        tracked_event_count += 1;
+    }
+    if (event == ONEZ_EVENT_PAUSED) {
+        _ = onez_debug_continue(handle);
+    }
+}
+
+test "breakpoint APIs return DEBUGGER_NOT_ACTIVE before enable" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    // add functions return 0 when debugger is not active.
+    try std.testing.expectEqual(@as(u32, 0), onez_breakpoint_add_word(handle_ptr, "+"));
+    const f = "test.1z";
+    try std.testing.expectEqual(@as(u32, 0), onez_breakpoint_add_source(handle_ptr, f, f.len, 1));
+    try std.testing.expectEqual(@as(u32, 0), onez_breakpoint_add_conditional(handle_ptr, "+", "t"));
+
+    // Management functions return error code.
+    try std.testing.expectEqual(ONEZ_ERR_DEBUGGER_NOT_ACTIVE, onez_breakpoint_enable(handle_ptr, 1));
+    try std.testing.expectEqual(ONEZ_ERR_DEBUGGER_NOT_ACTIVE, onez_breakpoint_disable(handle_ptr, 1));
+    try std.testing.expectEqual(ONEZ_ERR_DEBUGGER_NOT_ACTIVE, onez_breakpoint_delete(handle_ptr, 1));
+}
+
+test "breakpoint enable/disable/delete lifecycle" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
+
+    const id = onez_breakpoint_add_word(handle_ptr, "dup");
+    try std.testing.expect(id >= 1);
+
+    try std.testing.expectEqual(ONEZ_OK, onez_breakpoint_disable(handle_ptr, id));
+    try std.testing.expectEqual(ONEZ_OK, onez_breakpoint_enable(handle_ptr, id));
+    try std.testing.expectEqual(ONEZ_OK, onez_breakpoint_delete(handle_ptr, id));
+
+    // Second delete fails: breakpoint no longer exists.
+    try std.testing.expectEqual(ONEZ_ERR_BREAKPOINT_NOT_FOUND, onez_breakpoint_delete(handle_ptr, id));
+
+    // Enable/disable also fail for deleted breakpoint.
+    try std.testing.expectEqual(ONEZ_ERR_BREAKPOINT_NOT_FOUND, onez_breakpoint_enable(handle_ptr, id));
+    try std.testing.expectEqual(ONEZ_ERR_BREAKPOINT_NOT_FOUND, onez_breakpoint_disable(handle_ptr, id));
+}
+
+test "breakpoint add_word triggers BREAKPOINT_HIT on matching word" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    resetBpTestState();
+
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_set_callback(handle_ptr, &bpTrackingCallback, null));
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
+
+    const id = onez_breakpoint_add_word(handle_ptr, "+");
+    try std.testing.expect(id >= 1);
+
+    // Set continue mode so we don't pause on every instruction before
+    // hitting the breakpoint.
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_continue(handle_ptr));
+
+    const src = "1 2 +";
+    try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, src, src.len));
+
+    // The "+" word should have triggered BREAKPOINT_HIT.
+    try std.testing.expect(bp_hit_count >= 1);
+
+    // Verify BREAKPOINT_HIT appears in the event stream.
+    var found = false;
+    for (0..tracked_event_count) |i| {
+        if (tracked_events[i] == ONEZ_EVENT_BREAKPOINT_HIT) {
+            found = true;
+            break;
+        }
+    }
+    try std.testing.expect(found);
+
+    // Drain.
+    var out: i64 = 0;
+    try std.testing.expectEqual(ONEZ_OK, onez_pop_int(handle_ptr, &out));
+}
+
+test "breakpoint persists across disable/enable cycle" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    resetBpTestState();
+
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_set_callback(handle_ptr, &bpTrackingCallback, null));
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
+
+    const id = onez_breakpoint_add_word(handle_ptr, "+");
+    try std.testing.expect(id >= 1);
+
+    // Disable and re-enable the debugger.
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_disable(handle_ptr));
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
+
+    // Set continue so we run to the breakpoint.
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_continue(handle_ptr));
+
+    const src = "1 2 +";
+    try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, src, src.len));
+
+    // Breakpoint should still fire after re-enable.
+    try std.testing.expect(bp_hit_count >= 1);
+
+    // Drain.
+    var out: i64 = 0;
+    try std.testing.expectEqual(ONEZ_OK, onez_pop_int(handle_ptr, &out));
+}
+
+test "breakpoint add_source triggers at file and line" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    resetBpTestState();
+
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_set_callback(handle_ptr, &bpTrackingCallback, null));
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
+
+    // Source breakpoints match on ctx.current_source and instruction line.
+    // onez_eval sets current_source to "<eval>".
+    const source = "<eval>";
+    const id = onez_breakpoint_add_source(handle_ptr, source, source.len, 1);
+    try std.testing.expect(id >= 1);
+
+    // Set continue so we run to the breakpoint.
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_continue(handle_ptr));
+
+    const src = "1 2 +";
+    try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, src, src.len));
+
+    try std.testing.expect(bp_hit_count >= 1);
+
+    // Drain.
+    var out: i64 = 0;
+    try std.testing.expectEqual(ONEZ_OK, onez_pop_int(handle_ptr, &out));
+}
+
+test "breakpoint add_conditional triggers when condition is true" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    resetBpTestState();
+
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_set_callback(handle_ptr, &bpTrackingCallback, null));
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
+
+    // Break on "+" only when top of stack is > 2.
+    const id = onez_breakpoint_add_conditional(handle_ptr, "+", "dup 2 >");
+    try std.testing.expect(id >= 1);
+
+    // Set continue so we run to the breakpoint.
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_continue(handle_ptr));
+
+    // "1 2 +" -- top of stack when "+" executes is 2, not > 2, so no hit.
+    const src1 = "1 2 +";
+    try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, src1, src1.len));
+    try std.testing.expectEqual(@as(usize, 0), bp_hit_count);
+
+    // Drain result of first eval.
+    var out: i64 = 0;
+    try std.testing.expectEqual(ONEZ_OK, onez_pop_int(handle_ptr, &out));
+
+    // "1 3 +" -- top of stack when "+" executes is 3, which is > 2.
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_continue(handle_ptr));
+    const src2 = "1 3 +";
+    try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, src2, src2.len));
+    try std.testing.expect(bp_hit_count >= 1);
+
+    // Drain.
+    try std.testing.expectEqual(ONEZ_OK, onez_pop_int(handle_ptr, &out));
+}
+
+// =========================================================================
+// Debug state inspection tests
+// =========================================================================
+
+var test_inspect_current_word: ?[*:0]const u8 = null;
+var test_inspect_frame_count: usize = 0;
+var test_inspect_handle: ?*anyopaque = null;
+
+fn inspectCurrentWordCallback(event: c_int, handle: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    if (event == ONEZ_EVENT_PAUSED) {
+        test_inspect_current_word = onez_debug_current_word(handle);
+        test_inspect_frame_count = onez_debug_frame_count(handle);
+        test_inspect_handle = handle;
+        // Continue to let execution finish.
+        _ = onez_debug_continue(handle);
+    }
+}
+
+test "debug current_word returns word name during callback" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    test_inspect_current_word = null;
+    test_inspect_frame_count = 0;
+
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_set_callback(handle_ptr, &inspectCurrentWordCallback, null));
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
+
+    // Define a word "my-add" and call it. When the debugger pauses inside
+    // "my-add", current_word should return "my-add".
+    const src = "my-add: [ + ] ; 1 2 my-add";
+    try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, src, src.len));
+
+    // The callback should have captured a non-null word name.
+    try std.testing.expect(test_inspect_current_word != null);
+
+    // Drain.
+    var out: i64 = 0;
+    try std.testing.expectEqual(ONEZ_OK, onez_pop_int(handle_ptr, &out));
+    try std.testing.expectEqual(@as(i64, 3), out);
+}
+
+var test_inspect_source_file: ?[*:0]const u8 = null;
+var test_inspect_source_line: c_uint = 0;
+var test_inspect_source_col: c_uint = 0;
+var test_inspect_source_rc: c_int = -1;
+
+fn inspectSourceCallback(event: c_int, handle: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    if (event == ONEZ_EVENT_PAUSED) {
+        test_inspect_source_rc = onez_debug_current_source(handle, &test_inspect_source_file, &test_inspect_source_line, &test_inspect_source_col);
+        _ = onez_debug_continue(handle);
+    }
+}
+
+test "debug current_source returns source info during callback" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    test_inspect_source_file = null;
+    test_inspect_source_line = 0;
+    test_inspect_source_col = 0;
+    test_inspect_source_rc = -1;
+
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_set_callback(handle_ptr, &inspectSourceCallback, null));
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
+
+    const src = "my-word: [ 42 ] ; my-word";
+    try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, src, src.len));
+
+    // current_source should have returned OK at some point during execution.
+    try std.testing.expectEqual(ONEZ_OK, test_inspect_source_rc);
+    try std.testing.expect(test_inspect_source_file != null);
+
+    // Drain.
+    var out: i64 = 0;
+    try std.testing.expectEqual(ONEZ_OK, onez_pop_int(handle_ptr, &out));
+}
+
+var test_inspect_frame_words: [8]?[*:0]const u8 = .{null} ** 8;
+var test_inspect_frame_total: usize = 0;
+
+fn inspectFrameCallback(event: c_int, handle: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    if (event == ONEZ_EVENT_PAUSED) {
+        const count = onez_debug_frame_count(handle);
+        if (count >= 2) {
+            // We're inside a nested call; capture frame info.
+            test_inspect_frame_total = count;
+            const n = @min(count, 8);
+            for (0..n) |i| {
+                test_inspect_frame_words[i] = onez_debug_frame_word(handle, i);
+            }
+            _ = onez_debug_continue(handle);
+        } else {
+            // Keep stepping until we get a deeper call stack.
+            _ = onez_debug_step_into(handle);
+        }
+    }
+}
+
+test "debug frame_count and frame accessors" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    test_inspect_frame_total = 0;
+    test_inspect_frame_words = .{null} ** 8;
+
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_set_callback(handle_ptr, &inspectFrameCallback, null));
+    try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
+
+    // Define nested words so we get a multi-frame call stack.
+    const src = "inner: [ 42 ] ; outer: [ inner ] ; outer";
+    try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, src, src.len));
+
+    // We should have seen at least 2 frames (outer calling inner).
+    try std.testing.expect(test_inspect_frame_total >= 2);
+    // Frame 0 (innermost) should be non-null.
+    try std.testing.expect(test_inspect_frame_words[0] != null);
+
+    // Also test out-of-range returns null.
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), onez_debug_frame_word(handle_ptr, 9999));
+
+    // frame_line and frame_column should return -1 for out-of-range.
+    try std.testing.expectEqual(@as(c_int, -1), onez_debug_frame_line(handle_ptr, 9999));
+    try std.testing.expectEqual(@as(c_int, -1), onez_debug_frame_column(handle_ptr, 9999));
+
+    // Drain.
+    var out: i64 = 0;
+    try std.testing.expectEqual(ONEZ_OK, onez_pop_int(handle_ptr, &out));
+}
+
+test "stack_peek reads without popping" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    // Push two values.
+    try std.testing.expectEqual(ONEZ_OK, onez_push_int(handle_ptr, 10));
+    try std.testing.expectEqual(ONEZ_OK, onez_push_int(handle_ptr, 20));
+
+    // Peek at top (index 0).
+    var val_handle: ?*anyopaque = null;
+    try std.testing.expectEqual(ONEZ_OK, onez_stack_peek(handle_ptr, 0, &val_handle));
+    try std.testing.expect(val_handle != null);
+    try std.testing.expectEqual(ONEZ_TYPE_FIXNUM, onez_value_type(val_handle));
+
+    // Stack depth should still be 2.
+    try std.testing.expectEqual(@as(usize, 2), onez_stack_depth(handle_ptr));
+
+    // Peek at index 1 (second from top).
+    var val_handle2: ?*anyopaque = null;
+    try std.testing.expectEqual(ONEZ_OK, onez_stack_peek(handle_ptr, 1, &val_handle2));
+    try std.testing.expect(val_handle2 != null);
+
+    // Stack depth unchanged.
+    try std.testing.expectEqual(@as(usize, 2), onez_stack_depth(handle_ptr));
+
+    // Drain.
+    var out: i64 = 0;
+    try std.testing.expectEqual(ONEZ_OK, onez_pop_int(handle_ptr, &out));
+    try std.testing.expectEqual(@as(i64, 20), out);
+    try std.testing.expectEqual(ONEZ_OK, onez_pop_int(handle_ptr, &out));
+    try std.testing.expectEqual(@as(i64, 10), out);
+}
+
+test "stack_peek out of range returns error" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    // Empty stack -- peek should fail.
+    var val_handle: ?*anyopaque = null;
+    try std.testing.expectEqual(ONEZ_ERR_INDEX_OUT_OF_RANGE, onez_stack_peek(handle_ptr, 0, &val_handle));
+
+    // Push one value, peek at index 1 should fail.
+    try std.testing.expectEqual(ONEZ_OK, onez_push_int(handle_ptr, 42));
+    try std.testing.expectEqual(ONEZ_ERR_INDEX_OUT_OF_RANGE, onez_stack_peek(handle_ptr, 1, &val_handle));
+
+    // Peek at index 0 should succeed.
+    try std.testing.expectEqual(ONEZ_OK, onez_stack_peek(handle_ptr, 0, &val_handle));
+
+    // Drain.
+    var out: i64 = 0;
+    try std.testing.expectEqual(ONEZ_OK, onez_pop_int(handle_ptr, &out));
+}
+
+test "debug inspection APIs return defaults before enable" {
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    // current_word returns null when debugger not active.
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), onez_debug_current_word(handle_ptr));
+
+    // current_source returns DEBUGGER_NOT_ACTIVE.
+    var file: ?[*:0]const u8 = null;
+    var line: c_uint = 0;
+    var col: c_uint = 0;
+    try std.testing.expectEqual(ONEZ_ERR_DEBUGGER_NOT_ACTIVE, onez_debug_current_source(handle_ptr, &file, &line, &col));
+
+    // frame_count returns 0.
+    try std.testing.expectEqual(@as(usize, 0), onez_debug_frame_count(handle_ptr));
+
+    // frame accessors return null / -1.
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), onez_debug_frame_word(handle_ptr, 0));
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), onez_debug_frame_file(handle_ptr, 0));
+    try std.testing.expectEqual(@as(c_int, -1), onez_debug_frame_line(handle_ptr, 0));
+    try std.testing.expectEqual(@as(c_int, -1), onez_debug_frame_column(handle_ptr, 0));
+
+    // local_count returns 0.
+    try std.testing.expectEqual(@as(usize, 0), onez_debug_local_count(handle_ptr));
+
+    // local accessors return null / -1.
+    try std.testing.expectEqual(@as(?[*:0]const u8, null), onez_debug_local_name(handle_ptr, 0));
+    try std.testing.expectEqual(@as(c_int, -1), onez_debug_local_kind(handle_ptr, 0));
 }
