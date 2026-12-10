@@ -13,10 +13,20 @@ const StackEffect = stack_effect_mod.StackEffect;
 const dictionary_mod = @import("dictionary.zig");
 const WordDefinition = dictionary_mod.WordDefinition;
 
+pub const AotQuotationDesc = struct {
+    quotation_id: u32,
+    instructions: []const Instruction,
+    c_name: []const u8,
+    inferred_effect: ?ir_codegen.InferredEffect = null,
+    compiled: bool = false,
+};
+
 pub const FreezeResult = struct {
     words: []AotWordDesc,
+    quotations: []AotQuotationDesc,
     entry_word_id: u32,
     max_word_id: u32,
+    max_quotation_id: u32,
     skipped_words: []const []const u8,
     warnings: []const FreezeFeatureUse,
     entry_instrs: []const Instruction,
@@ -24,6 +34,8 @@ pub const FreezeResult = struct {
     pub fn deinit(self: *FreezeResult, allocator: Allocator) void {
         allocator.free(self.entry_instrs);
         allocator.free(self.words);
+        for (self.quotations) |q| allocator.free(q.c_name);
+        allocator.free(self.quotations);
         allocator.free(self.skipped_words);
         allocator.free(self.warnings);
     }
@@ -61,6 +73,20 @@ pub fn freezeModuleGraph(
     diagnostics: *FreezeDiagnostics,
     allocator: Allocator,
 ) (FreezeError || Allocator.Error)!FreezeResult {
+    return freezeModuleGraphOpts(ctx, entry_file, diagnostics, allocator, .{});
+}
+
+pub const FreezeOptions = struct {
+    compile_all_prelude: bool = false,
+};
+
+pub fn freezeModuleGraphOpts(
+    ctx: *Context,
+    entry_file: []const u8,
+    diagnostics: *FreezeDiagnostics,
+    allocator: Allocator,
+    options: FreezeOptions,
+) (FreezeError || Allocator.Error)!FreezeResult {
     diagnostics.* = .{};
 
     // Snapshot prelude word names before loading the entry file. Words
@@ -73,6 +99,14 @@ pub fn freezeModuleGraph(
     for (ctx.local_frames.items[0..prelude_frame_count]) |frame| {
         var it = frame.iterator();
         while (it.next()) |entry| {
+            try prelude_words.put(allocator, entry.key_ptr.*, {});
+        }
+    }
+    // Include global dictionary words containing native primitives, so
+    // that compile-all-prelude can add them to the resolver.
+    {
+        var dict_it = ctx.dictionary.entries.iterator();
+        while (dict_it.next()) |entry| {
             try prelude_words.put(allocator, entry.key_ptr.*, {});
         }
     }
@@ -103,6 +137,38 @@ pub fn freezeModuleGraph(
     defer discovered.warning_entries.deinit(ctx.quotationAllocator());
     defer discovered.native_names.deinit(ctx.quotationAllocator());
     defer discovered.native_defs.deinit(ctx.quotationAllocator());
+    defer discovered.quotation_bodies.deinit(ctx.quotationAllocator());
+
+    if (options.compile_all_prelude) {
+        const temp_allocator = ctx.quotationAllocator();
+        var seen = std.StringHashMapUnmanaged(void){};
+        defer seen.deinit(temp_allocator);
+        for (discovered.names.items) |name| {
+            try seen.put(temp_allocator, name, {});
+        }
+        for (discovered.native_names.items) |name| {
+            try seen.put(temp_allocator, name, {});
+        }
+
+        var prelude_it = prelude_words.iterator();
+        while (prelude_it.next()) |entry| {
+            const name = entry.key_ptr.*;
+            if (seen.contains(name)) continue;
+            const word = ctx.lookupWord(name) orelse continue;
+            if (word.parse_time_only) continue;
+            if (word.stack_effect == null) continue;
+            switch (word.action) {
+                .compound => {
+                    try discovered.names.append(temp_allocator, name);
+                    try discovered.defs.append(temp_allocator, word);
+                },
+                .native, .host_callback => {
+                    try discovered.native_names.append(temp_allocator, name);
+                    try discovered.native_defs.append(temp_allocator, word);
+                },
+            }
+        }
+    }
 
     // Now safe to pop the frames
     ctx.popPragmaFrame();
@@ -113,6 +179,8 @@ pub fn freezeModuleGraph(
     if (result.skipped_words.len > 0) {
         diagnostics.missing_stack_effects = result.skipped_words;
         allocator.free(result.words);
+        for (result.quotations) |q| allocator.free(q.c_name);
+        allocator.free(result.quotations);
         allocator.free(result.entry_instrs);
         allocator.free(result.warnings);
         return error.MissingStackEffects;
@@ -223,6 +291,7 @@ const DiscoveredWords = struct {
     warning_entries: std.ArrayListUnmanaged(FreezeFeatureUse),
     native_names: std.ArrayListUnmanaged([]const u8),
     native_defs: std.ArrayListUnmanaged(WordDefinition),
+    quotation_bodies: std.ArrayListUnmanaged([]const Instruction),
 };
 
 /// BFS over call_word references starting from entry instructions,
@@ -250,21 +319,26 @@ fn discoverReachableWords(
         warning_seen.deinit(temp_allocator);
     }
 
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(temp_allocator);
+
     var result = DiscoveredWords{
         .names = .{},
         .defs = .{},
         .warning_entries = .{},
         .native_names = .{},
         .native_defs = .{},
+        .quotation_bodies = .{},
     };
 
     // Seed worklist from entry instructions
-    collectCallWords(entry_instrs, "__entry__", &worklist, &seen, &result.warning_entries, &warning_seen, diagnostics, temp_allocator) catch |err| {
+    collectCallWords(entry_instrs, "__entry__", &worklist, &seen, &result.warning_entries, &warning_seen, &result.quotation_bodies, &quotation_seen, diagnostics, temp_allocator) catch |err| {
         result.names.deinit(temp_allocator);
         result.defs.deinit(temp_allocator);
         result.warning_entries.deinit(temp_allocator);
         result.native_names.deinit(temp_allocator);
         result.native_defs.deinit(temp_allocator);
+        result.quotation_bodies.deinit(temp_allocator);
         return err;
     };
 
@@ -290,12 +364,13 @@ fn discoverReachableWords(
         try result.defs.append(temp_allocator, word);
 
         // Discover callees
-        collectCallWords(instrs, name, &worklist, &seen, &result.warning_entries, &warning_seen, diagnostics, temp_allocator) catch |err| {
+        collectCallWords(instrs, name, &worklist, &seen, &result.warning_entries, &warning_seen, &result.quotation_bodies, &quotation_seen, diagnostics, temp_allocator) catch |err| {
             result.names.deinit(temp_allocator);
             result.defs.deinit(temp_allocator);
             result.warning_entries.deinit(temp_allocator);
             result.native_names.deinit(temp_allocator);
             result.native_defs.deinit(temp_allocator);
+            result.quotation_bodies.deinit(temp_allocator);
             return err;
         };
     }
@@ -304,6 +379,7 @@ fn discoverReachableWords(
 }
 
 /// Extract call_word names from instructions and add unseen ones to the worklist.
+/// Also collects reachable quotation bodies, dwduped by pointer identity.
 fn collectCallWords(
     instrs: []const Instruction,
     caller_name: []const u8,
@@ -311,6 +387,8 @@ fn collectCallWords(
     seen: *std.StringHashMapUnmanaged(void),
     warnings: *std.ArrayListUnmanaged(FreezeFeatureUse),
     warning_seen: *std.StringHashMapUnmanaged(void),
+    quotation_bodies: *std.ArrayListUnmanaged([]const Instruction),
+    quotation_seen: *std.AutoHashMapUnmanaged(usize, void),
     diagnostics: *FreezeDiagnostics,
     allocator: Allocator,
 ) (Allocator.Error || error{DisallowedDynamicFeature})!void {
@@ -335,7 +413,14 @@ fn collectCallWords(
             .push_literal => |val| {
                 // Recurse into nested quotations
                 switch (val) {
-                    .quotation => |q| try collectCallWords(q.instructions, caller_name, worklist, seen, warnings, warning_seen, diagnostics, allocator),
+                    .quotation => |q| {
+                        const ptr_key = @intFromPtr(q.instructions.ptr);
+                        const qgop = try quotation_seen.getOrPut(allocator, ptr_key);
+                        if (!qgop.found_existing) {
+                            try quotation_bodies.append(allocator, q.instructions);
+                        }
+                        try collectCallWords(q.instructions, caller_name, worklist, seen, warnings, warning_seen, quotation_bodies, quotation_seen, diagnostics, allocator);
+                    },
                     else => {},
                 }
             },
@@ -435,10 +520,62 @@ fn buildAotDescs(
 
     const max_word_id = if (next_id > 0) next_id - 1 else 0;
 
+    // Build a resolver
+    var word_map: std.StringHashMapUnmanaged(AotWordDesc) = .{};
+    defer word_map.deinit(allocator);
+    for (words.items) |w| {
+        try word_map.put(allocator, w.name, w);
+    }
+
+    const FreezeResolverData = struct {
+        map: *const std.StringHashMapUnmanaged(AotWordDesc),
+
+        fn resolve(name_ptr: []const u8, user_data: *anyopaque) ?ir_codegen.ResolvedWord {
+            const self: *const @This() = @ptrCast(@alignCast(user_data));
+            const entry = self.map.getPtr(name_ptr) orelse return null;
+            var result = ir_codegen.ResolvedWord{
+                .word_id = entry.word_id,
+                .input_count = entry.input_count,
+                .output_count = entry.output_count,
+            };
+            if (entry.stack_effect) |*eff| {
+                if (stack_effect_mod.hasAnyRowVariable(eff.*)) {
+                    result.callee_effect = eff;
+                }
+            }
+            return result;
+        }
+    };
+
+    var resolver_data = FreezeResolverData{ .map = &word_map };
+    const resolver = ir_codegen.WordResolver{
+        .resolve = &FreezeResolverData.resolve,
+        .user_data = @ptrCast(&resolver_data),
+        .dispatch_table_ptr = undefined,
+    };
+
+    // Sequential ID for quot descriptors
+    var quotations = std.ArrayListUnmanaged(AotQuotationDesc){};
+    var next_q_id: u32 = 0;
+    for (discovered.quotation_bodies.items) |body| {
+        const id = next_q_id;
+        next_q_id += 1;
+        const c_name = try std.fmt.allocPrint(allocator, "onez_q_{d}", .{id});
+        try quotations.append(allocator, .{
+            .quotation_id = id,
+            .instructions = body,
+            .c_name = c_name,
+            .inferred_effect = ir_codegen.inferQuotationEffect(body, resolver),
+        });
+    }
+    const max_quotation_id = if (next_q_id > 0) next_q_id - 1 else 0;
+
     return FreezeResult{
         .words = try words.toOwnedSlice(allocator),
+        .quotations = try quotations.toOwnedSlice(allocator),
         .entry_word_id = entry_word_id,
         .max_word_id = max_word_id,
+        .max_quotation_id = max_quotation_id,
         .skipped_words = try skipped.toOwnedSlice(allocator),
         .warnings = try allocator.dupe(FreezeFeatureUse, discovered.warning_entries.items),
         .entry_instrs = try allocator.dupe(Instruction, entry_instrs),
@@ -469,9 +606,13 @@ test "collectCallWords extracts call_word names from instructions" {
         while (iter.next()) |entry| allocator.free(entry.key_ptr.*);
         warning_seen.deinit(allocator);
     }
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
     var diagnostics: FreezeDiagnostics = .{};
 
-    try collectCallWords(instrs, "__entry__", &worklist, &seen, &warnings, &warning_seen, &diagnostics, allocator);
+    try collectCallWords(instrs, "__entry__", &worklist, &seen, &warnings, &warning_seen, &quotation_bodies, &quotation_seen, &diagnostics, allocator);
 
     try testing.expectEqual(@as(usize, 2), worklist.items.len);
     try testing.expect(seen.contains("double"));
@@ -495,6 +636,7 @@ test "buildAotDescs assigns sequential IDs and skips effectless words" {
         .warning_entries = .{},
         .native_names = .{},
         .native_defs = .{},
+        .quotation_bodies = .{},
     };
     defer discovered.names.deinit(allocator);
     defer discovered.defs.deinit(allocator);
@@ -522,6 +664,7 @@ test "buildAotDescs assigns sequential IDs and skips effectless words" {
     try testing.expectEqual(@as(usize, 2), result.words.len);
     try testing.expectEqual(@as(u32, 0), result.entry_word_id);
     try testing.expectEqual(@as(u32, 1), result.max_word_id);
+    try testing.expectEqual(@as(usize, 0), result.quotations.len);
     try testing.expectEqual(@as(usize, 1), result.skipped_words.len);
     try testing.expectEqual(@as(usize, 0), result.warnings.len);
     try testing.expect(std.mem.eql(u8, result.skipped_words[0], "bar"));
@@ -546,6 +689,7 @@ test "buildAotDescs includes native words with is_prelude and empty instructions
         .warning_entries = .{},
         .native_names = .{},
         .native_defs = .{},
+        .quotation_bodies = .{},
     };
     defer discovered.names.deinit(allocator);
     defer discovered.defs.deinit(allocator);
@@ -607,9 +751,13 @@ test "collectCallWords records >quotation warning once per caller" {
         while (iter.next()) |entry| allocator.free(entry.key_ptr.*);
         warning_seen.deinit(allocator);
     }
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
     var diagnostics: FreezeDiagnostics = .{};
 
-    try collectCallWords(instrs, "foo", &worklist, &seen, &warnings, &warning_seen, &diagnostics, allocator);
+    try collectCallWords(instrs, "foo", &worklist, &seen, &warnings, &warning_seen, &quotation_bodies, &quotation_seen, &diagnostics, allocator);
 
     try testing.expectEqual(@as(usize, 1), warnings.items.len);
     try testing.expectEqualStrings("foo", warnings.items[0].caller_name);
@@ -634,6 +782,10 @@ test "collectCallWords rejects disallowed dynamic features with caller" {
         while (iter.next()) |entry| allocator.free(entry.key_ptr.*);
         warning_seen.deinit(allocator);
     }
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
     var diagnostics: FreezeDiagnostics = .{};
 
     try testing.expectError(error.DisallowedDynamicFeature, collectCallWords(
@@ -643,10 +795,302 @@ test "collectCallWords rejects disallowed dynamic features with caller" {
         &seen,
         &warnings,
         &warning_seen,
+        &quotation_bodies,
+        &quotation_seen,
         &diagnostics,
         allocator,
     ));
     try testing.expect(diagnostics.fatal_dynamic_feature != null);
     try testing.expectEqualStrings("__entry__", diagnostics.fatal_dynamic_feature.?.caller_name);
     try testing.expectEqualStrings("eval-string", diagnostics.fatal_dynamic_feature.?.feature_name);
+}
+
+test "collectCallWords discovers quotation bodies" {
+    const allocator = testing.allocator;
+    const inner_body = &[_]Instruction{
+        .{ .op = .{ .call_word = "dup" }, .line = 2 },
+    };
+    const instrs = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = inner_body } } }, .line = 1 },
+        .{ .op = .{ .call_word = "call" }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var warnings = std.ArrayListUnmanaged(FreezeFeatureUse){};
+    defer warnings.deinit(allocator);
+    var warning_seen = std.StringHashMapUnmanaged(void){};
+    defer {
+        var iter = warning_seen.iterator();
+        while (iter.next()) |entry| allocator.free(entry.key_ptr.*);
+        warning_seen.deinit(allocator);
+    }
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try collectCallWords(instrs, "__entry__", &worklist, &seen, &warnings, &warning_seen, &quotation_bodies, &quotation_seen, &diagnostics, allocator);
+
+    try testing.expectEqual(@as(usize, 1), quotation_bodies.items.len);
+    try testing.expectEqual(inner_body.ptr, quotation_bodies.items[0].ptr);
+}
+
+test "collectCallWords discovers nested quotations" {
+    const allocator = testing.allocator;
+    const innermost = &[_]Instruction{
+        .{ .op = .{ .call_word = "drop" }, .line = 3 },
+    };
+    const middle = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = innermost } } }, .line = 2 },
+        .{ .op = .{ .call_word = "call" }, .line = 2 },
+    };
+    const instrs = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = middle } } }, .line = 1 },
+        .{ .op = .{ .call_word = "call" }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var warnings = std.ArrayListUnmanaged(FreezeFeatureUse){};
+    defer warnings.deinit(allocator);
+    var warning_seen = std.StringHashMapUnmanaged(void){};
+    defer {
+        var iter = warning_seen.iterator();
+        while (iter.next()) |entry| allocator.free(entry.key_ptr.*);
+        warning_seen.deinit(allocator);
+    }
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try collectCallWords(instrs, "__entry__", &worklist, &seen, &warnings, &warning_seen, &quotation_bodies, &quotation_seen, &diagnostics, allocator);
+
+    // Both middle and innermost quotations discovered
+    try testing.expectEqual(@as(usize, 2), quotation_bodies.items.len);
+    try testing.expectEqual(middle.ptr, quotation_bodies.items[0].ptr);
+    try testing.expectEqual(innermost.ptr, quotation_bodies.items[1].ptr);
+}
+
+test "collectCallWords deduplicates quotations by pointer" {
+    const allocator = testing.allocator;
+    const shared_body = &[_]Instruction{
+        .{ .op = .{ .call_word = "dup" }, .line = 2 },
+    };
+    // Same quotation body referenced twice
+    const instrs = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = shared_body } } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = shared_body } } }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var warnings = std.ArrayListUnmanaged(FreezeFeatureUse){};
+    defer warnings.deinit(allocator);
+    var warning_seen = std.StringHashMapUnmanaged(void){};
+    defer {
+        var iter = warning_seen.iterator();
+        while (iter.next()) |entry| allocator.free(entry.key_ptr.*);
+        warning_seen.deinit(allocator);
+    }
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try collectCallWords(instrs, "__entry__", &worklist, &seen, &warnings, &warning_seen, &quotation_bodies, &quotation_seen, &diagnostics, allocator);
+
+    // Only recorded once despite appearing twice
+    try testing.expectEqual(@as(usize, 1), quotation_bodies.items.len);
+}
+
+test "buildAotDescs assigns sequential quotation IDs" {
+    const allocator = testing.allocator;
+    const entry_instrs = try allocator.dupe(Instruction, &[_]Instruction{
+        .{ .op = .{ .call_word = "drop" }, .line = 1 },
+    });
+    defer allocator.free(entry_instrs);
+
+    const effect = StackEffect{ .inputs = &.{}, .outputs = &.{} };
+    const q_body_1 = &[_]Instruction{
+        .{ .op = .{ .call_word = "dup" }, .line = 1 },
+    };
+    const q_body_2 = &[_]Instruction{
+        .{ .op = .{ .call_word = "swap" }, .line = 1 },
+    };
+
+    var discovered = DiscoveredWords{
+        .names = .{},
+        .defs = .{},
+        .warning_entries = .{},
+        .native_names = .{},
+        .native_defs = .{},
+        .quotation_bodies = .{},
+    };
+    defer discovered.names.deinit(allocator);
+    defer discovered.defs.deinit(allocator);
+    defer discovered.quotation_bodies.deinit(allocator);
+
+    try discovered.names.append(allocator, "foo");
+    try discovered.defs.append(allocator, .{
+        .name = "foo",
+        .action = .{ .compound = &.{} },
+        .stack_effect = effect,
+    });
+
+    try discovered.quotation_bodies.append(allocator, q_body_1);
+    try discovered.quotation_bodies.append(allocator, q_body_2);
+
+    var prelude_words = std.StringHashMapUnmanaged(void){};
+    var result = try buildAotDescs(entry_instrs, &discovered, &prelude_words, allocator);
+    defer result.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 2), result.quotations.len);
+    try testing.expectEqual(@as(u32, 0), result.quotations[0].quotation_id);
+    try testing.expectEqual(@as(u32, 1), result.quotations[1].quotation_id);
+    try testing.expectEqual(@as(u32, 1), result.max_quotation_id);
+    try testing.expectEqualStrings("onez_q_0", result.quotations[0].c_name);
+    try testing.expectEqualStrings("onez_q_1", result.quotations[1].c_name);
+    try testing.expectEqual(q_body_1.ptr, result.quotations[0].instructions.ptr);
+    try testing.expectEqual(q_body_2.ptr, result.quotations[1].instructions.ptr);
+
+    // dup: ( a -- a a ) = 1 input, 2 outputs
+    const eff_1 = result.quotations[0].inferred_effect.?;
+    try testing.expectEqual(@as(u8, 1), eff_1.input_count);
+    try testing.expectEqual(@as(u8, 2), eff_1.output_count);
+
+    // swap: ( a b -- b a ) = 2 inputs, 2 outputs
+    const eff_2 = result.quotations[1].inferred_effect.?;
+    try testing.expectEqual(@as(u8, 2), eff_2.input_count);
+    try testing.expectEqual(@as(u8, 2), eff_2.output_count);
+}
+
+test "buildAotDescs infers effect for quotation calling discovered word" {
+    const allocator = testing.allocator;
+    const entry_instrs = try allocator.dupe(Instruction, &[_]Instruction{
+        .{ .op = .{ .call_word = "drop" }, .line = 1 },
+    });
+    defer allocator.free(entry_instrs);
+
+    // A compound word "double" with effect ( n -- n )
+    const double_effect = StackEffect{
+        .inputs = &.{.{ .name = "n" }},
+        .outputs = &.{.{ .name = "n" }},
+    };
+    const double_body = &[_]Instruction{
+        .{ .op = .{ .call_word = "dup" }, .line = 1 },
+        .{ .op = .{ .call_word = "+" }, .line = 1 },
+    };
+
+    // A quotation that calls "double"
+    const q_body = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 5 } }, .line = 1 },
+        .{ .op = .{ .call_word = "double" }, .line = 1 },
+    };
+
+    var discovered = DiscoveredWords{
+        .names = .{},
+        .defs = .{},
+        .warning_entries = .{},
+        .native_names = .{},
+        .native_defs = .{},
+        .quotation_bodies = .{},
+    };
+    defer discovered.names.deinit(allocator);
+    defer discovered.defs.deinit(allocator);
+    defer discovered.quotation_bodies.deinit(allocator);
+
+    try discovered.names.append(allocator, "double");
+    try discovered.defs.append(allocator, .{
+        .name = "double",
+        .action = .{ .compound = double_body },
+        .stack_effect = double_effect,
+    });
+
+    try discovered.quotation_bodies.append(allocator, q_body);
+
+    var prelude_words = std.StringHashMapUnmanaged(void){};
+    var result = try buildAotDescs(entry_instrs, &discovered, &prelude_words, allocator);
+    defer result.deinit(allocator);
+
+    // Quotation pushes 1, then calls double (1 in, 1 out) => net (0, 1)
+    const eff = result.quotations[0].inferred_effect.?;
+    try testing.expectEqual(@as(u8, 0), eff.input_count);
+    try testing.expectEqual(@as(u8, 1), eff.output_count);
+}
+
+test "buildAotDescs returns null effect for unresolvable quotation" {
+    const allocator = testing.allocator;
+    const entry_instrs = try allocator.dupe(Instruction, &[_]Instruction{
+        .{ .op = .{ .call_word = "drop" }, .line = 1 },
+    });
+    defer allocator.free(entry_instrs);
+
+    // A quotation calling a word not in the discovered set
+    const q_body = &[_]Instruction{
+        .{ .op = .{ .call_word = "unknown-word" }, .line = 1 },
+    };
+
+    var discovered = DiscoveredWords{
+        .names = .{},
+        .defs = .{},
+        .warning_entries = .{},
+        .native_names = .{},
+        .native_defs = .{},
+        .quotation_bodies = .{},
+    };
+    defer discovered.quotation_bodies.deinit(allocator);
+
+    try discovered.quotation_bodies.append(allocator, q_body);
+
+    var prelude_words = std.StringHashMapUnmanaged(void){};
+    var result = try buildAotDescs(entry_instrs, &discovered, &prelude_words, allocator);
+    defer result.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 1), result.quotations.len);
+    try testing.expect(result.quotations[0].inferred_effect == null);
+}
+
+test "buildAotDescs infers effect for push-only quotation" {
+    const allocator = testing.allocator;
+    const entry_instrs = try allocator.dupe(Instruction, &[_]Instruction{
+        .{ .op = .{ .call_word = "drop" }, .line = 1 },
+    });
+    defer allocator.free(entry_instrs);
+
+    // A quotation that just pushes two values: ( -- a b )
+    const q_body = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 1 } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .fixnum = 2 } }, .line = 1 },
+    };
+
+    var discovered = DiscoveredWords{
+        .names = .{},
+        .defs = .{},
+        .warning_entries = .{},
+        .native_names = .{},
+        .native_defs = .{},
+        .quotation_bodies = .{},
+    };
+    defer discovered.quotation_bodies.deinit(allocator);
+
+    try discovered.quotation_bodies.append(allocator, q_body);
+
+    var prelude_words = std.StringHashMapUnmanaged(void){};
+    var result = try buildAotDescs(entry_instrs, &discovered, &prelude_words, allocator);
+    defer result.deinit(allocator);
+
+    const eff = result.quotations[0].inferred_effect.?;
+    try testing.expectEqual(@as(u8, 0), eff.input_count);
+    try testing.expectEqual(@as(u8, 2), eff.output_count);
 }

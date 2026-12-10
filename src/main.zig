@@ -1560,6 +1560,44 @@ fn printQuotationFallbackWarnings(
     diagnostics.quotation_fallbacks = &.{};
 }
 
+fn printPreludeStats(
+    stats: *const ir_codegen.PreludeStats,
+    err_writer: anytype,
+) void {
+    if (stats.total == 0) return;
+    const pct = @as(f64, @floatFromInt(stats.compiled)) / @as(f64, @floatFromInt(stats.total)) * 100.0;
+    err_writer.print("Prelude compilation: {d}/{d} words compiled ({d:.1}%)\n", .{
+        stats.compiled,
+        stats.total,
+        pct,
+    }) catch {};
+    for (stats.uncompiled) |entry| {
+        err_writer.print("  word '{s}' cannot be compiled\n", .{entry.name}) catch {};
+        err_writer.print("      {s}: {s}\n", .{ entry.reason.code(), entry.reason.message() }) catch {};
+        if (entry.reason.hint()) |h| {
+            err_writer.print("      hint: {s}\n", .{h}) catch {};
+        }
+    }
+    err_writer.flush() catch {};
+}
+
+fn printQuotationStats(
+    quotations: []const aot_freeze.AotQuotationDesc,
+    err_writer: anytype,
+) void {
+    var compiled_count: usize = 0;
+    for (quotations) |q| {
+        if (q.compiled) compiled_count += 1;
+    }
+    if (quotations.len > 0) {
+        const pct = @as(f64, @floatFromInt(compiled_count)) / @as(f64, @floatFromInt(quotations.len)) * 100.0;
+        err_writer.print("Quotation bodies compiled: {d}/{d} ({d:.1}%)\n", .{ compiled_count, quotations.len, pct }) catch {};
+    } else {
+        err_writer.print("Quotation bodies compiled: 0\n", .{}) catch {};
+    }
+    err_writer.flush() catch {};
+}
+
 fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
     const stderr_file: File = .stderr();
     var stderr_buf: [4096]u8 = undefined;
@@ -1573,6 +1611,8 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
     var source_file: ?[]const u8 = null;
     var output_path: ?[]const u8 = null;
     var allow_interpreter_fallback = false;
+    var compilation_stats = false;
+    var compile_all_prelude = false;
     var save_temps = false;
     var static_libs: std.ArrayListUnmanaged([]const u8) = .{};
     defer static_libs.deinit(base_allocator);
@@ -1594,6 +1634,14 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
         if (g == .consumed) continue;
         if (std.mem.eql(u8, arg, "--allow-interpreter-fallback")) {
             allow_interpreter_fallback = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--compilation-stats")) {
+            compilation_stats = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--compile-all-prelude")) {
+            compile_all_prelude = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--save-temps")) {
@@ -1636,7 +1684,7 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
     const allocator = mem_limit.allocator();
 
     const source = source_file orelse {
-        err_writer.writeAll("Usage: 1z build <file.1z> [-o <output>] [--save-temps]\n") catch {};
+        err_writer.writeAll("Usage: 1z build <file.1z> [-o <output>] [--save-temps] [--compilation-stats] [--compile-all-prelude]\n") catch {};
         err_writer.flush() catch {};
         return 1;
     };
@@ -1690,7 +1738,9 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
 
     // Stage 1: Freeze module graph and emit C source.
     var freeze_diagnostics: aot_freeze.FreezeDiagnostics = .{};
-    var freeze_result = aot_freeze.freezeModuleGraph(ctx, source, &freeze_diagnostics, allocator) catch |err| {
+    var freeze_result = aot_freeze.freezeModuleGraphOpts(ctx, source, &freeze_diagnostics, allocator, .{
+        .compile_all_prelude = compile_all_prelude,
+    }) catch |err| {
         if (err == error.MissingStackEffects) {
             for (freeze_diagnostics.missing_stack_effects) |name| {
                 err_writer.print(
@@ -1727,8 +1777,11 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
     }
 
     var codegen_diagnostics: ir_codegen.CodegenDiagnostics = .{};
+    defer if (codegen_diagnostics.prelude_stats.uncompiled.len > 0)
+        allocator.free(codegen_diagnostics.prelude_stats.uncompiled);
     const c_source = ir_codegen.emitProgramC(
         freeze_result.words,
+        freeze_result.quotations,
         freeze_result.entry_word_id,
         freeze_result.max_word_id,
         static_libs.items,
@@ -1736,6 +1789,10 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
         allocator,
     ) catch |err| {
         printQuotationFallbackWarnings(&codegen_diagnostics, allow_interpreter_fallback, err_writer, allocator);
+        if (compilation_stats) {
+            printPreludeStats(&codegen_diagnostics.prelude_stats, err_writer);
+            printQuotationStats(freeze_result.quotations, err_writer);
+        }
         if (err == error.UncompiledWords) {
             for (codegen_diagnostics.uncompiled_words) |name| {
                 err_writer.print(
@@ -1744,6 +1801,14 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
                 ) catch {};
             }
             allocator.free(codegen_diagnostics.uncompiled_words);
+        } else if (err == error.UncompiledQuotations) {
+            for (codegen_diagnostics.uncompiled_quotations) |q| {
+                err_writer.print(
+                    "Error: quotation body '{s}' could not be compiled\n",
+                    .{q.c_name},
+                ) catch {};
+            }
+            allocator.free(codegen_diagnostics.uncompiled_quotations);
         } else {
             err_writer.print("Error generating C source: {s}\n", .{@errorName(err)}) catch {};
         }
@@ -1753,6 +1818,11 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
     defer allocator.free(c_source);
 
     printQuotationFallbackWarnings(&codegen_diagnostics, allow_interpreter_fallback, err_writer, allocator);
+
+    if (compilation_stats) {
+        printPreludeStats(&codegen_diagnostics.prelude_stats, err_writer);
+        printQuotationStats(freeze_result.quotations, err_writer);
+    }
 
     // Write C source to a temp file.
     const tmpdir = std.posix.getenv("TMPDIR") orelse "/tmp";
