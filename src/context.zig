@@ -2358,7 +2358,10 @@ pub const Context = struct {
             ancestor = ctx.parent_context;
         }
         const slice = try results.toOwnedSlice(alloc);
-        std.mem.sort(DispatchTable.KeyEntryPair, slice, self, struct {
+
+        // Word-definition hooks reach this on a task's stack reserve. std.mem.sort keeps a
+        // 512-element buffer on the stack, about 60 KiB for this type, which overflows there.
+        std.sort.insertion(DispatchTable.KeyEntryPair, slice, self, struct {
             fn lessThan(ctx: *const Context, a: DispatchTable.KeyEntryPair, b: DispatchTable.KeyEntryPair) bool {
                 const a_name = ctx.lookupTypeNameByDescriptorLocked(a.key.type_a) orelse "";
                 const b_name = ctx.lookupTypeNameByDescriptorLocked(b.key.type_a) orelse "";
@@ -4397,6 +4400,39 @@ test "dispatch frame push/pop with lookup visibility" {
     ctx.popDispatchFrame();
     try std.testing.expect(ctx.lookupUnaryDispatch(did, string_tv.descriptor.?) == null);
     try std.testing.expect(ctx.lookupUnaryDispatch(did, fixnum_tv.descriptor.?) != null);
+}
+
+// Word-definition hooks list a word's methods on whatever stack is running, including a task's
+// 64 KiB reserve. A sort that keeps a large buffer on the stack overflows there.
+test "listing a word's dispatch entries fits in a small stack" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    const string_tv = ctx.lookupBuiltinTypeValue("string").?;
+    const unary = ctx.getDispatchUnarySentinel().descriptor.?;
+    const did: u32 = 1002;
+    const body = &[_]Instruction{.{ .op = .{ .push_literal = .{ .fixnum = 1 } }, .line = 0 }};
+
+    try ctx.dispatch.register(.{ .dispatch_id = did, .type_a = string_tv.descriptor.?, .type_b = unary }, .{ .body = .{ .quotation = body } }, false);
+    try ctx.dispatch.register(.{ .dispatch_id = did, .type_a = fixnum_tv.descriptor.?, .type_b = unary }, .{ .body = .{ .quotation = body } }, false);
+
+    const Listing = struct {
+        fn run(c: *const Context, id: u32, out: *?anyerror![]DispatchTable.KeyEntryPair) void {
+            out.* = c.dispatchEntriesForId(id, std.testing.allocator);
+        }
+    };
+
+    var result: ?anyerror![]DispatchTable.KeyEntryPair = null;
+    const thread = try std.Thread.spawn(.{ .stack_size = 48 * 1024 }, Listing.run, .{ &ctx, did, &result });
+    thread.join();
+
+    const pairs = try result.?;
+    defer std.testing.allocator.free(pairs);
+
+    try std.testing.expectEqual(@as(usize, 2), pairs.len);
+    try std.testing.expectEqual(fixnum_tv.descriptor.?, pairs[0].key.type_a);
+    try std.testing.expectEqual(string_tv.descriptor.?, pairs[1].key.type_a);
 }
 
 test "dispatch frame shadowing" {
