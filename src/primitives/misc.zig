@@ -40,6 +40,7 @@ pub const registry_entries = [_]RegistryEntry{
     .{ .name = "import-history", .func = nativeImportHistory, .stack_effect = "-- array" },
     .{ .name = "parse-source-loc", .func = nativeParseSrcLoc, .stack_effect = "-- file line column" },
     .{ .name = "module-name", .func = nativeModuleName, .stack_effect = "module -- name" },
+    .{ .name = "load-check-file", .func = nativeLoadCheckFile, .stack_effect = "cache filename -- module", .capability = .io_fs },
 };
 
 fn nativeToModule(ctx: *Context) anyerror!void {
@@ -207,6 +208,10 @@ pub fn nativeLoadImpl(ctx: *Context, cache: *value_mod.MutableMap, filename: []c
     ctx.current_source = filename;
     defer ctx.current_source = old_source;
 
+    const old_load_file_source = ctx.load_file_source;
+    ctx.load_file_source = filename;
+    defer ctx.load_file_source = old_load_file_source;
+
     // Save/restore current_source_dir around file execution
     const old_source_dir = ctx.current_source_dir;
     ctx.current_source_dir = std.fs.path.dirname(resolved);
@@ -307,6 +312,11 @@ pub fn nativeLoadImpl(ctx: *Context, cache: *value_mod.MutableMap, filename: []c
             .markers = word_def.markers,
             .source_module = word_def.source_module,
             .dispatch_id = word_def.dispatch_id,
+            .doc = word_def.doc,
+            .source_file = word_def.source_file,
+            .source_line = word_def.source_line,
+            .source_column = word_def.source_column,
+            .provenance = word_def.provenance,
             .action = switch (word_def.action) {
                 .compound => |instrs| .{ .compound = instrs },
                 .native => |func| .{ .native = func },
@@ -369,6 +379,10 @@ pub fn importWord(ctx: *Context, name: []const u8, mod_word: ModuleWord, module:
         .stack_effect = mod_word.stack_effect,
         .markers = mod_word.markers,
         .source_module = module,
+        .source_file = mod_word.source_file,
+        .source_line = mod_word.source_line,
+        .source_column = mod_word.source_column,
+        .provenance = mod_word.provenance,
         .capability = mod_word.capability,
         .dispatch_id = effective_dispatch_id,
         .action = switch (mod_word.action) {
@@ -838,14 +852,14 @@ fn compileSingleWord(ctx: *Context, sym: []const u8, mutual_group: ?[]const []co
 
     const final_id = if (word.word_id) |existing_id| blk: {
         if (ctx.jit_dispatch.get(existing_id) != null) {
-            ctx.jit_dispatch.update(existing_id, compiled.code_ptr, compiled.jit_buf);
+            ctx.jit_dispatch.update(existing_id, compiled.code_ptr, compiled.jit_buf, compiled.peak_stack_depth);
             break :blk existing_id;
         }
         const new_id = ctx.jit_dispatch.assignId(sym) catch {
             compiled.jit_buf.deinit();
             return error.OutOfMemory;
         };
-        ctx.jit_dispatch.update(new_id, compiled.code_ptr, compiled.jit_buf);
+        ctx.jit_dispatch.update(new_id, compiled.code_ptr, compiled.jit_buf, compiled.peak_stack_depth);
         propagateWordId(ctx, sym, new_id);
         break :blk new_id;
     } else blk: {
@@ -853,7 +867,7 @@ fn compileSingleWord(ctx: *Context, sym: []const u8, mutual_group: ?[]const []co
             compiled.jit_buf.deinit();
             return error.OutOfMemory;
         };
-        ctx.jit_dispatch.update(new_id, compiled.code_ptr, compiled.jit_buf);
+        ctx.jit_dispatch.update(new_id, compiled.code_ptr, compiled.jit_buf, compiled.peak_stack_depth);
         propagateWordId(ctx, sym, new_id);
         break :blk new_id;
     };
@@ -925,6 +939,49 @@ fn nativeLoadFile(ctx: *Context) anyerror!void {
     return nativeLoadImpl(ctx, cache, filename, alloc, resolved);
 }
 
+/// load-check-file ( cache filename -- module ) - Load a file in check mode (definitions only)
+///
+/// Resolves the filename relative to the current working directory (not
+/// current_source_dir). This is appropriate for linting, where paths come
+/// from the command line rather than from `use` statements.
+fn nativeLoadCheckFile(ctx: *Context) anyerror!void {
+    const alloc = ctx.quotationAllocator();
+
+    const filename = try popString(ctx);
+    const cache_val = try ctx.stack.pop();
+    const cache: *value_mod.MutableMap = switch (cache_val) {
+        .mutable_map => |m| m,
+        else => {
+            helpers.setTypeMismatchError(ctx, "mutable-map", cache_val);
+            return error.TypeMismatch;
+        },
+    };
+
+    const resolved = std.fs.cwd().realpathAlloc(alloc, filename) catch {
+        const msg = std.fmt.allocPrint(alloc, "path '{s}'", .{filename}) catch "path '<unknown>'";
+        ctx.error_details.append(ctx.allocator, .{
+            .error_type = "file-not-found",
+            .message = msg,
+            .source = ctx.ownedCurrentSource(),
+            .line = if (ctx.call_stack.items.len > 0) ctx.call_stack.items[ctx.call_stack.items.len - 1].line else 0,
+            .word_name = "load-check-file",
+        }) catch {};
+        return error.FileNotFound;
+    };
+
+    // Return cached module if already loaded, avoiding duplicate side effects
+    // such as import-history records from re-executing use statements.
+    if (cache.get(resolved)) |cached| {
+        try ctx.stack.push(cached);
+        return;
+    }
+
+    const prev_check_mode = ctx.check_mode;
+    ctx.check_mode = true;
+    defer ctx.check_mode = prev_check_mode;
+    return nativeLoadImpl(ctx, cache, filename, alloc, resolved);
+}
+
 /// module-cache-value ( -- cache ) - Push the current module cache M{}
 fn nativeModuleCacheValue(ctx: *Context) anyerror!void {
     try ctx.stack.push(.{ .mutable_map = ctx.module_cache_value });
@@ -939,10 +996,13 @@ fn nativeEvalString(ctx: *Context) anyerror!void {
     defer processor.deinit();
 
     var start: usize = 0;
+    var line_num: usize = 0;
     while (start < code.len) {
         const end = std.mem.indexOfScalarPos(u8, code, start, '\n') orelse code.len;
         const line = code[start..end];
         start = end + 1;
+        line_num += 1;
+        processor.trackLine(line_num);
 
         switch (processor.feedLine(alloc, line, ctx)) {
             .needs_more_input => continue,
@@ -990,7 +1050,14 @@ fn nativeRecordImport(ctx: *Context) anyerror!void {
 
     const arena = ctx.arena.allocator();
     const fields = try arena.alloc(Value, 6);
-    fields[0] = .{ .string = try arena.dupe(u8, ctx.current_source) };
+
+    // Determine the source file that triggered this import.
+    // For runtime imports (e.g., `reexport` called from within a loaded file),
+    // load_file_source holds the file being loaded by nativeLoadImpl.
+    // For parse-time imports (e.g., `use`), parse_time_source_file holds the
+    // file being parsed at the moment the parse-time word was invoked.
+    const import_source = ctx.load_file_source orelse ctx.parse_time_source_file;
+    fields[0] = .{ .string = try arena.dupe(u8, import_source) };
     fields[1] = .{ .fixnum = @intCast(ctx.parse_time_source_line) };
     fields[2] = .{ .fixnum = @intCast(ctx.parse_time_source_column) };
     fields[3] = .{ .string = try arena.dupe(u8, module_path) };

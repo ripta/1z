@@ -45,7 +45,7 @@ build: ## Build the project (default)
 	$(ZIG) build --prefix $(ZIG_PREFIX)
 
 release: ## Build with optimizations
-	$(ZIG) build --release --prefix $(ZIG_PREFIX)
+	$(ZIG) build --release=fast --prefix $(ZIG_PREFIX)
 
 run: build ## Build and run the 1z interpreter
 	./$(ZIG_PREFIX)/bin/1z $(ARGS)

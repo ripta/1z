@@ -99,6 +99,16 @@ fn printErrorDetails(ctx: *Context, writer: anytype, err: anyerror) void {
         if (detail.hint) |hint| {
             writer.print("  hint: {s}\n", .{hint}) catch return;
         }
+        if (detail.dispatch_actual_types) |types| {
+            writer.print("  got method arguments: {s}\n", .{types}) catch return;
+        }
+        if (detail.dispatch_available_methods) |methods| {
+            if (std.mem.eql(u8, methods, "none")) {
+                writer.writeAll("  available methods: none\n") catch return;
+            } else {
+                writer.print("  available methods:\n{s}\n", .{methods}) catch return;
+            }
+        }
 
         // print remaining caller chain
         if (details.len > 1) {
@@ -152,13 +162,10 @@ fn isInterruptError(ctx: *const Context) bool {
 fn runReplStartupStatement(ctx: *Context, writer: anytype, statement: []const u8) void {
     var processor: StatementProcessor = .{};
     defer processor.deinit();
+    processor.trackLine(1);
 
     switch (processor.feedLine(ctx.quotationAllocator(), statement, ctx)) {
         .complete => |instrs| {
-            if (instrs.len > 0) {
-                adjustInstructionLines(instrs, 1);
-            }
-
             ctx.executeQuotation(.{ .instructions = instrs }) catch |err| {
                 printErrorDetails(ctx, writer, err);
             };
@@ -411,6 +418,7 @@ fn printUsage() void {
         \\  check <file>           Run static analysis without executing
         \\  repl                   Start the interactive REPL (default)
         \\  fmt [files...]         Format 1z source files
+        \\  lint [files...]        Check code style and conventions
         \\  build <file>           Compile a 1z file to a native executable
         \\  version                Print version and exit
         \\
@@ -529,6 +537,23 @@ fn printReplHelp() void {
     w.writeAll(global_flags_help) catch {};
     w.writeAll("\n\nExecution options:\n") catch {};
     w.writeAll(execution_flags_help) catch {};
+    w.writeAll("\n") catch {};
+    w.flush() catch {};
+}
+
+fn printLintHelp() void {
+    const stdout_file: File = .stdout();
+    var stdout_buf: [4096]u8 = undefined;
+    var stdout = stdout_file.writerStreaming(&stdout_buf);
+    const w = &stdout.interface;
+    w.writeAll("Usage: 1z lint [options] <file|dir...>\n\n") catch {};
+    w.writeAll("Check code style and conventions.\n\n") catch {};
+    w.writeAll("Exit codes:\n") catch {};
+    w.writeAll("  0   No findings\n") catch {};
+    w.writeAll("  1   Lint findings present\n") catch {};
+    w.writeAll("  2   Invocation error\n\n") catch {};
+    w.writeAll("Global options:\n") catch {};
+    w.writeAll(global_flags_help) catch {};
     w.writeAll("\n") catch {};
     w.flush() catch {};
 }
@@ -797,6 +822,7 @@ pub fn main() u8 {
     if (std.mem.eql(u8, first, "check")) return handleCheck(gpa_allocator, args[2..]);
     if (std.mem.eql(u8, first, "repl")) return handleRepl(gpa_allocator, args[2..]);
     if (std.mem.eql(u8, first, "fmt")) return handleFmt(gpa_allocator, args[2..]);
+    if (std.mem.eql(u8, first, "lint")) return handleLint(gpa_allocator, args[2..]);
     if (std.mem.eql(u8, first, "build")) return handleBuild(gpa_allocator, args[2..]);
     if (std.mem.eql(u8, first, "version")) {
         printVersion();
@@ -1096,7 +1122,6 @@ fn runEval(
             },
             .complete => |instrs| {
                 if (instrs.len > 0) {
-                    adjustInstructionLines(instrs, processor.start_line);
                     ctx.executeQuotation(.{ .instructions = instrs }) catch |err| {
                         printErrorDetails(ctx, err_writer, err);
                         err_writer.flush() catch {};
@@ -1122,7 +1147,6 @@ fn runEval(
         },
         .complete => |instrs| {
             if (instrs.len > 0) {
-                adjustInstructionLines(instrs, processor.start_line);
                 ctx.executeQuotation(.{ .instructions = instrs }) catch |err| {
                     printErrorDetails(ctx, err_writer, err);
                     err_writer.flush() catch {};
@@ -1365,6 +1389,145 @@ fn formatDirectory(allocator: std.mem.Allocator, dir_path: []const u8, check_onl
     }
 
     return result;
+}
+
+fn handleLint(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
+    const stderr_file: File = .stderr();
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr = stderr_file.writerStreaming(&stderr_buf);
+    const err_writer = &stderr.interface;
+
+    if (hasHelpFlag(args)) {
+        printLintHelp();
+        return 0;
+    }
+
+    var global = GlobalFlags{};
+    defer global.deinit(base_allocator);
+
+    var paths: std.ArrayListUnmanaged([]const u8) = .{};
+    defer paths.deinit(base_allocator);
+
+    for (args) |arg| {
+        const g = parseGlobalFlag(arg, &global, base_allocator, err_writer) catch return 2;
+        if (g == .consumed) continue;
+        if (arg.len > 0 and arg[0] == '-') {
+            err_writer.print("Error: unknown flag '{s}'\n", .{arg}) catch {};
+            err_writer.flush() catch {};
+            return 2;
+        }
+        paths.append(base_allocator, arg) catch {
+            err_writer.writeAll("Error: out of memory\n") catch {};
+            err_writer.flush() catch {};
+            return 2;
+        };
+    }
+
+    if (!global.cli_set_max_memory) {
+        if (std.posix.getenv("ONEZ_MAX_MEMORY")) |env_val| {
+            if (memory_limit.parseSize(env_val)) |bytes| {
+                global.max_memory_bytes = bytes;
+            }
+        }
+    }
+
+    if (paths.items.len == 0) {
+        err_writer.writeAll("Usage: 1z lint [options] <file|dir...>\n") catch {};
+        err_writer.flush() catch {};
+        return 2;
+    }
+
+    // Resolve file paths: expand directories to .1z files
+    var resolved: std.ArrayListUnmanaged([]const u8) = .{};
+    defer {
+        for (resolved.items) |p| base_allocator.free(p);
+        resolved.deinit(base_allocator);
+    }
+
+    for (paths.items) |path| {
+        const stat = std.fs.cwd().statFile(path) catch |err| {
+            err_writer.print("Error: cannot access '{s}': {any}\n", .{ path, err }) catch {};
+            err_writer.flush() catch {};
+            return 2;
+        };
+
+        if (stat.kind == .directory) {
+            if (!collectLintFiles(base_allocator, path, &resolved, err_writer)) return 2;
+        } else {
+            const duped = base_allocator.dupe(u8, path) catch {
+                err_writer.writeAll("Error: out of memory\n") catch {};
+                err_writer.flush() catch {};
+                return 2;
+            };
+            resolved.append(base_allocator, duped) catch {
+                base_allocator.free(duped);
+                err_writer.writeAll("Error: out of memory\n") catch {};
+                err_writer.flush() catch {};
+                return 2;
+            };
+        }
+    }
+
+    if (resolved.items.len == 0) {
+        err_writer.writeAll("Error: no .1z files found\n") catch {};
+        err_writer.flush() catch {};
+        return 2;
+    }
+
+    // Set up execution context to run the 1z lint library
+    var exec = ExecutionFlags{};
+    if (std.posix.getenv("ONEZ_COMPILE")) |env_val| {
+        if (std.mem.eql(u8, env_val, "eager")) {
+            exec.compile_mode = .eager;
+        } else if (std.mem.eql(u8, env_val, "hybrid")) {
+            exec.compile_mode = .hybrid;
+        }
+    }
+
+    const ec = ExecutionContext.init(base_allocator, &global, &exec, err_writer) catch return 2;
+    defer ec.deinit();
+
+    ec.ctx.program_args = resolved.items;
+
+    const code = "use \"lint\" ; use \"lint-rules\" ; command-line-args run-lint";
+    const result = runEval(&ec.ctx, code, false, false, err_writer);
+    ec.fireExitHooks(result);
+    return result;
+}
+
+fn collectLintFiles(allocator: std.mem.Allocator, dir_path: []const u8, list: *std.ArrayListUnmanaged([]const u8), err_writer: anytype) bool {
+    var dir = std.fs.cwd().openDir(dir_path, .{ .iterate = true }) catch |err| {
+        err_writer.print("Error: cannot open directory '{s}': {any}\n", .{ dir_path, err }) catch {};
+        err_writer.flush() catch {};
+        return false;
+    };
+    defer dir.close();
+
+    var iter = dir.iterate();
+    while (iter.next() catch null) |entry| {
+        // Skip hidden entries
+        if (entry.name.len > 0 and entry.name[0] == '.') continue;
+
+        if (entry.kind == .directory) {
+            const sub_path = if (std.mem.eql(u8, dir_path, "."))
+                allocator.dupe(u8, entry.name) catch return false
+            else
+                std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, entry.name }) catch return false;
+            defer allocator.free(sub_path);
+            if (!collectLintFiles(allocator, sub_path, list, err_writer)) return false;
+        } else if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".1z")) {
+            const full_path = if (std.mem.eql(u8, dir_path, "."))
+                allocator.dupe(u8, entry.name) catch return false
+            else
+                std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, entry.name }) catch return false;
+            list.append(allocator, full_path) catch {
+                allocator.free(full_path);
+                return false;
+            };
+        }
+    }
+
+    return true;
 }
 
 fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
@@ -1797,10 +1960,6 @@ fn replInteractive(ctx: *Context, verbosity: Verbosity, writer: anytype) void {
                     editor.addHistory(stmt);
                 }
 
-                if (instrs.len > 0) {
-                    adjustInstructionLines(instrs, processor.start_line);
-                }
-
                 var had_error = false;
                 ctx.executeQuotation(.{ .instructions = instrs }) catch |err| {
                     if (isInterruptError(ctx)) {
@@ -1900,10 +2059,6 @@ fn replPiped(ctx: *Context, verbosity: Verbosity, writer: anytype) void {
                 processor.reset();
             },
             .complete => |instrs| {
-                if (instrs.len > 0) {
-                    adjustInstructionLines(instrs, processor.start_line);
-                }
-
                 var had_error = false;
                 ctx.executeQuotation(.{ .instructions = instrs }) catch |err| {
                     if (isInterruptError(ctx)) {
@@ -2004,7 +2159,6 @@ fn batch(ctx: *Context, file_path: []const u8, show_stack: bool) u8 {
                     },
                     .complete => |instrs| {
                         if (instrs.len > 0 and (!ctx.check_mode or Context.isDefinitionStatement(instrs))) {
-                            adjustInstructionLines(instrs, processor.start_line);
                             ctx.executeQuotation(.{ .instructions = instrs }) catch |e| {
                                 if (e == debugger_mod.DebuggerQuit.DebuggerQuit) return 0;
                                 printErrorDetails(ctx, err_writer, e);
@@ -2050,7 +2204,6 @@ fn batch(ctx: *Context, file_path: []const u8, show_stack: bool) u8 {
             },
             .complete => |instrs| {
                 if (instrs.len > 0 and (!ctx.check_mode or Context.isDefinitionStatement(instrs))) {
-                    adjustInstructionLines(instrs, processor.start_line);
                     ctx.executeQuotation(.{ .instructions = instrs }) catch |err| {
                         if (err == debugger_mod.DebuggerQuit.DebuggerQuit) return 0;
                         printErrorDetails(ctx, err_writer, err);
@@ -2109,25 +2262,6 @@ fn batch(ctx: *Context, file_path: []const u8, show_stack: bool) u8 {
     }
 
     return 0;
-}
-
-/// Adjust line numbers in instructions by adding an offset.
-fn adjustInstructionLines(instrs: []const Instruction, line_offset: usize) void {
-    if (line_offset == 0) return;
-    for (instrs) |*instr| {
-        const ptr = @constCast(instr);
-        ptr.line += line_offset - 1; // -1 because tokenizer starts at line 1
-        // Recursively adjust nested quotations
-        switch (instr.op) {
-            .push_literal => |val| {
-                switch (val) {
-                    .quotation => |nested| adjustInstructionLines(nested.instructions, line_offset),
-                    else => {},
-                }
-            },
-            else => {},
-        }
-    }
 }
 
 // =============================================================================

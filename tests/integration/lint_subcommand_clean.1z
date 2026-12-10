@@ -1,0 +1,3 @@
+\ A clean file to lint. All rules run, so this file must not trigger any.
+\ It contains no definitions (which would trigger dead-definition in a
+\ single-file lint) and no imports.
