@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const File = std.fs.File;
 
 const context = @import("context.zig");
@@ -14,12 +15,15 @@ const Value = value_mod.Value;
 const StatementProcessor = @import("statement.zig").StatementProcessor;
 const formatter = @import("formatter.zig");
 const benchmark = @import("benchmark.zig");
+const profile = @import("profile.zig");
 const debugger_mod = @import("debugger/mod.zig");
 const pascalToKebabRuntime = @import("primitives/errors.zig").pascalToKebabRuntime;
 const hooks = @import("primitives/hooks.zig");
 const LineEditor = @import("line_editor.zig").LineEditor;
 const BenchmarkStats = benchmark.BenchmarkStats;
 const BenchmarkConfig = benchmark.BenchmarkConfig;
+const ProfileStats = profile.ProfileStats;
+const ProfileConfig = profile.ProfileConfig;
 const CountingAllocator = benchmark.CountingAllocator;
 const memory_limit = @import("memory_limit.zig");
 const MemoryLimitAllocator = memory_limit.MemoryLimitAllocator;
@@ -33,6 +37,18 @@ const bail_stats_mod = @import("bail_stats.zig");
 const signal = @import("signal.zig");
 const build_options = @import("build_options");
 pub const version = build_options.version;
+pub const git_commit = build_options.git_commit;
+
+/// Compile-time-rendered Zig compiler version string. Format matches
+/// `<major>.<minor>.<patch>`, with `-pre.<n>` appended only when the
+/// running Zig is a pre-release build.
+const zig_version_str: []const u8 = blk: {
+    const v = builtin.zig_version;
+    break :blk if (v.pre) |pre|
+        std.fmt.comptimePrint("{d}.{d}.{d}-{s}", .{ v.major, v.minor, v.patch, pre })
+    else
+        std.fmt.comptimePrint("{d}.{d}.{d}", .{ v.major, v.minor, v.patch });
+};
 
 /// Verbosity level for REPL output.
 const Verbosity = enum(u8) {
@@ -207,6 +223,7 @@ const ExecutionFlags = struct {
     show_stack: bool = false,
     verbosity: Verbosity = .normal,
     bench_config: BenchmarkConfig = .{},
+    profile_config: ProfileConfig = .{},
     debug_mode: bool = false,
     initial_breakpoints: [16][]const u8 = undefined,
     initial_breakpoint_count: usize = 0,
@@ -216,6 +233,7 @@ const ExecutionFlags = struct {
     allow_all_recursion: bool = false,
     compile_mode: context.CompileMode = .off,
     cli_set_compile: bool = false,
+    cli_set_profile_top: bool = false,
     allow_interpreter_fallback: bool = false,
 };
 
@@ -294,6 +312,26 @@ fn parseExecutionFlag(
     if (std.mem.eql(u8, arg, "--benchmark=json")) {
         state.bench_config.enabled = true;
         state.bench_config.output = .json;
+        return .consumed;
+    }
+    if (std.mem.eql(u8, arg, "--profile")) {
+        state.profile_config.enabled = true;
+        return .consumed;
+    }
+    if (std.mem.startsWith(u8, arg, "--profile-top=")) {
+        const value = arg["--profile-top=".len..];
+        const n = std.fmt.parseInt(usize, value, 10) catch {
+            err_writer.print("Error: invalid value for --profile-top: '{s}'\n", .{value}) catch {};
+            err_writer.flush() catch {};
+            return error.InvalidFlagValue;
+        };
+        if (n == 0) {
+            err_writer.print("Error: invalid value for --profile-top: '{s}' (must be > 0)\n", .{value}) catch {};
+            err_writer.flush() catch {};
+            return error.InvalidFlagValue;
+        }
+        state.profile_config.top_n = n;
+        state.cli_set_profile_top = true;
         return .consumed;
     }
     if (std.mem.eql(u8, arg, "--debug")) {
@@ -431,6 +469,7 @@ fn printUsage() void {
         \\  lint [files...]        Check code style and conventions
         \\  highlight [file]       Highlight 1z source code
         \\  build <file>           Compile a 1z file to a native executable
+        \\  inspect <binary>       Report metadata embedded in an AOT binary
         \\  version                Print version and exit
         \\
         \\Global options (available to all subcommands):
@@ -476,6 +515,8 @@ const execution_flags_help =
     \\  -b, --benchmark           Enable benchmarking
     \\  --benchmark=verbose       Benchmark with human-readable output
     \\  --benchmark=json          Benchmark with JSON output
+    \\  --profile                 Collect per-word wall-time samples
+    \\  --profile-top=N           Limit the profile table to N rows (default 20)
 ;
 
 const global_flags_help =
@@ -529,7 +570,7 @@ fn printCheckHelp() void {
     w.writeAll("Usage: 1z check [options] <file>\n\n") catch {};
     w.writeAll("Run static analysis on a 1z source file without executing it.\n\n") catch {};
     w.writeAll("The following execution flags are NOT accepted by `check`:\n") catch {};
-    w.writeAll("  --compile=MODE, --benchmark, --benchmark=verbose, --benchmark=json\n\n") catch {};
+    w.writeAll("  --compile=MODE, --benchmark, --benchmark=verbose, --benchmark=json, --profile, --profile-top=N\n\n") catch {};
     w.writeAll("Global options:\n") catch {};
     w.writeAll(global_flags_help) catch {};
     w.writeAll("\n") catch {};
@@ -588,10 +629,23 @@ fn printHighlightHelp() void {
     w.flush() catch {};
 }
 
+fn printInspectHelp() void {
+    const stdout_file: File = .stdout();
+    var stdout_buf: [4096]u8 = undefined;
+    var stdout = stdout_file.writerStreaming(&stdout_buf);
+    const w = &stdout.interface;
+    w.writeAll("Usage: 1z inspect <binary>\n\n") catch {};
+    w.writeAll("Report metadata embedded in a 1z AOT binary, including target,\n") catch {};
+    w.writeAll("build mode, interpreter linkage and fallback policy, runtime\n") catch {};
+    w.writeAll("image presence, 1z version, and prelude content hash.\n") catch {};
+    w.flush() catch {};
+}
+
 const ExecutionContext = struct {
     gpa: std.mem.Allocator,
     mem_limit: *MemoryLimitAllocator,
     bench_stats: *BenchmarkStats,
+    profile_stats: *ProfileStats,
     counting_allocator: *CountingAllocator,
     allocator: std.mem.Allocator,
     ctx: Context,
@@ -599,6 +653,8 @@ const ExecutionContext = struct {
     watchdog: ?std.Thread,
     external_prelude: ?[]const u8,
     bench_enabled: bool,
+    profile_enabled: bool,
+    profile_top: usize,
 
     fn init(
         gpa: std.mem.Allocator,
@@ -648,6 +704,14 @@ const ExecutionContext = struct {
         errdefer gpa.destroy(bench_stats_ptr);
         bench_stats_ptr.* = .{};
 
+        const profile_stats_ptr = gpa.create(ProfileStats) catch {
+            err_writer.writeAll("Error: out of memory\n") catch {};
+            err_writer.flush() catch {};
+            return error.ExecutionContextInitFailed;
+        };
+        errdefer gpa.destroy(profile_stats_ptr);
+        profile_stats_ptr.* = .{};
+
         const counting_ptr = gpa.create(CountingAllocator) catch {
             err_writer.writeAll("Error: out of memory\n") catch {};
             err_writer.flush() catch {};
@@ -670,6 +734,7 @@ const ExecutionContext = struct {
             .gpa = gpa,
             .mem_limit = mem_limit_ptr,
             .bench_stats = bench_stats_ptr,
+            .profile_stats = profile_stats_ptr,
             .counting_allocator = counting_ptr,
             .allocator = alloc,
             .ctx = Context.init(alloc),
@@ -677,6 +742,8 @@ const ExecutionContext = struct {
             .watchdog = null,
             .external_prelude = null,
             .bench_enabled = bench_enabled,
+            .profile_enabled = exec.profile_config.enabled,
+            .profile_top = exec.profile_config.top_n,
         };
         errdefer ec.ctx.deinit();
 
@@ -732,6 +799,9 @@ const ExecutionContext = struct {
 
         if (bench_enabled) {
             ec.ctx.benchmark = bench_stats_ptr;
+        }
+        if (ec.profile_enabled) {
+            ec.ctx.profile = profile_stats_ptr;
         }
 
         const prelude_path = global.prelude_path orelse std.posix.getenv("ONEZ_PRELUDE");
@@ -811,14 +881,30 @@ const ExecutionContext = struct {
         self.bench_stats.deinit(self.allocator);
     }
 
+    fn finalizeProfile(self: *ExecutionContext) void {
+        if (!self.profile_enabled) return;
+        if (self.profile_stats.samples.items.len == 0) return;
+
+        var buf: [8192]u8 = undefined;
+        var stream = std.io.fixedBufferStream(&buf);
+        self.profile_stats.formatHuman(self.gpa, stream.writer(), self.profile_top) catch {};
+        const data = stream.getWritten();
+        var written: usize = 0;
+        while (written < data.len) {
+            written += std.posix.write(std.posix.STDOUT_FILENO, data[written..]) catch break;
+        }
+    }
+
     fn deinit(self: *ExecutionContext) void {
         bail_stats_mod.deinitGlobal();
         if (self.watchdog) |t| t.detach();
         if (self.dbg != null) self.dbg.?.deinit();
         self.ctx.deinit();
         if (self.external_prelude) |ep| self.gpa.free(ep);
+        self.profile_stats.deinit(self.allocator);
         self.gpa.destroy(self.counting_allocator);
         self.gpa.destroy(self.bench_stats);
+        self.gpa.destroy(self.profile_stats);
         self.gpa.destroy(self.mem_limit);
         self.gpa.destroy(self);
     }
@@ -856,6 +942,7 @@ pub fn main() u8 {
     if (std.mem.eql(u8, first, "lint")) return handleLint(gpa_allocator, args[2..]);
     if (std.mem.eql(u8, first, "highlight")) return handleHighlight(gpa_allocator, args[2..]);
     if (std.mem.eql(u8, first, "build")) return handleBuild(gpa_allocator, args[2..]);
+    if (std.mem.eql(u8, first, "inspect")) return handleInspect(gpa_allocator, args[2..]);
     if (std.mem.eql(u8, first, "version")) {
         printVersion();
         return 0;
@@ -939,6 +1026,7 @@ fn handleRun(gpa: std.mem.Allocator, args: []const []const u8) u8 {
     const result = batch(&ec.ctx, path, exec.show_stack);
     ec.fireExitHooks(result);
     ec.finalizeBenchmark(&exec);
+    ec.finalizeProfile();
     return result;
 }
 
@@ -984,6 +1072,16 @@ fn handleCheck(gpa: std.mem.Allocator, args: []const []const u8) u8 {
     }
     if (exec.bench_config.enabled) {
         err_writer.writeAll("Error: 'check' does not accept --benchmark\n") catch {};
+        err_writer.flush() catch {};
+        return 1;
+    }
+    if (exec.profile_config.enabled) {
+        err_writer.writeAll("Error: 'check' does not accept --profile\n") catch {};
+        err_writer.flush() catch {};
+        return 1;
+    }
+    if (exec.cli_set_profile_top) {
+        err_writer.writeAll("Error: 'check' does not accept --profile-top\n") catch {};
         err_writer.flush() catch {};
         return 1;
     }
@@ -1045,6 +1143,7 @@ fn handleRepl(gpa: std.mem.Allocator, args: []const []const u8) u8 {
     repl(&ec.ctx, exec.verbosity, global.max_memory_bytes);
     ec.fireExitHooks(0);
     ec.finalizeBenchmark(&exec);
+    ec.finalizeProfile();
     return 0;
 }
 
@@ -1104,6 +1203,7 @@ fn handleEval(gpa: std.mem.Allocator, args: []const []const u8) u8 {
     const result = runEval(&ec.ctx, code, print_top, exec.show_stack, err_writer);
     ec.fireExitHooks(result);
     ec.finalizeBenchmark(&exec);
+    ec.finalizeProfile();
     return result;
 }
 
@@ -1624,20 +1724,30 @@ fn printQuotationStats(
     err_writer.flush() catch {};
 }
 
-fn printInterpreterFallbackDecision(
+fn printInterpreterLinkSummary(
+    interpreter_fallback: ir_codegen.InterpreterFallbackMode,
+    lock_interpreter_setting: bool,
     diagnostics: *const ir_codegen.CodegenDiagnostics,
     err_writer: anytype,
 ) void {
-    const resolved = diagnostics.resolved_interpreter_fallback orelse return;
-    switch (resolved) {
-        .true => {
-            err_writer.writeAll("Interpreter fallback: included (auto: compiled code calls interpreter)\n") catch {};
-        },
-        .false => {
-            err_writer.writeAll("Interpreter fallback: not needed (auto: all code fully compiled)\n") catch {};
-        },
-        .auto => unreachable,
-    }
+    const interpreter_free = switch (interpreter_fallback) {
+        .true => false,
+        .false => lock_interpreter_setting,
+        .auto => !diagnostics.has_interpreter_callbacks,
+    };
+    const status: []const u8 = if (interpreter_free) "not linked" else "linked";
+    const reason: []const u8 = switch (interpreter_fallback) {
+        .true => "--interpreter-fallback=true",
+        .false => if (lock_interpreter_setting)
+            "--interpreter-fallback=false --lock-interpreter-setting"
+        else
+            "--interpreter-fallback=false without --lock-interpreter-setting",
+        .auto => if (interpreter_free)
+            "auto: all reachable code compiled"
+        else
+            "auto: compiled code calls interpreter",
+    };
+    err_writer.print("interpreter: {s} ({s})\n", .{ status, reason }) catch {};
     err_writer.flush() catch {};
 }
 
@@ -1938,6 +2048,43 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
     var codegen_diagnostics: ir_codegen.CodegenDiagnostics = .{};
     defer if (codegen_diagnostics.prelude_stats.uncompiled.len > 0)
         allocator.free(codegen_diagnostics.prelude_stats.uncompiled);
+
+    // Hash the embedded prelude source unconditionally: the build path's
+    // `--prelude=` handling above passes the path string directly to
+    // loadPrelude, which expects content, so external preludes are not
+    // currently honored in build mode.
+    var prelude_hash_bytes: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(context.prelude_source, &prelude_hash_bytes, .{});
+    const prelude_hash_hex_buf = std.fmt.bytesToHex(prelude_hash_bytes, .lower);
+
+    const target_triple = std.fmt.allocPrint(
+        allocator,
+        "{s}-{s}",
+        .{ @tagName(builtin.target.cpu.arch), @tagName(builtin.target.os.tag) },
+    ) catch {
+        err_writer.writeAll("Error: out of memory\n") catch {};
+        err_writer.flush() catch {};
+        return 1;
+    };
+    defer allocator.free(target_triple);
+
+    const cc_probe = probeCCompiler(allocator);
+    defer cc_probe.deinit(allocator);
+
+    const aot_metadata: ir_codegen.AotMetadata = .{
+        .interpreter_fallback_mode = interpreter_fallback,
+        .interpreter_setting_locked = lock_interpreter_setting,
+        .runtime_image_present = false,
+        .target_triple = target_triple,
+        .build_mode = @tagName(builtin.mode),
+        .onez_version = version,
+        .prelude_hash_hex = &prelude_hash_hex_buf,
+        .onez_git_commit = git_commit,
+        .zig_version = zig_version_str,
+        .c_compiler_id = cc_probe.id,
+        .c_compiler_version = cc_probe.banner,
+    };
+
     const c_source = ir_codegen.emitProgramC(
         freeze_result.words,
         freeze_result.quotations,
@@ -1946,6 +2093,7 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
         static_libs.items,
         interpreter_fallback,
         lock_interpreter_setting,
+        aot_metadata,
         &codegen_diagnostics,
         ctx,
         allocator,
@@ -1957,13 +2105,22 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
             printPicStats(&codegen_diagnostics, err_writer);
         }
         if (err == error.UncompiledWords) {
-            for (codegen_diagnostics.uncompiled_words) |name| {
-                err_writer.print(
-                    "Error: word '{s}' could not be compiled to C\n",
-                    .{name},
-                ) catch {};
+            const items = codegen_diagnostics.uncompiled_words;
+            err_writer.print(
+                "Error: {d} word{s} could not be compiled to C\n",
+                .{ items.len, if (items.len == 1) @as([]const u8, "") else "s" },
+            ) catch {};
+            for (items) |entry| {
+                err_writer.print("  word '{s}': {s}: {s}\n", .{
+                    entry.name,
+                    entry.reason.code(),
+                    entry.reason.message(),
+                }) catch {};
+                if (entry.reason.hint()) |h| {
+                    err_writer.print("      hint: {s}\n", .{h}) catch {};
+                }
             }
-            allocator.free(codegen_diagnostics.uncompiled_words);
+            allocator.free(items);
         } else if (err == error.UncompiledQuotations) {
             for (codegen_diagnostics.uncompiled_quotations) |q| {
                 err_writer.print(
@@ -1972,6 +2129,13 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
                 ) catch {};
             }
             allocator.free(codegen_diagnostics.uncompiled_quotations);
+        } else if (err == error.InterpreterRequiredButLocked) {
+            err_writer.writeAll(
+                "Error: --interpreter-fallback=false --lock-interpreter-setting was set, " ++
+                    "but at least one compiled word emitted an interpreter fallback call.\n" ++
+                    "      hint: drop --lock-interpreter-setting, switch to --interpreter-fallback=true, " ++
+                    "or rewrite the offending words so they compile without fallback.\n",
+            ) catch {};
         } else {
             err_writer.print("Error generating C source: {s}\n", .{@errorName(err)}) catch {};
         }
@@ -1984,7 +2148,6 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
         printPreludeStats(&codegen_diagnostics.prelude_stats, err_writer);
         printQuotationStats(freeze_result.quotations, err_writer);
         printPicStats(&codegen_diagnostics, err_writer);
-        printInterpreterFallbackDecision(&codegen_diagnostics, err_writer);
     }
 
     printQuotationFallbackWarnings(&codegen_diagnostics, allow_interpreter_fallback, err_writer, allocator);
@@ -2017,6 +2180,8 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
             return 1;
         }
     }
+
+    printInterpreterLinkSummary(interpreter_fallback, lock_interpreter_setting, &codegen_diagnostics, err_writer);
 
     // Write C source to a temp file.
     const tmpdir = std.posix.getenv("TMPDIR") orelse "/tmp";
@@ -2095,6 +2260,20 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
         owned_flags.append(allocator, lib_flag) catch return 1;
         cc_argv.append(allocator, lib_flag) catch return 1;
     }
+    // XXX(ripta): linker GC when the binary is interpreter-free (no jitInterpretedCall / jitCallQuotation),
+    //             the linker drops the unreferenced interpreter code. Harmless when the interpreter is in
+    //             use because the symbols are still referenced.
+    switch (builtin.os.tag) {
+        .macos => {
+            cc_argv.append(allocator, "-Wl,-dead_strip") catch return 1;
+        },
+        .linux => {
+            cc_argv.append(allocator, "-ffunction-sections") catch return 1;
+            cc_argv.append(allocator, "-fdata-sections") catch return 1;
+            cc_argv.append(allocator, "-Wl,--gc-sections") catch return 1;
+        },
+        else => {},
+    }
     cc_argv.append(allocator, "-lffi") catch return 1;
     for (static_libs.items) |lib_name| {
         const flag = std.fmt.allocPrint(allocator, "-l{s}", .{lib_name}) catch return 1;
@@ -2167,6 +2346,371 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
         std.fs.cwd().deleteFile(tmp_path) catch {};
     }
 
+    return 0;
+}
+
+/// Result of probing the C compiler for its self-reported identity.
+/// Both fields default to the empty slice when the probe could not
+/// reach the compiler or could not parse a usable banner.
+const CCompilerProbe = struct {
+    id: []const u8 = "",
+    banner: []const u8 = "",
+    /// Allocation backing `banner` (a slice of captured stdout).
+    raw: []u8 = &.{},
+    /// Allocation backing `id` (always owned separately so we can prefix
+    /// `zig ` when we invoked `zig cc`).
+    id_buf: []u8 = &.{},
+
+    fn deinit(self: CCompilerProbe, allocator: std.mem.Allocator) void {
+        if (self.raw.len > 0) allocator.free(self.raw);
+        if (self.id_buf.len > 0) allocator.free(self.id_buf);
+    }
+};
+
+/// Run `<cc> --version` (matching the cc invocation `1z build` will use)
+/// and synthesize a (`id`, `banner`) pair. Failure modes -- spawn error,
+/// non-zero exit, empty output, parse miss -- all collapse to an empty
+/// probe; the caller treats both fields as advisory provenance.
+fn probeCCompiler(allocator: std.mem.Allocator) CCompilerProbe {
+    const cc_env = std.posix.getenv("CC");
+    const cc_cmd = cc_env orelse "zig";
+
+    var argv: std.ArrayListUnmanaged([]const u8) = .{};
+    defer argv.deinit(allocator);
+    argv.append(allocator, cc_cmd) catch return .{};
+    if (cc_env == null) argv.append(allocator, "cc") catch return .{};
+    argv.append(allocator, "--version") catch return .{};
+
+    const result = std.process.Child.run(.{
+        .allocator = allocator,
+        .argv = argv.items,
+        .max_output_bytes = 4096,
+    }) catch return .{};
+    allocator.free(result.stderr);
+
+    if (result.term != .Exited or result.term.Exited != 0) {
+        allocator.free(result.stdout);
+        return .{};
+    }
+
+    const newline_idx = std.mem.indexOfScalar(u8, result.stdout, '\n') orelse result.stdout.len;
+    const banner = std.mem.trim(u8, result.stdout[0..newline_idx], &std.ascii.whitespace);
+    if (banner.len == 0) {
+        allocator.free(result.stdout);
+        return .{};
+    }
+
+    const family_id: []const u8 =
+        if (std.mem.indexOf(u8, banner, "Apple clang") != null)
+            "Apple clang"
+        else if (std.mem.indexOf(u8, banner, "clang") != null)
+            "clang"
+        else if (std.mem.indexOf(u8, banner, "gcc") != null or std.mem.indexOf(u8, banner, "GCC") != null)
+            "gcc"
+        else blk: {
+            const first_space = std.mem.indexOfScalar(u8, banner, ' ') orelse banner.len;
+            break :blk banner[0..first_space];
+        };
+
+    // When we invoked `zig cc`, prefix the family so the metadata
+    // distinguishes the bundled clang from a system clang.
+    const id_buf: []u8 = if (cc_env == null) blk: {
+        const buf = std.fmt.allocPrint(allocator, "zig {s}", .{family_id}) catch {
+            allocator.free(result.stdout);
+            return .{};
+        };
+        break :blk buf;
+    } else blk: {
+        const buf = allocator.dupe(u8, family_id) catch {
+            allocator.free(result.stdout);
+            return .{};
+        };
+        break :blk buf;
+    };
+
+    return .{
+        .id = id_buf,
+        .banner = banner,
+        .raw = result.stdout,
+        .id_buf = id_buf,
+    };
+}
+
+const inspect_meta_open = "<<1Z_AOT_META_V1\n";
+const inspect_meta_close = ">>";
+const inspect_max_bytes: usize = 256 * 1024 * 1024;
+
+const AotInspectFields = struct {
+    schema_version: []const u8,
+    interpreter_linked: []const u8,
+    interpreter_fallback_mode: []const u8,
+    interpreter_setting_locked: []const u8,
+    runtime_image_present: []const u8,
+    target_triple: []const u8,
+    build_mode: []const u8,
+    onez_version: []const u8,
+    prelude_hash: []const u8,
+    // Runtime-image fields are populated only when the binary
+    // embeds a runtime program image; absent otherwise.
+    runtime_image_format_version: ?[]const u8 = null,
+    runtime_image_blob_present: ?[]const u8 = null,
+    runtime_image_word_count: ?[]const u8 = null,
+    // Optional toolchain provenance. Present only when the build
+    // environment captured the corresponding value.
+    onez_git_commit: ?[]const u8 = null,
+    zig_version: ?[]const u8 = null,
+    c_compiler_id: ?[]const u8 = null,
+    c_compiler_version: ?[]const u8 = null,
+};
+
+const AotInspectError = error{
+    MarkerNotFound,
+    Truncated,
+    MalformedLine,
+    UnsupportedSchemaVersion,
+    MissingField,
+};
+
+const AotInspectErrorContext = struct {
+    missing_field: []const u8 = "",
+    schema_version: []const u8 = "",
+};
+
+fn parseAotMetadata(
+    contents: []const u8,
+    err_ctx: *AotInspectErrorContext,
+) AotInspectError!AotInspectFields {
+    const open_idx = std.mem.indexOf(u8, contents, inspect_meta_open) orelse
+        return error.MarkerNotFound;
+    const payload_start = open_idx + inspect_meta_open.len;
+    const close_rel = std.mem.indexOf(u8, contents[payload_start..], inspect_meta_close) orelse
+        return error.Truncated;
+    const payload = contents[payload_start .. payload_start + close_rel];
+
+    var schema_version: ?[]const u8 = null;
+    var interpreter_linked: ?[]const u8 = null;
+    var interpreter_fallback_mode: ?[]const u8 = null;
+    var interpreter_setting_locked: ?[]const u8 = null;
+    var runtime_image_present: ?[]const u8 = null;
+    var target_triple: ?[]const u8 = null;
+    var build_mode: ?[]const u8 = null;
+    var onez_version: ?[]const u8 = null;
+    var prelude_hash: ?[]const u8 = null;
+    var runtime_image_format_version: ?[]const u8 = null;
+    var runtime_image_blob_present: ?[]const u8 = null;
+    var runtime_image_word_count: ?[]const u8 = null;
+    var onez_git_commit: ?[]const u8 = null;
+    var zig_version: ?[]const u8 = null;
+    var c_compiler_id: ?[]const u8 = null;
+    var c_compiler_version: ?[]const u8 = null;
+
+    var line_it = std.mem.splitScalar(u8, payload, '\n');
+    while (line_it.next()) |line| {
+        if (line.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse return error.MalformedLine;
+        const key = line[0..eq];
+        const value = line[eq + 1 ..];
+        if (std.mem.eql(u8, key, "schema-version")) {
+            schema_version = value;
+        } else if (std.mem.eql(u8, key, "interpreter-linked")) {
+            interpreter_linked = value;
+        } else if (std.mem.eql(u8, key, "interpreter-fallback-mode")) {
+            interpreter_fallback_mode = value;
+        } else if (std.mem.eql(u8, key, "interpreter-setting-locked")) {
+            interpreter_setting_locked = value;
+        } else if (std.mem.eql(u8, key, "runtime-image-present")) {
+            runtime_image_present = value;
+        } else if (std.mem.eql(u8, key, "target-triple")) {
+            target_triple = value;
+        } else if (std.mem.eql(u8, key, "build-mode")) {
+            build_mode = value;
+        } else if (std.mem.eql(u8, key, "onez-version")) {
+            onez_version = value;
+        } else if (std.mem.eql(u8, key, "prelude-hash")) {
+            prelude_hash = value;
+        } else if (std.mem.eql(u8, key, "runtime-image-format-version")) {
+            runtime_image_format_version = value;
+        } else if (std.mem.eql(u8, key, "runtime-image-blob-present")) {
+            runtime_image_blob_present = value;
+        } else if (std.mem.eql(u8, key, "runtime-image-word-count")) {
+            runtime_image_word_count = value;
+        } else if (std.mem.eql(u8, key, "onez-git-commit")) {
+            onez_git_commit = value;
+        } else if (std.mem.eql(u8, key, "zig-version")) {
+            zig_version = value;
+        } else if (std.mem.eql(u8, key, "c-compiler-id")) {
+            c_compiler_id = value;
+        } else if (std.mem.eql(u8, key, "c-compiler-version")) {
+            c_compiler_version = value;
+        }
+        // Unknown keys are ignored so the parser can read newer schema-1
+        // binaries that add forward-compatible optional fields.
+    }
+
+    const sv = schema_version orelse {
+        err_ctx.missing_field = "schema-version";
+        return error.MissingField;
+    };
+    if (!std.mem.eql(u8, sv, "1")) {
+        err_ctx.schema_version = sv;
+        return error.UnsupportedSchemaVersion;
+    }
+
+    const required_fields = [_]struct { name: []const u8, value: ?[]const u8 }{
+        .{ .name = "interpreter-linked", .value = interpreter_linked },
+        .{ .name = "interpreter-fallback-mode", .value = interpreter_fallback_mode },
+        .{ .name = "interpreter-setting-locked", .value = interpreter_setting_locked },
+        .{ .name = "runtime-image-present", .value = runtime_image_present },
+        .{ .name = "target-triple", .value = target_triple },
+        .{ .name = "build-mode", .value = build_mode },
+        .{ .name = "onez-version", .value = onez_version },
+        .{ .name = "prelude-hash", .value = prelude_hash },
+    };
+    for (required_fields) |f| {
+        if (f.value == null) {
+            err_ctx.missing_field = f.name;
+            return error.MissingField;
+        }
+    }
+
+    return AotInspectFields{
+        .schema_version = sv,
+        .interpreter_linked = interpreter_linked.?,
+        .interpreter_fallback_mode = interpreter_fallback_mode.?,
+        .interpreter_setting_locked = interpreter_setting_locked.?,
+        .runtime_image_present = runtime_image_present.?,
+        .target_triple = target_triple.?,
+        .build_mode = build_mode.?,
+        .onez_version = onez_version.?,
+        .prelude_hash = prelude_hash.?,
+        .runtime_image_format_version = runtime_image_format_version,
+        .runtime_image_blob_present = runtime_image_blob_present,
+        .runtime_image_word_count = runtime_image_word_count,
+        .onez_git_commit = onez_git_commit,
+        .zig_version = zig_version,
+        .c_compiler_id = c_compiler_id,
+        .c_compiler_version = c_compiler_version,
+    };
+}
+
+fn handleInspect(gpa: std.mem.Allocator, args: []const []const u8) u8 {
+    const stdout_file: File = .stdout();
+    var stdout_buf: [4096]u8 = undefined;
+    var stdout = stdout_file.writerStreaming(&stdout_buf);
+    const out_writer = &stdout.interface;
+
+    const stderr_file: File = .stderr();
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr = stderr_file.writerStreaming(&stderr_buf);
+    const err_writer = &stderr.interface;
+
+    if (hasHelpFlag(args)) {
+        printInspectHelp();
+        return 0;
+    }
+
+    var binary_path: ?[]const u8 = null;
+    for (args) |arg| {
+        if (arg.len > 0 and arg[0] == '-') {
+            err_writer.print("Error: unknown flag '{s}'\n", .{arg}) catch {};
+            err_writer.flush() catch {};
+            return 1;
+        }
+        if (binary_path != null) {
+            err_writer.writeAll("Error: 1z inspect takes exactly one binary path\n") catch {};
+            err_writer.flush() catch {};
+            return 1;
+        }
+        binary_path = arg;
+    }
+
+    const path = binary_path orelse {
+        err_writer.writeAll("Usage: 1z inspect <binary>\n") catch {};
+        err_writer.flush() catch {};
+        return 1;
+    };
+
+    const file = std.fs.cwd().openFile(path, .{}) catch |err| {
+        err_writer.print("Error opening '{s}': {s}\n", .{ path, @errorName(err) }) catch {};
+        err_writer.flush() catch {};
+        return 1;
+    };
+    defer file.close();
+
+    const contents = file.readToEndAlloc(gpa, inspect_max_bytes) catch |err| {
+        err_writer.print("Error reading '{s}': {s}\n", .{ path, @errorName(err) }) catch {};
+        err_writer.flush() catch {};
+        return 1;
+    };
+    defer gpa.free(contents);
+
+    var err_ctx: AotInspectErrorContext = .{};
+    const fields = parseAotMetadata(contents, &err_ctx) catch |err| switch (err) {
+        error.MarkerNotFound => {
+            err_writer.print("Error: '{s}': not a 1z AOT binary or unsupported version\n", .{path}) catch {};
+            err_writer.flush() catch {};
+            return 1;
+        },
+        error.Truncated => {
+            err_writer.print("Error: '{s}': truncated 1z metadata block\n", .{path}) catch {};
+            err_writer.flush() catch {};
+            return 1;
+        },
+        error.MalformedLine => {
+            err_writer.print("Error: '{s}': malformed 1z metadata line\n", .{path}) catch {};
+            err_writer.flush() catch {};
+            return 1;
+        },
+        error.UnsupportedSchemaVersion => {
+            err_writer.print("Error: '{s}': unsupported metadata schema version '{s}'\n", .{ path, err_ctx.schema_version }) catch {};
+            err_writer.flush() catch {};
+            return 1;
+        },
+        error.MissingField => {
+            err_writer.print("Error: '{s}': metadata missing field '{s}'\n", .{ path, err_ctx.missing_field }) catch {};
+            err_writer.flush() catch {};
+            return 1;
+        },
+    };
+
+    out_writer.writeAll("kind: aot-binary\n") catch {};
+    out_writer.print("target: {s}\n", .{fields.target_triple}) catch {};
+    out_writer.print("build-mode: {s}\n", .{fields.build_mode}) catch {};
+    out_writer.print(
+        "interpreter: linked={s}, fallback={s}, locked={s}\n",
+        .{ fields.interpreter_linked, fields.interpreter_fallback_mode, fields.interpreter_setting_locked },
+    ) catch {};
+    if (std.mem.eql(u8, fields.runtime_image_present, "yes") and
+        fields.runtime_image_format_version != null and
+        fields.runtime_image_blob_present != null and
+        fields.runtime_image_word_count != null)
+    {
+        out_writer.print(
+            "runtime-image: present=yes, format-version={s}, blob-present={s}, word-count={s}\n",
+            .{
+                fields.runtime_image_format_version.?,
+                fields.runtime_image_blob_present.?,
+                fields.runtime_image_word_count.?,
+            },
+        ) catch {};
+    } else {
+        out_writer.print("runtime-image: present={s}\n", .{fields.runtime_image_present}) catch {};
+    }
+    out_writer.print("1z-version: {s}\n", .{fields.onez_version}) catch {};
+    out_writer.print("prelude-hash: {s}\n", .{fields.prelude_hash}) catch {};
+    if (fields.onez_git_commit) |v| {
+        out_writer.print("1z-git-commit: {s}\n", .{v}) catch {};
+    }
+    if (fields.zig_version) |v| {
+        out_writer.print("zig-version: {s}\n", .{v}) catch {};
+    }
+    if (fields.c_compiler_id) |v| {
+        out_writer.print("c-compiler-id: {s}\n", .{v}) catch {};
+    }
+    if (fields.c_compiler_version) |v| {
+        out_writer.print("c-compiler-version: {s}\n", .{v}) catch {};
+    }
+    out_writer.flush() catch {};
     return 0;
 }
 
@@ -2591,6 +3135,7 @@ test {
     _ = @import("statement.zig");
     _ = @import("formatter.zig");
     _ = @import("benchmark.zig");
+    _ = @import("profile.zig");
     _ = @import("memory_limit.zig");
     _ = @import("line_editor.zig");
     _ = @import("debugger/mod.zig");
@@ -2609,4 +3154,166 @@ test "writeVersion emits '1z <version>\\n'" {
     try writeVersion(fbs.writer());
     const expected = "1z " ++ version ++ "\n";
     try std.testing.expectEqualStrings(expected, fbs.getWritten());
+}
+
+test "parseAotMetadata happy path" {
+    const sample =
+        "leading garbage bytes\x00\x00" ++
+        "<<1Z_AOT_META_V1\n" ++
+        "schema-version=1\n" ++
+        "interpreter-linked=no\n" ++
+        "interpreter-fallback-mode=auto\n" ++
+        "interpreter-setting-locked=no\n" ++
+        "runtime-image-present=no\n" ++
+        "target-triple=aarch64-macos\n" ++
+        "build-mode=ReleaseSafe\n" ++
+        "onez-version=0.1.0-dev\n" ++
+        "prelude-hash=" ++ ("0123456789abcdef" ** 4) ++ "\n" ++
+        ">>\ntrailing\n";
+    var err_ctx: AotInspectErrorContext = .{};
+    const fields = try parseAotMetadata(sample, &err_ctx);
+    try std.testing.expectEqualStrings("1", fields.schema_version);
+    try std.testing.expectEqualStrings("no", fields.interpreter_linked);
+    try std.testing.expectEqualStrings("auto", fields.interpreter_fallback_mode);
+    try std.testing.expectEqualStrings("no", fields.interpreter_setting_locked);
+    try std.testing.expectEqualStrings("no", fields.runtime_image_present);
+    try std.testing.expectEqualStrings("aarch64-macos", fields.target_triple);
+    try std.testing.expectEqualStrings("ReleaseSafe", fields.build_mode);
+    try std.testing.expectEqualStrings("0.1.0-dev", fields.onez_version);
+    try std.testing.expectEqualStrings("0123456789abcdef" ** 4, fields.prelude_hash);
+    try std.testing.expectEqual(@as(?[]const u8, null), fields.runtime_image_format_version);
+    try std.testing.expectEqual(@as(?[]const u8, null), fields.runtime_image_blob_present);
+    try std.testing.expectEqual(@as(?[]const u8, null), fields.runtime_image_word_count);
+    try std.testing.expectEqual(@as(?[]const u8, null), fields.onez_git_commit);
+    try std.testing.expectEqual(@as(?[]const u8, null), fields.zig_version);
+    try std.testing.expectEqual(@as(?[]const u8, null), fields.c_compiler_id);
+    try std.testing.expectEqual(@as(?[]const u8, null), fields.c_compiler_version);
+}
+
+test "parseAotMetadata captures toolchain provenance when present" {
+    const sample =
+        "<<1Z_AOT_META_V1\n" ++
+        "schema-version=1\n" ++
+        "interpreter-linked=no\n" ++
+        "interpreter-fallback-mode=auto\n" ++
+        "interpreter-setting-locked=no\n" ++
+        "runtime-image-present=no\n" ++
+        "target-triple=aarch64-macos\n" ++
+        "build-mode=ReleaseSafe\n" ++
+        "onez-version=0.1.0-dev\n" ++
+        "prelude-hash=" ++ ("0123456789abcdef" ** 4) ++ "\n" ++
+        "onez-git-commit=" ++ ("ab" ** 20) ++ "\n" ++
+        "zig-version=0.15.2\n" ++
+        "c-compiler-id=zig clang\n" ++
+        "c-compiler-version=Homebrew clang version 20.1.8\n" ++
+        ">>\n";
+    var err_ctx: AotInspectErrorContext = .{};
+    const fields = try parseAotMetadata(sample, &err_ctx);
+    try std.testing.expectEqualStrings("ab" ** 20, fields.onez_git_commit.?);
+    try std.testing.expectEqualStrings("0.15.2", fields.zig_version.?);
+    try std.testing.expectEqualStrings("zig clang", fields.c_compiler_id.?);
+    try std.testing.expectEqualStrings("Homebrew clang version 20.1.8", fields.c_compiler_version.?);
+    // Runtime-image fields stay absent when present=no.
+    try std.testing.expectEqual(@as(?[]const u8, null), fields.runtime_image_format_version);
+}
+
+test "parseAotMetadata captures runtime-image conditional fields" {
+    const sample =
+        "<<1Z_AOT_META_V1\n" ++
+        "schema-version=1\n" ++
+        "interpreter-linked=no\n" ++
+        "interpreter-fallback-mode=auto\n" ++
+        "interpreter-setting-locked=no\n" ++
+        "runtime-image-present=yes\n" ++
+        "target-triple=aarch64-macos\n" ++
+        "build-mode=ReleaseSafe\n" ++
+        "onez-version=0.1.0-dev\n" ++
+        "prelude-hash=" ++ ("0123456789abcdef" ** 4) ++ "\n" ++
+        "runtime-image-format-version=1\n" ++
+        "runtime-image-blob-present=yes\n" ++
+        "runtime-image-word-count=412\n" ++
+        ">>\n";
+    var err_ctx: AotInspectErrorContext = .{};
+    const fields = try parseAotMetadata(sample, &err_ctx);
+    try std.testing.expectEqualStrings("yes", fields.runtime_image_present);
+    try std.testing.expectEqualStrings("1", fields.runtime_image_format_version.?);
+    try std.testing.expectEqualStrings("yes", fields.runtime_image_blob_present.?);
+    try std.testing.expectEqualStrings("412", fields.runtime_image_word_count.?);
+}
+
+test "parseAotMetadata ignores unknown forward-compat keys" {
+    const sample =
+        "<<1Z_AOT_META_V1\n" ++
+        "schema-version=1\n" ++
+        "interpreter-linked=yes\n" ++
+        "interpreter-fallback-mode=true\n" ++
+        "interpreter-setting-locked=yes\n" ++
+        "runtime-image-present=no\n" ++
+        "target-triple=x86_64-linux\n" ++
+        "build-mode=Debug\n" ++
+        "onez-version=99.99.99\n" ++
+        "prelude-hash=" ++ ("ff" ** 32) ++ "\n" ++
+        "future-conditional-field=hello\n" ++
+        ">>\n";
+    var err_ctx: AotInspectErrorContext = .{};
+    const fields = try parseAotMetadata(sample, &err_ctx);
+    try std.testing.expectEqualStrings("yes", fields.interpreter_linked);
+    try std.testing.expectEqualStrings("Debug", fields.build_mode);
+}
+
+test "parseAotMetadata reports unsupported schema version" {
+    const sample =
+        "<<1Z_AOT_META_V1\n" ++
+        "schema-version=2\n" ++
+        ">>\n";
+    var err_ctx: AotInspectErrorContext = .{};
+    const result = parseAotMetadata(sample, &err_ctx);
+    try std.testing.expectError(error.UnsupportedSchemaVersion, result);
+    try std.testing.expectEqualStrings("2", err_ctx.schema_version);
+}
+
+test "parseAotMetadata reports missing required field" {
+    const sample =
+        "<<1Z_AOT_META_V1\n" ++
+        "schema-version=1\n" ++
+        "interpreter-linked=no\n" ++
+        "interpreter-fallback-mode=auto\n" ++
+        "interpreter-setting-locked=no\n" ++
+        "runtime-image-present=no\n" ++
+        "target-triple=aarch64-macos\n" ++
+        "build-mode=ReleaseSafe\n" ++
+        "onez-version=0.1.0\n" ++
+        ">>\n";
+    var err_ctx: AotInspectErrorContext = .{};
+    const result = parseAotMetadata(sample, &err_ctx);
+    try std.testing.expectError(error.MissingField, result);
+    try std.testing.expectEqualStrings("prelude-hash", err_ctx.missing_field);
+}
+
+test "parseAotMetadata reports missing open marker" {
+    const sample = "no marker anywhere in this buffer";
+    var err_ctx: AotInspectErrorContext = .{};
+    const result = parseAotMetadata(sample, &err_ctx);
+    try std.testing.expectError(error.MarkerNotFound, result);
+}
+
+test "parseAotMetadata reports truncated payload" {
+    const sample =
+        "<<1Z_AOT_META_V1\n" ++
+        "schema-version=1\n" ++
+        "interpreter-linked=no\n";
+    var err_ctx: AotInspectErrorContext = .{};
+    const result = parseAotMetadata(sample, &err_ctx);
+    try std.testing.expectError(error.Truncated, result);
+}
+
+test "parseAotMetadata reports malformed line" {
+    const sample =
+        "<<1Z_AOT_META_V1\n" ++
+        "schema-version=1\n" ++
+        "no-equals-sign-here\n" ++
+        ">>\n";
+    var err_ctx: AotInspectErrorContext = .{};
+    const result = parseAotMetadata(sample, &err_ctx);
+    try std.testing.expectError(error.MalformedLine, result);
 }

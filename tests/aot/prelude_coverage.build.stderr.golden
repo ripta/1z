@@ -1,14 +1,19 @@
-Prelude compilation: 288/325 words compiled (88.6%)
-  word 'run-benchmarks' cannot be compiled
-      NC.11: instruction pre-scan rejected the word before compilation started
+Prelude compilation: 249/299 words compiled (83.3%)
   word '>option:some' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
   word 'option:some>' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
   word '>result:err' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
+  word 'ordering:lt?' cannot be compiled
+      NC.4: word pushes a value that cannot be embedded in an AOT binary
+      hint: blocked until AOT literals can be serialized
   word '#all' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
   word 'times' cannot be compiled
       NC.13: word body underflows the abstract stack (row-variable effects)
       hint: blocked until row-variable stack regions can be modeled
@@ -17,66 +22,124 @@ Prelude compilation: 288/325 words compiled (88.6%)
       hint: blocked until quotation bodies can be compiled
   word 'make-option:some' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
   word 'parse-quotation' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
   word 'cond' cannot be compiled
       NC.13: word body underflows the abstract stack (row-variable effects)
       hint: blocked until row-variable stack regions can be modeled
   word 'make-result:ok' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
+  word 'on:unhandled-error?' cannot be compiled
+      NC.4: word pushes a value that cannot be embedded in an AOT binary
+      hint: blocked until AOT literals can be serialized
   word 'native?' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
   word 'bytes-alloc-ptr' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
+  word 'on:module-loaded?' cannot be compiled
+      NC.4: word pushes a value that cannot be embedded in an AOT binary
+      hint: blocked until AOT literals can be serialized
   word 'unmake-result:err' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
   word 'result:err>' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
   word 'bytes>ffi-ptr' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
   word 'benchmark-report?' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
   word 'trace-stack' cannot be compiled
       NC.13: word body underflows the abstract stack (row-variable effects)
       hint: blocked until row-variable stack regions can be modeled
   word 'unmake-result:ok' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
   word 'result:ok>' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
   word '1check' cannot be compiled
       NC.13: word body underflows the abstract stack (row-variable effects)
       hint: blocked until row-variable stack regions can be modeled
+  word 'result:err?' cannot be compiled
+      NC.4: word pushes a value that cannot be embedded in an AOT binary
+      hint: blocked until AOT literals can be serialized
   word 'defined?' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
   word 'tri' cannot be compiled
       NC.8: a quotation in abstract form must become a concrete runtime value
       hint: blocked until quotation bodies can be compiled
   word 'unmake-option:some' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
   word 'word-markers' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
   word '>word-info' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
+  word 'ordering:eq?' cannot be compiled
+      NC.4: word pushes a value that cannot be embedded in an AOT binary
+      hint: blocked until AOT literals can be serialized
+  word 'option:some?' cannot be compiled
+      NC.4: word pushes a value that cannot be embedded in an AOT binary
+      hint: blocked until AOT literals can be serialized
   word 'loop' cannot be compiled
       NC.13: word body underflows the abstract stack (row-variable effects)
       hint: blocked until row-variable stack regions can be modeled
+  word 'option:some>hash' cannot be compiled
+      NC.4: word pushes a value that cannot be embedded in an AOT binary
+      hint: blocked until AOT literals can be serialized
   word 'cmp' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
+  word 'result:err>hash' cannot be compiled
+      NC.4: word pushes a value that cannot be embedded in an AOT binary
+      hint: blocked until AOT literals can be serialized
   word '#any' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
+  word 'ordering:gt?' cannot be compiled
+      NC.4: word pushes a value that cannot be embedded in an AOT binary
+      hint: blocked until AOT literals can be serialized
+  word 'on:word-defined?' cannot be compiled
+      NC.4: word pushes a value that cannot be embedded in an AOT binary
+      hint: blocked until AOT literals can be serialized
   word 'make-result:err' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
+  word 'option:none?' cannot be compiled
+      NC.4: word pushes a value that cannot be embedded in an AOT binary
+      hint: blocked until AOT literals can be serialized
   word 'while' cannot be compiled
       NC.13: word body underflows the abstract stack (row-variable effects)
       hint: blocked until row-variable stack regions can be modeled
+  word 'on:exit?' cannot be compiled
+      NC.4: word pushes a value that cannot be embedded in an AOT binary
+      hint: blocked until AOT literals can be serialized
+  word 'result:ok?' cannot be compiled
+      NC.4: word pushes a value that cannot be embedded in an AOT binary
+      hint: blocked until AOT literals can be serialized
   word 'pragma-get?' cannot be compiled
       NC.13: word body underflows the abstract stack (row-variable effects)
       hint: blocked until row-variable stack regions can be modeled
   word 'drop-at' cannot be compiled
       NC.17: indexed stack access targets the symbolic row region
       hint: only literal depths into known stack slots above the row are supported
+  word 'result:ok>hash' cannot be compiled
+      NC.4: word pushes a value that cannot be embedded in an AOT binary
+      hint: blocked until AOT literals can be serialized
   word '>result:ok' cannot be compiled
       NC.11: instruction pre-scan rejected the word before compilation started
+      hint: blocked until the called word is in the AOT compilation set
   word 'case' cannot be compiled
       NC.13: word body underflows the abstract stack (row-variable effects)
       hint: blocked until row-variable stack regions can be modeled
@@ -87,7 +150,6 @@ Prelude compilation: 288/325 words compiled (88.6%)
       NC.6: calls a word that is not available in the AOT compilation set
       hint: blocked until the AOT resolver includes this word
 Quotation bodies compiled: 0
-Interpreter fallback: included (auto: compiled code calls interpreter)
 Warning: '4keep' parameter 'quot' has row-variable effect; quotation call falls back to interpreter
 Warning: 'bi' parameter 'p' has row-variable effect; quotation call falls back to interpreter
 Warning: 'bi' parameter 'q' has row-variable effect; quotation call falls back to interpreter
@@ -108,3 +170,4 @@ Warning: 'while' parameter 'body' has row-variable effect; quotation call falls 
 Warning: '3apply' parameter 'quot' has row-variable effect; quotation call falls back to interpreter
 Warning: '2dip' parameter 'quot' has row-variable effect; quotation call falls back to interpreter
 Warning: '1apply' parameter 'quot' has row-variable effect; quotation call falls back to interpreter
+interpreter: linked (auto: compiled code calls interpreter)

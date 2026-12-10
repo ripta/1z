@@ -233,14 +233,11 @@ pub fn freezeModuleGraphOpts(
     ctx.popLocalFrame();
 
     // Phase 3: Build AotWordDesc array
-    const result = try buildAotDescs(entry_instrs, &discovered, &prelude_words, ctx, allocator);
+    var result = try buildAotDescs(entry_instrs, &discovered, &prelude_words, ctx, allocator);
     if (result.skipped_words.len > 0) {
         diagnostics.missing_stack_effects = result.skipped_words;
-        allocator.free(result.words);
-        for (result.quotations) |q| allocator.free(q.c_name);
-        allocator.free(result.quotations);
-        allocator.free(result.entry_instrs);
-        allocator.free(result.warnings);
+        result.skipped_words = &.{};
+        result.deinit(allocator);
         return error.MissingStackEffects;
     }
 
@@ -388,6 +385,26 @@ fn discoverReachableWords(
         .native_defs = .{},
         .quotation_bodies = .{},
     };
+
+    // Push deps frames for every loaded module so that lookupWord can find
+    // module-private words during BFS. At runtime the executor pushes a
+    // module's deps frame just before running its words; the AOT freeze
+    // walks every word statically, so it needs all loaded modules' deps
+    // visible for the duration of discovery.
+    var pushed_module_frames: usize = 0;
+    {
+        var cache_iter = ctx.module_cache_value.iterator();
+        while (cache_iter.next()) |entry| {
+            if (entry.value_ptr.* == .module) {
+                ctx.pushModuleDepsFrame(entry.value_ptr.*.module) catch continue;
+                pushed_module_frames += 1;
+            }
+        }
+    }
+    defer {
+        var i: usize = 0;
+        while (i < pushed_module_frames) : (i += 1) ctx.popLocalFrame();
+    }
 
     // Seed worklist from entry instructions
     collectCallWords(entry_instrs, "__entry__", &worklist, &seen, &result.warning_entries, &warning_seen, &result.quotation_bodies, &quotation_seen, diagnostics, temp_allocator) catch |err| {
@@ -635,6 +652,24 @@ fn hasNeverReturnsMarker(def: WordDefinition) bool {
     return false;
 }
 
+fn hasGenericMarker(def: WordDefinition) bool {
+    for (def.markers) |mk| {
+        if (markers_mod.isGenericMarker(mk)) return true;
+    }
+    return false;
+}
+
+/// Generic words generated from struct/virtual/enum definitions carry an
+/// empty compound body; the actual implementation lives in dispatch table
+/// entries keyed by runtime type. They cannot be compiled directly because
+/// the empty body cannot satisfy a non-trivial declared stack effect, and
+/// even when input_count == output_count the compiled body would silently
+/// no-op rather than dispatching. They must always fall through to
+/// jitInterpretedCall, which then routes through tryDispatchGenericWithPic.
+fn isDispatchOnlyGeneric(def: WordDefinition) bool {
+    return def.action == .compound and def.action.compound.len == 0 and hasGenericMarker(def);
+}
+
 /// Polymorphic struct native words that have no fixed stack_effect but must
 /// be included in the AOT word list for resolver access.
 fn isPolymorphicStructNative(name: []const u8) bool {
@@ -675,6 +710,28 @@ fn buildAotDescs(
         };
         const id = next_id;
         next_id += 1;
+
+        // Generic words with empty compound bodies (struct/virtual/enum
+        // setters, getters, predicates) are runtime-dispatched on type;
+        // their compiled body would either fail to satisfy the declared
+        // effect or silently no-op. Route them through interpreter
+        // dispatch by marking them like natives -- skipped during
+        // compilation, looked up by name at runtime.
+        if (isDispatchOnlyGeneric(def)) {
+            try words.append(allocator, .{
+                .name = name,
+                .instructions = &.{},
+                .input_count = @intCast(effect.concreteInputCount()),
+                .output_count = @intCast(effect.concreteOutputCount()),
+                .word_id = id,
+                .is_prelude = true,
+                .is_native = true,
+                .stack_effect = effect,
+                .never_returns = hasNeverReturnsMarker(def),
+            });
+            continue;
+        }
+
         const pic_snapshot: ?*pic_mod.PicTable = blk: {
             const ictx = ctx orelse break :blk null;
             const key = @intFromPtr(def.action.compound.ptr);
@@ -898,6 +955,77 @@ test "buildAotDescs assigns sequential IDs and skips effectless words" {
     try testing.expectEqual(@as(usize, 1), result.skipped_words.len);
     try testing.expectEqual(@as(usize, 0), result.warnings.len);
     try testing.expect(std.mem.eql(u8, result.skipped_words[0], "bar"));
+}
+
+test "freezeModuleGraphOpts cleanup releases pic snapshots when stack effects are missing" {
+    const allocator = testing.allocator;
+
+    // A real Context is needed so pic_cache lookups during buildAotDescs
+    // succeed. Context.deinit later frees the cached PicTable we install.
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
+
+    // Compound body for the cached word. The pointer identity of this
+    // slice is what the cache keys on, so it must outlive both
+    // buildAotDescs and the failure-path cleanup. Allocated on testing
+    // allocator and freed at the end of the test.
+    const compound_instrs = try allocator.alloc(Instruction, 1);
+    defer allocator.free(compound_instrs);
+    compound_instrs[0] = .{ .op = .{ .push_literal = .{ .fixnum = 42 } }, .line = 0 };
+
+    // Populate ctx.pic_cache so buildAotDescs clones a snapshot for the
+    // compound word with a stack effect. ctx.deinit handles the table.
+    const pt = try allocator.create(pic_mod.PicTable);
+    pt.* = try pic_mod.PicTable.init(allocator, compound_instrs.len);
+    try ctx.pic_cache.put(allocator, @intFromPtr(compound_instrs.ptr), pt);
+
+    const entry_instrs = try allocator.dupe(Instruction, &[_]Instruction{
+        .{ .op = .{ .call_word = "drop" }, .line = 1 },
+    });
+    defer allocator.free(entry_instrs);
+
+    const effect = StackEffect{ .inputs = &.{}, .outputs = &.{} };
+
+    var discovered = DiscoveredWords{
+        .names = .{},
+        .defs = .{},
+        .warning_entries = .{},
+        .native_names = .{},
+        .native_defs = .{},
+        .quotation_bodies = .{},
+    };
+    defer discovered.names.deinit(allocator);
+    defer discovered.defs.deinit(allocator);
+
+    // Word with effect AND a pic_cache entry: snapshot will be cloned.
+    try discovered.names.append(allocator, "foo");
+    try discovered.defs.append(allocator, .{
+        .name = "foo",
+        .action = .{ .compound = compound_instrs },
+        .stack_effect = effect,
+    });
+
+    // Word without effect: triggers the MissingStackEffects path in the
+    // production caller.
+    try discovered.names.append(allocator, "bar");
+    try discovered.defs.append(allocator, .{
+        .name = "bar",
+        .action = .{ .compound = &.{} },
+    });
+
+    var prelude_words = std.StringHashMapUnmanaged(void){};
+    var result = try buildAotDescs(entry_instrs, &discovered, &prelude_words, &ctx, allocator);
+
+    // Sanity: foo got a pic snapshot, bar was skipped.
+    try testing.expect(result.words[1].pic_snapshot != null);
+    try testing.expectEqual(@as(usize, 1), result.skipped_words.len);
+
+    // Mirror the freezeModuleGraphOpts failure-path cleanup. testing.allocator
+    // panics on leaks, so a regression in pic_snapshot freeing fails this test.
+    const skipped = result.skipped_words;
+    result.skipped_words = &.{};
+    result.deinit(allocator);
+    allocator.free(skipped);
 }
 
 test "buildAotDescs includes native words with is_prelude and empty instructions" {

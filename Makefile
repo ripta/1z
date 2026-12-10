@@ -1,4 +1,4 @@
-.PHONY: all build release run fmt test unit-test integration-test eager-test fmt-test lsp-test aot-test aot-run bail-stats update-golden update-fmt-golden update-aot-golden update-lsp-golden benchmark benchmark-fib benchmark-quotation build-example clean help docs docker-build docker-test
+.PHONY: all build release run fmt test unit-test integration-test eager-test fmt-test lsp-test aot-test aot-run aot-interpreter-strip-check bail-stats update-golden update-fmt-golden update-aot-golden update-lsp-golden benchmark benchmark-fib benchmark-quotation profiles build-example clean help docs docker-build docker-test
 
 export DEVELOPER_DIR := /Library/Developer/CommandLineTools
 SHELL := /bin/bash
@@ -91,8 +91,48 @@ aot-run: build ## AOT-compile and run a 1z file (FILE= ARGS= AOT_TIMEOUT=10)
 	chmod +x $(_aot_tmp) && \
 	timeout $(AOT_TIMEOUT) $(_aot_tmp)
 
-aot-test: ## Run AOT build integration tests
+aot-test: aot-interpreter-strip-check ## Run AOT build integration tests
 	timeout $(TARGET_TIMEOUT) $(ZIG) build aot-test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT) $(TEST_FILTER_ARG)
+
+aot-interpreter-strip-check: build ## Verify linker GC strips the prelude loader from interpreter-free AOT binaries
+	$(eval _free_bin := $(shell mktemp /tmp/1z-strip-check-free-XXXXXX))
+	$(eval _linked_bin := $(shell mktemp /tmp/1z-strip-check-linked-XXXXXX))
+	@trap 'rm -f $(_free_bin) $(_linked_bin)' EXIT; \
+	./$(ZIG_PREFIX)/bin/1z build --interpreter-fallback=false --lock-interpreter-setting -o $(_free_bin) tests/aot/interpreter_free_lock_explicit.1z && \
+	./$(ZIG_PREFIX)/bin/1z build --interpreter-fallback=true -o $(_linked_bin) tests/aot/interpreter_free_lock_explicit.1z && \
+	if nm $(_free_bin) | grep -q '_onez_load_prelude'; then \
+		echo "FAIL: interpreter-free binary still contains _onez_load_prelude (linker GC did not strip)"; exit 1; \
+	fi; \
+	if ! nm $(_linked_bin) | grep -q '_onez_load_prelude'; then \
+		echo "FAIL: interpreter-linked binary missing _onez_load_prelude (build is broken or codegen mis-routed)"; exit 1; \
+	fi; \
+	free_size=$$(stat -f %z $(_free_bin) 2>/dev/null || stat -c %s $(_free_bin)); \
+	linked_size=$$(stat -f %z $(_linked_bin) 2>/dev/null || stat -c %s $(_linked_bin)); \
+	echo "PASS: _onez_load_prelude absent from interpreter-free, present in interpreter-linked"; \
+	echo "      interpreter-free size:   $$free_size bytes"; \
+	echo "      interpreter-linked size: $$linked_size bytes"; \
+	echo "      delta:                   $$((linked_size - free_size)) bytes"; \
+	free_inspect=$$(./$(ZIG_PREFIX)/bin/1z inspect $(_free_bin)); \
+	linked_inspect=$$(./$(ZIG_PREFIX)/bin/1z inspect $(_linked_bin)); \
+	if ! echo "$$free_inspect" | grep -q '^interpreter: linked=no, fallback=false, locked=yes$$'; then \
+		echo "FAIL: 1z inspect on free binary did not report linked=no with fallback=false, locked=yes:"; \
+		echo "$$free_inspect"; exit 1; \
+	fi; \
+	if ! echo "$$linked_inspect" | grep -q '^interpreter: linked=yes, fallback=true, locked=no$$'; then \
+		echo "FAIL: 1z inspect on linked binary did not report linked=yes with fallback=true, locked=no:"; \
+		echo "$$linked_inspect"; exit 1; \
+	fi; \
+	for required in '^1z-version: ' '^prelude-hash: '; do \
+		if ! echo "$$free_inspect" | grep -q "$$required"; then \
+			echo "FAIL: 1z inspect on free binary missing required row matching $$required"; \
+			echo "$$free_inspect"; exit 1; \
+		fi; \
+		if ! echo "$$linked_inspect" | grep -q "$$required"; then \
+			echo "FAIL: 1z inspect on linked binary missing required row matching $$required"; \
+			echo "$$linked_inspect"; exit 1; \
+		fi; \
+	done; \
+	echo "PASS: 1z inspect reports linked=no for interpreter-free, linked=yes for interpreter-linked"
 
 bail-stats: ## Build with bail instrumentation and AOT-run a file (FILE=)
 	$(ZIG) build --prefix $(ZIG_PREFIX) -Dbail-stats=true
@@ -130,6 +170,14 @@ benchmark-scanner: build ## Run scanner vs direct benchmark across interpreter m
 
 benchmark: build ## Run benchmarks
 	@for f in $(BENCHMARK_FILES); do echo "--- $$f ---"; ./$(ZIG_PREFIX)/bin/1z "$$f"; echo; done
+
+PROFILE_FILES := $(wildcard tests/profiles/*.1z)
+
+profiles: build ## Run profile sample workloads and refresh their .sample files
+	@for f in $(PROFILE_FILES); do \
+		echo "--- $$f ---"; \
+		./$(ZIG_PREFIX)/bin/1z run --profile "$$f" > "$${f%.1z}.sample"; \
+	done
 
 build-example: build ## Build the C embedding example
 	zig cc -o $(ZIG_PREFIX)/embed examples/embed.c -Iinclude $(ZIG_PREFIX)/clib/lib1z.a -lffi

@@ -46,6 +46,7 @@ pub const IrCodegenError = error{
     StackShapeMismatch,
     UncompiledWords,
     UncompiledQuotations,
+    InterpreterRequiredButLocked,
     OutOfMemory,
 };
 
@@ -68,6 +69,7 @@ pub const NotCompilableReason = enum {
     row_binding_overflow,
     quotation_slot_overflow,
     indexed_access_into_row,
+    unknown_reason,
 
     pub fn code(self: NotCompilableReason) []const u8 {
         return switch (self) {
@@ -88,6 +90,7 @@ pub const NotCompilableReason = enum {
             .row_binding_overflow => "NC.15",
             .quotation_slot_overflow => "NC.16",
             .indexed_access_into_row => "NC.17",
+            .unknown_reason => "NC.18",
         };
     }
 
@@ -110,6 +113,7 @@ pub const NotCompilableReason = enum {
             .row_binding_overflow => std.fmt.comptimePrint("row variable specialization exceeded binding capacity ({d})", .{max_row_var_bindings}),
             .quotation_slot_overflow => std.fmt.comptimePrint("word has more quotation parameters with concrete effects than the compiler can track ({d})", .{max_quotation_slots}),
             .indexed_access_into_row => "indexed stack access targets the symbolic row region",
+            .unknown_reason => "compilation failed without a categorized reason",
         };
     }
 
@@ -125,13 +129,14 @@ pub const NotCompilableReason = enum {
             .quotation_reification => "blocked until quotation bodies can be compiled",
             .merge_type_mismatch => "blocked until polymorphic branch merging is implemented",
             .nested_loop_conflict => "split into two words so each has one recursive call",
-            .pre_scan_failure => null,
+            .pre_scan_failure => "blocked until the called word is in the AOT compilation set",
             .post_compile_reject => null,
             .abstract_stack_underflow => "blocked until row-variable stack regions can be modeled",
             .effect_inference_overflow => "simplify the quotation body to use fewer intermediate values",
             .row_binding_overflow => "reduce the number of distinct row variable bindings at this call site",
             .quotation_slot_overflow => "simplify the word to use fewer quotation parameters",
             .indexed_access_into_row => "only literal depths into known stack slots above the row are supported",
+            .unknown_reason => "diagnostic gap; please report",
         };
     }
 };
@@ -169,7 +174,7 @@ pub const PicStats = struct {
 };
 
 pub const CodegenDiagnostics = struct {
-    uncompiled_words: []const []const u8 = &.{},
+    uncompiled_words: []const UncompiledWord = &.{},
     uncompiled_quotations: []const UncompiledQuotation = &.{},
     quotation_fallbacks: []const QuotationFallbackWarning = &.{},
     prelude_stats: PreludeStats = .{},
@@ -259,6 +264,7 @@ fn isSupportedOp(name: []const u8) bool {
     //              instrinsics so they can be compiled with the same fast path instead of dynamic dispatch
     if (std.mem.eql(u8, name, "native.virtual-unwrap")) return true;
     if (std.mem.eql(u8, name, "native.struct-field-get")) return true;
+    if (std.mem.eql(u8, name, "native.struct-field-set")) return true;
     if (std.mem.eql(u8, name, "native.typed-validate-and-promote")) return true;
     if (std.mem.eql(u8, name, "native.make-struct-instance")) return true;
     if (std.mem.eql(u8, name, "native.struct-instance-destructure")) return true;
@@ -276,6 +282,27 @@ fn isStructNativeOp(name: []const u8) bool {
         std.mem.eql(u8, name, "native.struct-instance-to-hash") or
         std.mem.eql(u8, name, "native.struct-type-predicate") or
         std.mem.eql(u8, name, "native.hash-to-struct");
+}
+
+/// Native helpers whose preceding fixnum literal is a process-local
+/// VirtualType pointer. In AOT, those pointers are baked from the build
+/// process and become invalid in the generated binary's runtime process, so
+/// callers must fall back to the interpreter.
+fn isRuntimeVirtualPtrNative(name: []const u8) bool {
+    return std.mem.eql(u8, name, "native.virtual-wrap") or
+        std.mem.eql(u8, name, "native.virtual-unwrap") or
+        std.mem.eql(u8, name, "native.virtual-type-predicate") or
+        std.mem.eql(u8, name, "native.virtual-struct-wrap") or
+        std.mem.eql(u8, name, "native.virtual-struct-unwrap") or
+        std.mem.eql(u8, name, "native.virtual-struct-to-hash") or
+        std.mem.eql(u8, name, "native.virtual-struct-hash-wrap") or
+        std.mem.eql(u8, name, "native.virtual-parameterized-wrap") or
+        std.mem.eql(u8, name, "native.typed-validate-and-promote") or
+        std.mem.eql(u8, name, "native.typed-validate-seq-elements") or
+        std.mem.eql(u8, name, "native.typed-nth-mut-dispatch") or
+        std.mem.eql(u8, name, "native.typed-at-set-mut-dispatch") or
+        std.mem.eql(u8, name, "native.typed-at-remove-mut-dispatch") or
+        std.mem.eql(u8, name, "native.typed-freeze-dispatch");
 }
 
 fn isBinaryOp(name: []const u8) bool {
@@ -933,6 +960,7 @@ fn emitPerOperationFallback(
     } else {
         const word_id_const = c.ir_const_addr(ctx, resolved.word_id);
         const line_const = c.ir_const_addr(ctx, line);
+        state.noteAotFallbackEmission();
         const call_result = c._ir_CALL_3(ctx, c.IR_I32, state.interpreted_call_fn, ctx_val, word_id_const, line_const);
         emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
     }
@@ -1261,6 +1289,28 @@ fn emitCopyFromPtr(ctx: *c.ir_ctx, base_addr: c.ir_ref, src_ptr: c.ir_ref, dest_
     }
 }
 
+/// Copy a full Value's raw bytes from a physical stack slot into a runtime pointer.
+fn emitCopyToPtr(ctx: *c.ir_ctx, base_addr: c.ir_ref, src_slot: usize, dest_ptr: c.ir_ref) void {
+    const num_words = ValueLayout.value_size / 8;
+    var i: usize = 0;
+    while (i < num_words) : (i += 1) {
+        const offset = i * 8;
+        const src_off = src_slot * ValueLayout.value_size + offset;
+        const src_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, c.ir_const_addr(ctx, src_off));
+        const word_val = c._ir_LOAD(ctx, c.IR_U64, src_addr);
+        const dest_addr = if (offset == 0) dest_ptr else c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), dest_ptr, c.ir_const_addr(ctx, offset));
+        c._ir_STORE(ctx, dest_addr, word_val);
+    }
+    var offset = num_words * 8;
+    while (offset < ValueLayout.value_size) : (offset += 1) {
+        const src_off = src_slot * ValueLayout.value_size + offset;
+        const src_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, c.ir_const_addr(ctx, src_off));
+        const byte_val = c._ir_LOAD(ctx, c.IR_U8, src_addr);
+        const dest_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), dest_ptr, c.ir_const_addr(ctx, offset));
+        c._ir_STORE(ctx, dest_addr, byte_val);
+    }
+}
+
 /// Maximum depth of the abstract compilation stack used during word compilation. Each entry tracks
 /// the type and form of a value at that stack position. Bounded by the largest word arity in prelude,
 /// which is currently 9 for `make-word-info`, 64 should provides plenty headroom.
@@ -1420,6 +1470,10 @@ const CompileState = struct {
     pic_native_call_fn: c.ir_ref = c.IR_UNUSED,
     pic_match_fn: c.ir_ref = c.IR_UNUSED,
     pic_stats: ?*PicStats = null,
+    /// Counts AOT-mode emissions of CALLs through interpreted_call_fn or
+    /// call_quotation_fn. The substring scan that decides interpreter-free
+    /// linking reads this counter instead of grepping the generated C.
+    aot_fallback_emit_count: ?*u32 = null,
     error_propagate_status: c.ir_ref = c.IR_UNUSED,
     self_name: ?[]const u8 = null,
     loop_begin_ref: c.ir_ref = c.IR_UNUSED,
@@ -1493,6 +1547,15 @@ const CompileState = struct {
         const id = state.next_row_id;
         state.next_row_id += 1;
         return id;
+    }
+
+    /// Record an AOT-mode CALL through interpreted_call_fn or
+    /// call_quotation_fn. Only AOT-mode emissions produce textual
+    /// `jitInterpretedCall` / `jitCallQuotation` references in the
+    /// generated C; JIT mode bakes addresses instead.
+    fn noteAotFallbackEmission(state: *CompileState) void {
+        if (!state.aot_mode) return;
+        if (state.aot_fallback_emit_count) |counter| counter.* += 1;
     }
 };
 
@@ -2513,7 +2576,7 @@ fn rewriteIndexedStackOp(
         // ( ... x_n ... x_0 n -- ... x_n ... x_0 x_n )
         // clone the entry at depth to the top
         const target = sp.* - 1 - depth;
-        stack[sp.*] = try cloneStackEntry(state.ctx, state.base_addr, stack[target], sp.*);
+        stack[sp.*] = try cloneStackEntry(state, state.base_addr, stack[target], sp.*);
         sp.* += 1;
     } else if (std.mem.eql(u8, name, "<rot-n")) {
         // ( ... x_n x_n-1 ... x_0 n -- ... x_n-1 ... x_0 x_n )
@@ -2733,7 +2796,7 @@ fn emitEpilogue(
 /// (i64, f64, bool, quotation_body) the ref is shared. For raw_at_slot
 /// entries a physical copy is emitted and the new entry points to dest_slot.
 fn cloneStackEntry(
-    ctx: *c.ir_ctx,
+    state: *CompileState,
     base_addr: c.ir_ref,
     entry: StackEntry,
     dest_slot: usize,
@@ -2744,10 +2807,13 @@ fn cloneStackEntry(
         .bool_ref => |ref| .{ .bool_ref = ref },
         .quotation_body => |body| .{ .quotation_body = body },
         .raw_at_slot => |s| blk: {
-            emitCopySlot(ctx, base_addr, s, dest_slot);
+            emitCopySlot(state.ctx, base_addr, s, dest_slot);
             break :blk .{ .raw_at_slot = dest_slot };
         },
-        .row_region => IrCodegenError.NotCompilable,
+        .row_region => blk: {
+            state.not_compilable_reason = .abstract_stack_underflow;
+            break :blk IrCodegenError.NotCompilable;
+        },
     };
 }
 
@@ -2952,6 +3018,7 @@ fn emitIndirectQuotCall(
             state.call_quotation_fn
         else
             c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
+        state.noteAotFallbackEmission();
         const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
         emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, .{ .builtin = .{ .kind = .call, .line = line } });
     }
@@ -3023,6 +3090,7 @@ fn emitIfBranchDispatch(
             state.call_quotation_fn
         else
             c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
+        state.noteAotFallbackEmission();
         const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
         emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, .none);
     }
@@ -3376,6 +3444,106 @@ fn tryEmitInlineStructFieldGet(
     return true;
 }
 
+/// Try to emit inline IR for struct field assignment.
+///
+/// Attempts to recognize the pattern:
+///
+///     push_literal(.struct_type)
+///     push_literal(.fixnum=idx)
+///     call_word("native.struct-field-set")
+///
+/// Stack effect: ( instance new-val -- instance ). The struct_type pointer
+/// and field index are inline literals from the dispatch body; the runtime
+/// helper sees them on the stack as `instance new-val vtype-ptr field-index`
+/// and pops all four.
+///
+/// Bails to the generic dispatch fallback when the struct has typed fields,
+/// since runtime type validation isn't inlined here.
+///
+/// Returns true if inlined; or false to fall back to runtime callback.
+fn tryEmitInlineStructFieldSet(
+    state: *CompileState,
+    instructions: []const Instruction,
+    idx: usize,
+    stack: []StackEntry,
+    sp: *usize,
+) bool {
+    if (sp.* < 4) return false;
+    if (idx < 2) return false;
+
+    // struct_type pointer must be a const from two instructions back
+    const struct_type_ptr: *const StructType = switch (instructions[idx - 2].op) {
+        .push_literal => |v| if (v == .struct_type) v.struct_type else return false,
+        else => return false,
+    };
+
+    // field index must be a const fixnum from the preceding instruction
+    const field_index: usize = switch (instructions[idx - 1].op) {
+        .push_literal => |v| if (v == .fixnum) @as(usize, @intCast(v.fixnum)) else return false,
+        else => return false,
+    };
+
+    // Typed fields require a runtime type check the inline path doesn't emit.
+    if (struct_type_ptr.field_types.len != 0) return false;
+
+    // Flush all four call inputs (instance, new_val, vtype-ptr literal,
+    // field-index literal) to physical slots so they're addressable as
+    // raw bytes for the field copy. After flush every entry [0..sp) is a
+    // raw_at_slot indexing its own position; row_region cannot reach this
+    // path because the dispatch site already gates it.
+    materializeQuotations(state, stack, sp.*) catch return false;
+    flushToPhysicalStack(state, stack, sp.*);
+
+    const instance_slot = sp.* - 4;
+    const new_val_slot = sp.* - 3;
+
+    sp.* -= 4;
+
+    StructInstanceLayout.ensureInit();
+
+    const ctx = state.ctx;
+    const base_addr = state.base_addr;
+
+    // check Value at instance_slot must be .struct_instance
+    const elem_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, c.ir_const_addr(ctx, instance_slot * ValueLayout.value_size));
+    if (state.type_mismatch_error_fn != c.IR_UNUSED) {
+        emitTagCheckOrError(state, elem_addr, state.struct_instance_tag_const, state.type_mismatch_error_fn);
+    } else {
+        emitTagCheck(ctx, elem_addr, state.struct_instance_tag_const, state.tag_offset_const, state.bail_status);
+    }
+
+    // load *StructInstance from Value
+    const si_ptr = emitUnboxPtr(ctx, elem_addr, state.payload_offset_const);
+
+    // check si_ptr.struct_type must match expected type
+    const type_field_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), si_ptr, c.ir_const_addr(ctx, StructInstanceLayout.struct_type_offset));
+    const actual_type = c._ir_LOAD(ctx, c.IR_ADDR, type_field_addr);
+    const expected_type = c.ir_const_addr(ctx, @intFromPtr(struct_type_ptr));
+    const type_mismatch = c.ir_fold2(ctx, c.IR_OPT(c.IR_NE, c.IR_BOOL), actual_type, expected_type);
+    const if_mismatch = c._ir_IF(ctx, type_mismatch);
+    c._ir_IF_TRUE_cold(ctx, if_mismatch);
+    if (state.type_mismatch_error_fn != c.IR_UNUSED) {
+        emitErrorReturn(state, state.type_mismatch_error_fn);
+    } else {
+        c._ir_RETURN(ctx, state.bail_status);
+    }
+    c._ir_IF_FALSE(ctx, if_mismatch);
+
+    const fields_ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), si_ptr, c.ir_const_addr(ctx, StructInstanceLayout.fields_ptr_offset));
+    const fields_ptr = c._ir_LOAD(ctx, c.IR_ADDR, fields_ptr_addr);
+
+    // index into fields [fields_ptr + field_index * value_size]
+    const field_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), fields_ptr, c.ir_const_addr(ctx, field_index * ValueLayout.value_size));
+
+    // copy new_val from stack into struct field
+    emitCopyToPtr(ctx, base_addr, new_val_slot, field_addr);
+
+    // instance remains as the output (its slot is unchanged)
+    stack[sp.*] = .{ .raw_at_slot = instance_slot };
+    sp.* += 1;
+    return true;
+}
+
 /// Emit the body of the `choose` built-in when compiled as a standalone word.
 /// All three parameters (a1, a2, quot) are raw_at_slot entries.
 /// choose: ( a1 a2 quot -- a )
@@ -3436,6 +3604,7 @@ fn emitChooseBuiltin(
             state.call_quotation_fn
         else
             c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
+        state.noteAotFallbackEmission();
         const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
         emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, .none);
     }
@@ -3722,7 +3891,7 @@ fn compileInstructions(
             .call_word => |name| {
                 if (std.mem.eql(u8, name, "dup")) {
                     if (sp.* < 1) return IrCodegenError.StackUnderflow;
-                    stack[sp.*] = try cloneStackEntry(ctx, base_addr, stack[sp.* - 1], sp.*);
+                    stack[sp.*] = try cloneStackEntry(state, base_addr, stack[sp.* - 1], sp.*);
                     sp.* += 1;
                 } else if (std.mem.eql(u8, name, "drop")) {
                     if (sp.* < 1) return IrCodegenError.StackUnderflow;
@@ -3737,7 +3906,7 @@ fn compileInstructions(
                     stack[sp.* - 1] = second;
                 } else if (std.mem.eql(u8, name, "over")) {
                     if (sp.* < 2) return IrCodegenError.StackUnderflow;
-                    stack[sp.*] = try cloneStackEntry(ctx, base_addr, stack[sp.* - 2], sp.*);
+                    stack[sp.*] = try cloneStackEntry(state, base_addr, stack[sp.* - 2], sp.*);
                     sp.* += 1;
                 } else if (std.mem.eql(u8, name, "t")) {
                     stack[sp.*] = .{ .bool_ref = c.ir_const_bool(ctx, true) };
@@ -4106,6 +4275,7 @@ fn compileInstructions(
                                         state.call_quotation_fn
                                     else
                                         c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
+                                    state.noteAotFallbackEmission();
                                     const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
                                     emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, .{ .builtin = .{ .kind = .call, .line = instr.line } });
                                 }
@@ -4414,6 +4584,7 @@ fn compileInstructions(
                                     state.call_quotation_fn
                                 else
                                     c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
+                                state.noteAotFallbackEmission();
                                 const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
                                 emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, .none);
                             }
@@ -4698,6 +4869,10 @@ fn compileInstructions(
                     sp.* = ic;
                     resetStackToPhysical(stack, sp.*);
                 } else if (std.mem.eql(u8, name, "native.virtual-unwrap")) {
+                    if (state.aot_mode) {
+                        state.not_compilable_reason = .non_serializable_literal;
+                        return IrCodegenError.NotCompilable;
+                    }
                     if (!tryEmitInlineVirtualUnwrap(state, instructions, idx, stack, sp)) {
                         try emitResolvedNativeCallback(state, name, stack, sp, instr.line);
                     }
@@ -4705,7 +4880,15 @@ fn compileInstructions(
                     if (!tryEmitInlineStructFieldGet(state, instructions, idx, stack, sp)) {
                         try emitResolvedNativeCallback(state, name, stack, sp, instr.line);
                     }
+                } else if (std.mem.eql(u8, name, "native.struct-field-set")) {
+                    if (!tryEmitInlineStructFieldSet(state, instructions, idx, stack, sp)) {
+                        try emitResolvedNativeCallback(state, name, stack, sp, instr.line);
+                    }
                 } else if (std.mem.eql(u8, name, "native.typed-validate-and-promote")) {
+                    if (state.aot_mode) {
+                        state.not_compilable_reason = .non_serializable_literal;
+                        return IrCodegenError.NotCompilable;
+                    }
                     if (!tryEmitInlineTypedValidateAndPromote(state, instructions, idx, stack, sp)) {
                         try emitResolvedNativeCallback(state, name, stack, sp, instr.line);
                     }
@@ -4720,6 +4903,9 @@ fn compileInstructions(
                     std.mem.eql(u8, name, "native.hash-to-struct"))
                 {
                     try emitResolvedNativeCallback(state, name, stack, sp, instr.line);
+                } else if (state.aot_mode and isRuntimeVirtualPtrNative(name)) {
+                    state.not_compilable_reason = .non_serializable_literal;
+                    return IrCodegenError.NotCompilable;
                 } else {
                     // Unrecognized word: try dispatch table call if a resolver is available
                     const res = state.resolver orelse {
@@ -4897,6 +5083,7 @@ fn compileInstructions(
                             const ctx_val2 = c._ir_LOAD(ctx, c.IR_ADDR, ctx_addr);
                             const word_id_const = c.ir_const_addr(ctx, resolved.word_id);
                             const line_const = c.ir_const_addr(ctx, instr.line);
+                            state.noteAotFallbackEmission();
                             const fb_result = c._ir_CALL_3(ctx, c.IR_I32, state.interpreted_call_fn, ctx_val2, word_id_const, line_const);
                             emitCallbackPostCheck(state, fb_result, state.error_propagate_status, if (resolved.never_returns) state.error_propagate_status else null, .none);
                         }
@@ -5681,8 +5868,9 @@ pub fn emitWordCAot(
     pic_table: ?*pic_mod.PicTable,
     interp_ctx: ?*const Context,
     pic_stats_out: ?*PicStats,
+    aot_fallback_emit_count_out: ?*u32,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
-    return emitWordCAotWithCName(instructions, input_count, output_count, name, null, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, reason_out, quotation_id_map, pic_table, interp_ctx, pic_stats_out);
+    return emitWordCAotWithCName(instructions, input_count, output_count, name, null, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, reason_out, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out);
 }
 
 /// Like emitWordCAot but with a pre-mangled C function name override.
@@ -5707,15 +5895,16 @@ fn emitWordCAotWithCName(
     pic_table: ?*pic_mod.PicTable,
     interp_ctx: ?*const Context,
     pic_stats_out: ?*PicStats,
+    aot_fallback_emit_count_out: ?*u32,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
     var reason: ?NotCompilableReason = null;
-    const discovered = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, null, &reason, quotation_id_map, pic_table, interp_ctx, null) catch |err| {
+    const discovered = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, null, &reason, quotation_id_map, pic_table, interp_ctx, null, null) catch |err| {
         if (reason_out) |ro| ro.* = reason;
         return err;
     };
     if (discovered.body) |b| allocator.free(b);
     reason = null;
-    const result = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, discovered.peak_stack_depth, &reason, quotation_id_map, pic_table, interp_ctx, pic_stats_out) catch |err| {
+    const result = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, discovered.peak_stack_depth, &reason, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out) catch |err| {
         if (reason_out) |ro| ro.* = reason;
         return err;
     };
@@ -5747,6 +5936,7 @@ fn emitWordCAotPass(
     pic_table: ?*pic_mod.PicTable,
     interp_ctx_param: ?*const Context,
     pic_stats_out: ?*PicStats,
+    aot_fallback_emit_count_out: ?*u32,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)!EmitWordCAotPassResult {
     ValueLayout.ensureInit();
 
@@ -5970,6 +6160,7 @@ fn emitWordCAotPass(
         .validate_params_fn = validate_params_fn,
         .pic_table = pic_table,
         .pic_stats = pic_stats_out,
+        .aot_fallback_emit_count = aot_fallback_emit_count_out,
         .interp_ctx = interp_ctx_param,
         .error_propagate_status = error_propagate_status,
         .type_mismatch_error_fn = type_mismatch_error_fn,
@@ -6089,6 +6280,45 @@ fn patchMissingD0(body: []u8, allocator: Allocator) Allocator.Error![]u8 {
 /// `entry_word_id` identifies which word to call from main().
 pub const InterpreterFallbackMode = enum { true, false, auto };
 
+/// Core metadata embedded into every AOT binary as a single rodata
+/// string. The schema-version and surrounding sentinels make the block
+/// self-describing for an external inspector. The `interpreter_linked`
+/// field is decided inside `emitProgramC` so it matches the compiled
+/// artifact, not the user's pre-resolution intent; callers fill in the
+/// other fields.
+pub const AotMetadata = struct {
+    /// User-facing intent passed on the build command line. Recorded
+    /// verbatim to distinguish "auto" builds from "true" / "false"
+    /// builds.
+    interpreter_fallback_mode: InterpreterFallbackMode,
+    interpreter_setting_locked: bool,
+    /// Hard-coded false until a runtime image is actually emitted.
+    runtime_image_present: bool,
+    /// e.g. "aarch64-macos". Caller-owned slice; lifetime must outlive
+    /// the call to emitProgramC.
+    target_triple: []const u8,
+    /// `@tagName(builtin.mode)`: "Debug" / "ReleaseSafe" / etc.
+    build_mode: []const u8,
+    /// build_options.version
+    onez_version: []const u8,
+    /// Hex-encoded SHA-256 of the prelude source bytes that fed
+    /// `Context.loadPrelude` for this build, length 64.
+    prelude_hash_hex: []const u8,
+    /// Read only when `runtime_image_present` is true; ignored
+    /// otherwise. Stays at the defaults until a binary actually
+    /// embeds a runtime program image.
+    runtime_image_format_version: u32 = 0,
+    runtime_image_blob_present: bool = false,
+    runtime_image_word_count: u32 = 0,
+    /// Optional toolchain provenance. An empty slice means the field
+    /// was unavailable at build time and must not appear in the
+    /// embedded metadata or in `1z inspect` output.
+    onez_git_commit: []const u8 = "",
+    zig_version: []const u8 = "",
+    c_compiler_id: []const u8 = "",
+    c_compiler_version: []const u8 = "",
+};
+
 pub fn emitProgramC(
     words: []const AotWordDesc,
     quotations: []AotQuotationDesc,
@@ -6097,6 +6327,7 @@ pub fn emitProgramC(
     static_libs: []const []const u8,
     interpreter_fallback: InterpreterFallbackMode,
     lock_interpreter_setting: bool,
+    metadata: AotMetadata,
     diagnostics: *CodegenDiagnostics,
     interp_ctx: ?*const Context,
     allocator: Allocator,
@@ -6166,6 +6397,7 @@ pub fn emitProgramC(
     try out.appendSlice(allocator,
         \\
         \\extern void *onez_init(void);
+        \\extern void *onez_init_no_prelude(void);
         \\extern int onez_set_args(void *ctx, int argc, char **argv);
         \\extern int32_t onez_runtime_register_compiled(void *rt, int32_t (**table)(uintptr_t), const char **names, uint32_t size);
         \\extern int32_t onez_runtime_register_quotations(void *rt, int32_t (**table)(uintptr_t), uint32_t size);
@@ -6244,6 +6476,7 @@ pub fn emitProgramC(
             w.pic_snapshot,
             interp_ctx,
             null,
+            null,
         ) catch |err| {
             if (reason) |r| {
                 try failure_reasons.put(allocator, w.name, r);
@@ -6280,6 +6513,7 @@ pub fn emitProgramC(
             null,
             interp_ctx,
             null,
+            null,
         ) catch continue;
         allocator.free(trial);
         try compilable_quotation_ids.put(allocator, q.quotation_id, {});
@@ -6305,9 +6539,6 @@ pub fn emitProgramC(
     var array_literals: std.ArrayListUnmanaged(AotArrayLiteral) = .{};
     defer array_literals.deinit(std.heap.page_allocator);
 
-    // Record position before word bodies for auto-mode interpreter detection.
-    const preamble_end = out.items.len;
-
     // Pass 2a: compile with only the compilable set
     var compiled_bodies: std.ArrayListUnmanaged(struct { word_id: u32, body: []u8 }) = .{};
     defer {
@@ -6319,6 +6550,7 @@ pub fn emitProgramC(
     defer actually_compiled.deinit(allocator);
 
     var pic_stats = PicStats{};
+    var aot_fallback_emit_count: u32 = 0;
 
     for (words) |*w| {
         if (!compilable_names.contains(w.name)) continue;
@@ -6340,6 +6572,7 @@ pub fn emitProgramC(
             w.pic_snapshot,
             interp_ctx,
             &pic_stats,
+            &aot_fallback_emit_count,
         ) catch |err| switch (err) {
             error.NotCompilable => continue,
             else => return err,
@@ -6378,6 +6611,7 @@ pub fn emitProgramC(
             null,
             interp_ctx,
             null,
+            &aot_fallback_emit_count,
         ) catch |err| switch (err) {
             error.NotCompilable => continue,
             else => return err,
@@ -6415,14 +6649,15 @@ pub fn emitProgramC(
     // Prelude words can safely fall back to jitInterpretedCall since they
     // exist in the AOT runtime dictionary.
     {
-        var uncompiled: std.ArrayListUnmanaged([]const u8) = .{};
+        var uncompiled: std.ArrayListUnmanaged(UncompiledWord) = .{};
         for (words) |w| {
             if (!w.is_prelude and !actually_compiled.contains(w.word_id)) {
-                try uncompiled.append(allocator, w.name);
+                const reason = failure_reasons.get(w.name) orelse .unknown_reason;
+                try uncompiled.append(allocator, .{ .name = w.name, .reason = reason });
             }
         }
         if (uncompiled.items.len > 0) {
-            diagnostics.uncompiled_words = try allocator.dupe([]const u8, uncompiled.items);
+            diagnostics.uncompiled_words = try allocator.dupe(UncompiledWord, uncompiled.items);
             uncompiled.deinit(allocator);
             return error.UncompiledWords;
         }
@@ -6463,7 +6698,7 @@ pub fn emitProgramC(
             if (actually_compiled.contains(w.word_id)) {
                 compiled += 1;
             } else {
-                const reason = failure_reasons.get(w.name) orelse .pre_scan_failure;
+                const reason = failure_reasons.get(w.name) orelse .unknown_reason;
                 try uncompiled_list.append(allocator, .{ .name = w.name, .reason = reason });
             }
         }
@@ -6646,9 +6881,77 @@ pub fn emitProgramC(
         try out.appendSlice(allocator, "};\n\n");
     }
 
-    // 6. Main entry point
+    // Interpreter-free decision: an AOT binary can drop the interpreter when
+    // either the user explicitly opted out and locked the setting, or auto
+    // mode confirmed no fallback was emitted.
+    const interpreter_callbacks_emitted = aot_fallback_emit_count > 0;
+
+    // mode=false + lock=true + an emitted fallback is a build error: the user
+    // asked for a binary that can never call the interpreter, but codegen
+    // needed it. Without this check the binary would crash at runtime via
+    // allow_interpreted_fallback.
+    if (interpreter_fallback == .false and lock_interpreter_setting and interpreter_callbacks_emitted) {
+        return IrCodegenError.InterpreterRequiredButLocked;
+    }
+
+    // Emit the interpreter-linked sentinel as a non-static global. The linker
+    // GC drops lib1z.a when this is 0; the symbol itself is a redundant marker
+    // alongside the inspect-friendly string below.
+    const interpreter_free = switch (interpreter_fallback) {
+        .true => false,
+        .false => lock_interpreter_setting,
+        .auto => !interpreter_callbacks_emitted,
+    };
+    try out.appendSlice(allocator, if (interpreter_free)
+        "int onez_interpreter_linked = 0;\n\n"
+    else
+        "int onez_interpreter_linked = 1;\n\n");
+
+    // Keeps a rodata literal that nothing references. On Mach-O `used` maps to
+    // .no_dead_strip and -dead_strip honors it. On ELF `used` only stops the
+    // compiler from eliding the symbol; --gc-sections still discards the
+    // section, and `retain` (SHF_GNU_RETAIN) is what survives it. Without the
+    // retain, `1z inspect` reports a Linux binary as not a 1z AOT binary.
+    try out.appendSlice(allocator,
+        \\#if defined(__has_attribute)
+        \\#  if __has_attribute(retain)
+        \\#    define ONEZ_KEEP __attribute__((used, retain))
+        \\#  else
+        \\#    define ONEZ_KEEP __attribute__((used))
+        \\#  endif
+        \\#else
+        \\#  define ONEZ_KEEP __attribute__((used))
+        \\#endif
+        \\
+        \\
+    );
+
+    // Embedded ASCII marker that `1z inspect` byte-scans for. Lives in rodata
+    // so it survives `strip`. The value byte ('0' or '1') mirrors
+    // onez_interpreter_linked; the surrounding sentinel keeps the search needle
+    // unambiguous.
+    try out.appendSlice(allocator, if (interpreter_free)
+        "ONEZ_KEEP static const char onez_inspect_v1[] = \"<<1Z_INSPECT_V1:interpreter_linked=0>>\";\n\n"
+    else
+        "ONEZ_KEEP static const char onez_inspect_v1[] = \"<<1Z_INSPECT_V1:interpreter_linked=1>>\";\n\n");
+
+    // Core metadata block. Lives in rodata next to the inspect sentinel;
+    // the `<<1Z_AOT_META_V1` ... `>>` delimiters give an external
+    // inspector a stable byte-scan target. Schema-version is the first
+    // key after the open marker so future format changes can flip both
+    // the open marker (V2) and the schema-version field together.
+    try emitAotMetadata(allocator, &out, metadata, !interpreter_free);
+
+    // 6. Main entry point. Interpreter-free binaries skip prelude loading
+    // since every reachable word was compiled and registered explicitly via
+    // onez_runtime_register_compiled below; calling onez_init() would drag
+    // the parser/tokenizer/statement processor into the binary just to
+    // re-evaluate the prelude source at startup.
     try out.appendSlice(allocator, "int main(int argc, char **argv) {\n");
-    try out.appendSlice(allocator, "    void *rt = onez_init();\n");
+    try out.appendSlice(allocator, if (interpreter_free)
+        "    void *rt = onez_init_no_prelude();\n"
+    else
+        "    void *rt = onez_init();\n");
     try out.appendSlice(allocator, "    onez_set_args(rt, argc, argv);\n");
 
     // Register statically linked FFI libraries.
@@ -6671,24 +6974,23 @@ pub fn emitProgramC(
     }
 
     // Configure interpreter fallback setting.
-    // In auto mode, scan the generated C source for interpreter callback
-    // references to determine whether the interpreter is actually needed.
+    // In auto mode, the per-emission counter records each AOT-mode CALL
+    // through interpreted_call_fn or call_quotation_fn; a non-zero count
+    // means the interpreter is actually needed at runtime.
+    const resolved_fallback: InterpreterFallbackMode = if (interpreter_fallback == .auto) blk: {
+        const mode: InterpreterFallbackMode = if (interpreter_callbacks_emitted) .true else .false;
+        diagnostics.resolved_interpreter_fallback = mode;
+        diagnostics.has_interpreter_callbacks = interpreter_callbacks_emitted;
+        break :blk mode;
+    } else interpreter_fallback;
     {
-        const resolved: InterpreterFallbackMode = if (interpreter_fallback == .auto) blk: {
-            const word_bodies = out.items[preamble_end..];
-            const interpreter_needed = std.mem.indexOf(u8, word_bodies, "jitInterpretedCall") != null or
-                std.mem.indexOf(u8, word_bodies, "jitCallQuotation") != null;
-            const mode: InterpreterFallbackMode = if (interpreter_needed) .true else .false;
-            diagnostics.resolved_interpreter_fallback = mode;
-            diagnostics.has_interpreter_callbacks = interpreter_needed;
-            break :blk mode;
-        } else interpreter_fallback;
-        const default_allowed: u8 = switch (resolved) {
+        const default_allowed: u8 = switch (resolved_fallback) {
             .true => 1,
             .false => 0,
             .auto => unreachable,
         };
         const locked: u8 = if (lock_interpreter_setting) 1 else 0;
+
         var fb_buf: [128]u8 = undefined;
         const fb_str = std.fmt.bufPrint(&fb_buf, "    {{\n        int fallback_allowed = {d};\n        int setting_locked = {d};\n", .{ default_allowed, locked }) catch unreachable;
         try out.appendSlice(allocator, fb_str);
@@ -6741,6 +7043,102 @@ pub fn emitProgramC(
     try out.appendSlice(allocator, "}\n");
 
     return out.toOwnedSlice(allocator);
+}
+
+/// Render the core metadata block as a single `ONEZ_KEEP static const char`
+/// rodata literal. The byte shape is fixed across builds so an external
+/// inspector can scan for `<<1Z_AOT_META_V1` and parse the trailing
+/// newline-delimited key=value lines until `>>`.
+fn emitAotMetadata(
+    allocator: Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    meta: AotMetadata,
+    interpreter_linked: bool,
+) !void {
+    const fallback_str: []const u8 = switch (meta.interpreter_fallback_mode) {
+        .true => "true",
+        .false => "false",
+        .auto => "auto",
+    };
+    const yes_no_interp_linked: []const u8 = if (interpreter_linked) "yes" else "no";
+    const yes_no_locked: []const u8 = if (meta.interpreter_setting_locked) "yes" else "no";
+    const yes_no_runtime_image: []const u8 = if (meta.runtime_image_present) "yes" else "no";
+
+    try out.appendSlice(allocator, "ONEZ_KEEP static const char onez_aot_meta_v1[] =\n");
+    try out.appendSlice(allocator, "    \"<<1Z_AOT_META_V1\\n\"\n");
+    try out.appendSlice(allocator, "    \"schema-version=1\\n\"\n");
+    try out.appendSlice(allocator, "    \"interpreter-linked=");
+    try out.appendSlice(allocator, yes_no_interp_linked);
+    try out.appendSlice(allocator, "\\n\"\n");
+    try out.appendSlice(allocator, "    \"interpreter-fallback-mode=");
+    try out.appendSlice(allocator, fallback_str);
+    try out.appendSlice(allocator, "\\n\"\n");
+    try out.appendSlice(allocator, "    \"interpreter-setting-locked=");
+    try out.appendSlice(allocator, yes_no_locked);
+    try out.appendSlice(allocator, "\\n\"\n");
+    try out.appendSlice(allocator, "    \"runtime-image-present=");
+    try out.appendSlice(allocator, yes_no_runtime_image);
+    try out.appendSlice(allocator, "\\n\"\n");
+    try out.appendSlice(allocator, "    \"target-triple=");
+    try out.appendSlice(allocator, meta.target_triple);
+    try out.appendSlice(allocator, "\\n\"\n");
+    try out.appendSlice(allocator, "    \"build-mode=");
+    try out.appendSlice(allocator, meta.build_mode);
+    try out.appendSlice(allocator, "\\n\"\n");
+    try out.appendSlice(allocator, "    \"onez-version=");
+    try out.appendSlice(allocator, meta.onez_version);
+    try out.appendSlice(allocator, "\\n\"\n");
+    try out.appendSlice(allocator, "    \"prelude-hash=");
+    try out.appendSlice(allocator, meta.prelude_hash_hex);
+    try out.appendSlice(allocator, "\\n\"\n");
+
+    // Runtime-image fields are only meaningful when a runtime image
+    // is actually embedded; absent fields must not be rendered as
+    // empty values.
+    if (meta.runtime_image_present) {
+        var num_buf: [32]u8 = undefined;
+        const fmt_str = std.fmt.bufPrint(&num_buf, "{d}", .{meta.runtime_image_format_version}) catch unreachable;
+        try out.appendSlice(allocator, "    \"runtime-image-format-version=");
+        try out.appendSlice(allocator, fmt_str);
+        try out.appendSlice(allocator, "\\n\"\n");
+
+        const blob_yes_no: []const u8 = if (meta.runtime_image_blob_present) "yes" else "no";
+        try out.appendSlice(allocator, "    \"runtime-image-blob-present=");
+        try out.appendSlice(allocator, blob_yes_no);
+        try out.appendSlice(allocator, "\\n\"\n");
+
+        const wc_str = std.fmt.bufPrint(&num_buf, "{d}", .{meta.runtime_image_word_count}) catch unreachable;
+        try out.appendSlice(allocator, "    \"runtime-image-word-count=");
+        try out.appendSlice(allocator, wc_str);
+        try out.appendSlice(allocator, "\\n\"\n");
+    }
+
+    // Optional toolchain provenance. Each is included only when the
+    // build environment supplied it; absent fields are omitted from
+    // the embedded record entirely so the inspector can render them
+    // as "not present" rather than as empty strings.
+    if (meta.onez_git_commit.len > 0) {
+        try out.appendSlice(allocator, "    \"onez-git-commit=");
+        try out.appendSlice(allocator, meta.onez_git_commit);
+        try out.appendSlice(allocator, "\\n\"\n");
+    }
+    if (meta.zig_version.len > 0) {
+        try out.appendSlice(allocator, "    \"zig-version=");
+        try out.appendSlice(allocator, meta.zig_version);
+        try out.appendSlice(allocator, "\\n\"\n");
+    }
+    if (meta.c_compiler_id.len > 0) {
+        try out.appendSlice(allocator, "    \"c-compiler-id=");
+        try out.appendSlice(allocator, meta.c_compiler_id);
+        try out.appendSlice(allocator, "\\n\"\n");
+    }
+    if (meta.c_compiler_version.len > 0) {
+        try out.appendSlice(allocator, "    \"c-compiler-version=");
+        try out.appendSlice(allocator, meta.c_compiler_version);
+        try out.appendSlice(allocator, "\\n\"\n");
+    }
+
+    try out.appendSlice(allocator, "    \">>\\n\";\n\n");
 }
 
 /// Emit an overflow-checked binary operation (add/sub/mul).
@@ -7273,6 +7671,7 @@ fn emitNativeWordCall(state: *CompileState, ctx_val: c.ir_ref, name: []const u8,
     if (state.aot_mode) {
         const word_id_const = c.ir_const_addr(ictx, resolved.word_id);
         const line_const = c.ir_const_addr(ictx, line);
+        state.noteAotFallbackEmission();
         const call_result = c._ir_CALL_3(ictx, c.IR_I32, state.interpreted_call_fn, ctx_val, word_id_const, line_const);
         emitCallbackPostCheck(state, call_result, state.error_propagate_status, if (resolved.never_returns) state.error_propagate_status else null, .none);
     } else {
@@ -7301,6 +7700,7 @@ fn emitAotWordCall(state: *CompileState, ctx_val: c.ir_ref, name: []const u8, re
     // Fall through to interpreter for uncompiled words
     const word_id_const = c.ir_const_addr(ictx, resolved.word_id);
     const line_const = c.ir_const_addr(ictx, line);
+    state.noteAotFallbackEmission();
     const call_result = c._ir_CALL_3(ictx, c.IR_I32, state.interpreted_call_fn, ctx_val, word_id_const, line_const);
     emitCallbackPostCheck(state, call_result, state.error_propagate_status, if (resolved.never_returns) state.error_propagate_status else null, .none);
 }
@@ -7601,35 +8001,78 @@ export fn jitPushSymbol(ctx_raw: usize, str_ptr: usize, str_len: usize) callconv
     return 0;
 }
 
+/// Record a structured `word-not-found` failure so `onez_print_error` can
+/// surface the missing name. Used by AOT push-literal callbacks where the
+/// runtime lookup helper returned null. The name is duplicated into the
+/// arena allocator so its lifetime tracks the context, matching the
+/// convention used by other error_details producers.
+fn recordWordNotFound(ctx: *Context, name: []const u8) void {
+    const msg = ctx.arena.allocator().dupe(u8, name) catch return;
+    ctx.error_details.append(ctx.allocator, .{
+        .error_type = "word-not-found",
+        .message = msg,
+        .source = "<aot-runtime>",
+        .line = 0,
+        .word_name = msg,
+    }) catch {};
+}
+
+/// Look up a word by name, falling through to the module cache for
+/// module-private words that plain `lookupWord` cannot reach. Returns
+/// the compound body's instructions, or null when not found / not
+/// compound. Shared by AOT runtime callbacks that need to read literal
+/// payloads out of word definitions.
+fn lookupWordCompoundInstrs(ctx: *Context, name: []const u8) ?[]const Instruction {
+    if (ctx.lookupWord(name)) |word| {
+        switch (word.action) {
+            .compound => |instrs| return instrs,
+            .native, .host_callback => {},
+        }
+    }
+    var iter = ctx.module_cache_value.iterator();
+    while (iter.next()) |entry| {
+        if (entry.value_ptr.* != .module) continue;
+        const module = entry.value_ptr.*.module;
+        if (module.words.get(name)) |mw| {
+            switch (mw.action) {
+                .compound => |instrs| return instrs,
+                .native, .host_callback => {},
+            }
+        }
+    }
+    return null;
+}
+
 /// Push a word's literal value onto the stack. The word must be a single
 /// push_literal instruction (type words, enum variants, parameter definitions).
 /// The name is at `name_ptr` with length `name_len`. The runtime looks up the
 /// word in the dictionary and pushes its literal value.
+///
+/// Falls through to `module_cache_value` on `lookupWord` miss because
+/// enum variants and parameter words for module-private definitions live in
+/// `module.words` and are not visible to plain `lookupWord` from inside
+/// AOT-to-AOT direct calls.
 export fn jitPushWordLiteral(ctx_raw: usize, name_ptr: usize, name_len: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
     const src: [*]const u8 = @ptrFromInt(name_ptr);
     const name = src[0..name_len];
-    const word = ctx.lookupWord(name) orelse {
+    const instrs = lookupWordCompoundInstrs(ctx, name) orelse {
+        recordWordNotFound(ctx, name);
         ctx.jit_pending_error = error.WordNotFound;
         return 2;
     };
-    switch (word.action) {
-        .compound => |instrs| {
-            if (instrs.len == 1) {
-                switch (instrs[0].op) {
-                    .push_literal => |val| {
-                        ctx.stack.push(val) catch {
-                            ctx.jit_pending_error = error.OutOfMemory;
-                            return 2;
-                        };
-                        return 0;
-                    },
-                    else => {},
-                }
-            }
-        },
-        .native, .host_callback => {},
+    if (instrs.len == 1) {
+        switch (instrs[0].op) {
+            .push_literal => |val| {
+                ctx.stack.push(val) catch {
+                    ctx.jit_pending_error = error.OutOfMemory;
+                    return 2;
+                };
+                return 0;
+            },
+            else => {},
+        }
     }
     ctx.jit_pending_error = error.TypeMismatch;
     return 2;
@@ -7639,6 +8082,11 @@ export fn jitPushWordLiteral(ctx_raw: usize, name_ptr: usize, name_len: usize) c
 /// "make-{name}" and extracting the struct_type from its first instruction.
 /// Used by AOT-compiled struct words whose struct_type pointer is only valid
 /// at compile time.
+///
+/// Falls through to `module_cache_value` on `lookupWord` miss because
+/// constructor words for module-private struct definitions live in
+/// `module.words` and are not visible to plain `lookupWord` from inside
+/// AOT-to-AOT direct calls.
 export fn jitPushStructType(ctx_raw: usize, name_ptr: usize, name_len: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
@@ -7652,28 +8100,25 @@ export fn jitPushStructType(ctx_raw: usize, name_ptr: usize, name_len: usize) ca
         return 2;
     };
 
-    const word = ctx.lookupWord(ctor_name) orelse {
+    const ctor_instrs = lookupWordCompoundInstrs(ctx, ctor_name) orelse {
+        recordWordNotFound(ctx, ctor_name);
         ctx.jit_pending_error = error.WordNotFound;
         return 2;
     };
-    switch (word.action) {
-        .compound => |instrs| {
-            if (instrs.len >= 1) {
-                switch (instrs[0].op) {
-                    .push_literal => |val| {
-                        if (val == .struct_type) {
-                            ctx.stack.push(val) catch {
-                                ctx.jit_pending_error = error.OutOfMemory;
-                                return 2;
-                            };
-                            return 0;
-                        }
-                    },
-                    else => {},
+
+    if (ctor_instrs.len >= 1) {
+        switch (ctor_instrs[0].op) {
+            .push_literal => |val| {
+                if (val == .struct_type) {
+                    ctx.stack.push(val) catch {
+                        ctx.jit_pending_error = error.OutOfMemory;
+                        return 2;
+                    };
+                    return 0;
                 }
-            }
-        },
-        .native, .host_callback => {},
+            },
+            else => {},
+        }
     }
     ctx.jit_pending_error = error.TypeMismatch;
     return 2;
@@ -7830,6 +8275,74 @@ export fn jitTypeMismatchError(ctx_raw: usize) callconv(.c) i32 {
     return setJitError(ctx_raw, error.TypeMismatch);
 }
 
+const ModuleWordHit = struct {
+    word: value_mod.ModuleWord,
+    module: *const value_mod.Module,
+};
+
+/// Resolve a module-private word that `ctx.lookupWord` cannot see.
+///
+/// Two paths:
+///   - Qualified `module.word`: look up the module value (which may be a
+///     `const`-style word whose first instruction pushes the module
+///     literal, like `native`), and return its `words.get(word)`.
+///   - Bare `name`: walk the module cache and return the first
+///     module that has `name` in its private `words` table.
+///
+/// Used by AOT runtime callbacks that must reach module-private words
+/// (constructors like `make-stdio-opts`, internal helpers like
+/// `(stdio-opts>native)`, qualified natives like `native.make-struct-instance`).
+/// The hot path is `ctx.lookupWord`; this is the slow-path fallback.
+fn lookupAnyModuleWord(ctx: *Context, word_name: []const u8) ?ModuleWordHit {
+    if (std.mem.lastIndexOfScalar(u8, word_name, '.')) |dot_index| {
+        const module_path = word_name[0..dot_index];
+        const suffix = word_name[dot_index + 1 ..];
+        if (module_path.len == 0 or suffix.len == 0) return null;
+
+        const module_word = ctx.lookupWord(module_path) orelse return null;
+        const instrs = switch (module_word.action) {
+            .compound => |compound| compound,
+            .native, .host_callback => return null,
+        };
+        if (instrs.len == 0) return null;
+
+        const module = switch (instrs[0].op) {
+            .push_literal => |val| switch (val) {
+                .module => |m| m,
+                else => return null,
+            },
+            else => return null,
+        };
+
+        if (module.words.get(suffix)) |mw| return .{ .word = mw, .module = module };
+        return null;
+    }
+
+    var iter = ctx.module_cache_value.iterator();
+    while (iter.next()) |entry| {
+        if (entry.value_ptr.* != .module) continue;
+        const module = entry.value_ptr.*.module;
+        if (module.words.get(word_name)) |mw| return .{ .word = mw, .module = module };
+    }
+    return null;
+}
+
+/// Run a module-private word resolved via `lookupAnyModuleWord`. Pushes
+/// the owning module's deps frame so any references inside the word's
+/// body (other module-private helpers, struct types, etc.) resolve.
+fn invokeModuleWord(ctx: *Context, hit: ModuleWordHit) !void {
+    try ctx.pushModuleDepsFrame(hit.module);
+    defer ctx.popModuleDepsFrameTraced(hit.module);
+    switch (hit.word.action) {
+        .native => |func| try func(ctx),
+        .host_callback => |host| {
+            const rc = host.callback(host.handle, host.user_data);
+            if (rc != 0) return error.HostCallbackFailed;
+        },
+        .compound => |instrs| try ctx.executeQuotation(.{ .instructions = instrs }),
+    }
+}
+
 export fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize, line_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
@@ -7853,57 +8366,58 @@ export fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize, line_raw: usize
     if (bail_stats_mod.enabled) {
         bail_stats_mod.global.recordInterpretedCall(word_id, word_name);
     }
-    const word = ctx.lookupWord(word_name) orelse return 1;
 
     ctx.pushCallFrame(word_name, ctx.current_source, @intCast(line_raw), 0);
+    const looked_up_word = ctx.lookupWord(word_name);
+    const module_hit = if (looked_up_word == null) lookupAnyModuleWord(ctx, word_name) else null;
 
-    if (word.stack_effect) |effect| {
-        ctx.validateParameterEffects(&effect) catch |err| {
-            ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, err);
-            return 2;
-        };
-        if (!shouldSkipTypeAnnotationValidation(word)) {
-            ctx.validateTypeAnnotations(&effect) catch |err| {
+    const result = if (looked_up_word) |word| blk: {
+        if (word.stack_effect) |effect| {
+            ctx.validateParameterEffects(&effect) catch |err| {
                 ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, err);
                 return 2;
             };
-        }
-    }
-
-    if (word.action == .compound) {
-        const has_generic = for (word.markers) |mk| {
-            if (markers_mod.isGenericMarker(mk)) break true;
-        } else false;
-
-        if (has_generic) {
-            const dispatch_pic: ?*pic_mod.PolymorphicCache = blk: {
-                const em = ctx.jit_dispatch.getMut(word_id) orelse break :blk null;
-                if (em.dispatch_pic) |p| break :blk p;
-                const p = ctx.allocator.create(pic_mod.PolymorphicCache) catch break :blk null;
-                p.* = .{};
-                em.dispatch_pic = p;
-                break :blk p;
-            };
-            const dispatched = dispatch_helpers.tryDispatchGenericWithPic(ctx, word_name, dispatch_pic) catch |err| {
-                ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, err);
-                return 2;
-            };
-            if (dispatched) {
-                ctx.wordSuccessCleanup(word_name, null) catch |err| {
-                    ctx.jit_pending_error = err;
+            if (!shouldSkipTypeAnnotationValidation(word)) {
+                ctx.validateTypeAnnotations(&effect) catch |err| {
+                    ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, err);
                     return 2;
                 };
-                return 0;
-            }
-            if (word.action.compound.len == 0) {
-                ctx.setGenericDispatchErrorDetails(word_name, word.stack_effect);
-                ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, error.TypeError);
-                return 2;
             }
         }
-    }
 
-    const result = blk: {
+        if (word.action == .compound) {
+            const has_generic = for (word.markers) |mk| {
+                if (markers_mod.isGenericMarker(mk)) break true;
+            } else false;
+
+            if (has_generic) {
+                const dispatch_pic: ?*pic_mod.PolymorphicCache = blk2: {
+                    const em = ctx.jit_dispatch.getMut(word_id) orelse break :blk2 null;
+                    if (em.dispatch_pic) |p| break :blk2 p;
+                    const p = ctx.allocator.create(pic_mod.PolymorphicCache) catch break :blk2 null;
+                    p.* = .{};
+                    em.dispatch_pic = p;
+                    break :blk2 p;
+                };
+                const dispatched = dispatch_helpers.tryDispatchGenericWithPic(ctx, word_name, dispatch_pic) catch |err| {
+                    ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, err);
+                    return 2;
+                };
+                if (dispatched) {
+                    ctx.wordSuccessCleanup(word_name, null) catch |err| {
+                        ctx.jit_pending_error = err;
+                        return 2;
+                    };
+                    return 0;
+                }
+                if (word.action.compound.len == 0) {
+                    ctx.setGenericDispatchErrorDetails(word_name, word.stack_effect);
+                    ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, error.TypeError);
+                    return 2;
+                }
+            }
+        }
+
         if (word.source_file) |sf| ctx.current_source = sf;
         if (word.source_module) |mod| {
             switch (word.action) {
@@ -7930,6 +8444,10 @@ export fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize, line_raw: usize
                 .compound => |instrs| ctx.executeQuotationWithPic(.{ .instructions = instrs }, entry.pic_snapshot),
             };
         }
+    } else if (module_hit) |hit| blk: {
+        break :blk invokeModuleWord(ctx, hit);
+    } else {
+        return 1;
     };
 
     if (result) |_| {
@@ -7937,7 +8455,8 @@ export fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize, line_raw: usize
             ctx.jit_pending_error = err;
             return 2;
         };
-        ctx.wordSuccessCleanup(word_name, word.stack_effect) catch |err| {
+        const cleanup_effect = if (looked_up_word) |word| word.stack_effect else if (module_hit) |hit| hit.word.stack_effect else null;
+        ctx.wordSuccessCleanup(word_name, cleanup_effect) catch |err| {
             ctx.jit_pending_error = err;
             return 2;
         };
@@ -8070,6 +8589,18 @@ fn makeInstructions(comptime ops: anytype) [ops.len]Instruction {
     }
     return instrs;
 }
+
+/// Default metadata for unit tests. Static field values keep the
+/// emitted C source byte-for-byte stable across hosts.
+const test_aot_metadata: AotMetadata = .{
+    .interpreter_fallback_mode = .auto,
+    .interpreter_setting_locked = false,
+    .runtime_image_present = false,
+    .target_triple = "test-target",
+    .build_mode = "Debug",
+    .onez_version = "0.0.0-test",
+    .prelude_hash_hex = "0000000000000000000000000000000000000000000000000000000000000000",
+};
 
 /// Helper to call a compiled function with a Value stack.
 /// Sets up a stack with the given fixnum values, calls the function, and
@@ -9325,6 +9856,103 @@ test "inline struct-field-get returns error_propagate on wrong struct type" {
     try testing.expectEqual(@as(i32, 2), callCompiledValues(func, &values, &sp));
 }
 
+test "compile inline struct-field-set field 0" {
+    var st = StructType{ .name = "point", .fields = &.{ "x", "y" } };
+    var fields = [_]Value{ .{ .fixnum = 42 }, .{ .fixnum = 99 } };
+    var instance = StructInstance{ .struct_type = &st, .fields = &fields };
+
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .struct_instance = &instance } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .fixnum = 7 } }, .line = 2 },
+        .{ .op = .{ .push_literal = .{ .struct_type = &st } }, .line = 3 },
+        .{ .op = .{ .push_literal = .{ .fixnum = 0 } }, .line = 4 },
+        .{ .op = .{ .call_word = "native.struct-field-set" }, .line = 5 },
+    };
+
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    var sp: usize = 0;
+    try testing.expectEqual(@as(i32, 0), callCompiledValues(func, &values, &sp));
+    try testing.expectEqual(@as(usize, 1), sp);
+    try testing.expect(values[0] == .struct_instance);
+    try testing.expectEqual(&instance, values[0].struct_instance);
+    try testing.expect(fields[0] == .fixnum);
+    try testing.expectEqual(@as(i64, 7), fields[0].fixnum);
+    try testing.expectEqual(@as(i64, 99), fields[1].fixnum);
+}
+
+test "compile inline struct-field-set field 1" {
+    var st = StructType{ .name = "point", .fields = &.{ "x", "y" } };
+    var fields = [_]Value{ .{ .fixnum = 42 }, .{ .fixnum = 99 } };
+    var instance = StructInstance{ .struct_type = &st, .fields = &fields };
+
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .struct_instance = &instance } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .fixnum = 123 } }, .line = 2 },
+        .{ .op = .{ .push_literal = .{ .struct_type = &st } }, .line = 3 },
+        .{ .op = .{ .push_literal = .{ .fixnum = 1 } }, .line = 4 },
+        .{ .op = .{ .call_word = "native.struct-field-set" }, .line = 5 },
+    };
+
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    var sp: usize = 0;
+    try testing.expectEqual(@as(i32, 0), callCompiledValues(func, &values, &sp));
+    try testing.expectEqual(@as(usize, 1), sp);
+    try testing.expect(values[0] == .struct_instance);
+    try testing.expectEqual(@as(i64, 42), fields[0].fixnum);
+    try testing.expectEqual(@as(i64, 123), fields[1].fixnum);
+}
+
+test "inline struct-field-set returns error_propagate on non-struct value" {
+    var st = StructType{ .name = "point", .fields = &.{ "x", "y" } };
+
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 7 } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .struct_type = &st } }, .line = 2 },
+        .{ .op = .{ .push_literal = .{ .fixnum = 0 } }, .line = 3 },
+        .{ .op = .{ .call_word = "native.struct-field-set" }, .line = 4 },
+    };
+
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values = [_]Value{ .{ .fixnum = 123 }, .unit, .unit, .unit };
+    var sp: usize = 1;
+    try testing.expectEqual(@as(i32, 2), callCompiledValues(func, &values, &sp));
+}
+
+test "inline struct-field-set returns error_propagate on wrong struct type" {
+    var st_a = StructType{ .name = "point", .fields = &.{ "x", "y" } };
+    var st_b = StructType{ .name = "color", .fields = &.{ "r", "g" } };
+    var fields = [_]Value{ .{ .fixnum = 42 }, .{ .fixnum = 99 } };
+    var instance = StructInstance{ .struct_type = &st_a, .fields = &fields };
+
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 7 } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .struct_type = &st_b } }, .line = 2 },
+        .{ .op = .{ .push_literal = .{ .fixnum = 0 } }, .line = 3 },
+        .{ .op = .{ .call_word = "native.struct-field-set" }, .line = 4 },
+    };
+
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values = [_]Value{ .{ .struct_instance = &instance }, .unit, .unit, .unit };
+    var sp: usize = 1;
+    try testing.expectEqual(@as(i32, 2), callCompiledValues(func, &values, &sp));
+    // Fields must NOT have been mutated since we error before the store
+    try testing.expectEqual(@as(i64, 42), fields[0].fixnum);
+}
+
 test "compile inline typed-validate-and-promote with fixnum" {
     var fixnum_tv = TypeValue{ .name = "fixnum", .descriptor = null };
     var type_params = [_]*const TypeValue{&fixnum_tv};
@@ -9572,6 +10200,7 @@ test "emitWordCAot emits named callback for safepoint" {
         null,
         null,
         null,
+        null,
     ) catch |err| {
         // times requires a quotation on stack which we don't have in this
         // minimal test -- NotCompilable is expected. Skip this test case
@@ -9604,6 +10233,7 @@ test "emitWordCAot basic arithmetic" {
         null,
         null,
         testing.allocator,
+        null,
         null,
         null,
         null,
@@ -9645,6 +10275,7 @@ test "emitWordCAot quotation call emits code_ptr dispatch" {
         null,
         null,
         null,
+        null,
     ) catch |err| {
         if (err == error.NotCompilable) return;
         return err;
@@ -9667,7 +10298,7 @@ test "emitProgramC generates complete C source" {
     };
 
     var diag: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &.{}, 0, 1, &.{}, .auto, false, &diag, null, testing.allocator);
+    const source = try emitProgramC(&words, &.{}, 0, 1, &.{}, .auto, false, test_aot_metadata, &diag, null, testing.allocator);
     defer testing.allocator.free(source);
 
     // Preamble
@@ -9706,7 +10337,7 @@ test "emitProgramC dispatch table has correct entries" {
     };
 
     var diag2: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &.{}, 0, 2, &.{}, .auto, false, &diag2, null, testing.allocator);
+    const source = try emitProgramC(&words, &.{}, 0, 2, &.{}, .auto, false, test_aot_metadata, &diag2, null, testing.allocator);
     defer testing.allocator.free(source);
 
     // word_id 0 -> onez_w_foo
@@ -9731,7 +10362,7 @@ test "emitProgramC quotation table with all compiled entries" {
     };
 
     var diag: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &quotations, 0, 0, &.{}, .auto, false, &diag, null, testing.allocator);
+    const source = try emitProgramC(&words, &quotations, 0, 0, &.{}, .auto, false, test_aot_metadata, &diag, null, testing.allocator);
     defer testing.allocator.free(source);
 
     // Table exists with all entries
@@ -9761,7 +10392,7 @@ test "emitProgramC rejects uncompiled quotation bodies with inferred effects" {
     };
 
     var diag: CodegenDiagnostics = .{};
-    const result = emitProgramC(&words, &quotations, 0, 0, &.{}, .auto, false, &diag, null, testing.allocator);
+    const result = emitProgramC(&words, &quotations, 0, 0, &.{}, .auto, false, test_aot_metadata, &diag, null, testing.allocator);
     try testing.expectError(error.UncompiledQuotations, result);
 
     // Diagnostics report the uncompiled quotation
@@ -9779,7 +10410,7 @@ test "emitProgramC no quotation table when quotations empty" {
     };
 
     var diag: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &.{}, 0, 0, &.{}, .auto, false, &diag, null, testing.allocator);
+    const source = try emitProgramC(&words, &.{}, 0, 0, &.{}, .auto, false, test_aot_metadata, &diag, null, testing.allocator);
     defer testing.allocator.free(source);
 
     // No quotation table emitted (extern decl exists but table and call do not)
@@ -9797,7 +10428,7 @@ test "emitProgramC output compiles with cc" {
     };
 
     var diag3: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &.{}, 1, 1, &.{}, .auto, false, &diag3, null, testing.allocator);
+    const source = try emitProgramC(&words, &.{}, 1, 1, &.{}, .auto, false, test_aot_metadata, &diag3, null, testing.allocator);
     defer testing.allocator.free(source);
 
     var tmp_dir = testing.tmpDir(.{});
@@ -10876,6 +11507,22 @@ test "dup on row_region entry returns NotCompilable" {
     const instrs = makeInstructions(.{ "call", "dup" });
     const result = compileWord(&instrs, 2, 0, null, null, null, null, null);
     try testing.expectError(IrCodegenError.NotCompilable, result);
+}
+
+test "NotCompilableReason: unknown_reason formatting" {
+    const r: NotCompilableReason = .unknown_reason;
+    try testing.expectEqualStrings("NC.18", r.code());
+    try testing.expectEqualStrings("compilation failed without a categorized reason", r.message());
+    try testing.expectEqualStrings("diagnostic gap; please report", r.hint().?);
+}
+
+test "NotCompilableReason: pre_scan_failure now has a hint" {
+    const r: NotCompilableReason = .pre_scan_failure;
+    try testing.expectEqualStrings("NC.11", r.code());
+    try testing.expectEqualStrings(
+        "blocked until the called word is in the AOT compilation set",
+        r.hint().?,
+    );
 }
 
 test "add above row_region compiles" {
