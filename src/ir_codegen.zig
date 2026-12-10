@@ -18,7 +18,8 @@ const JitDispatchTable = jit_dispatch_mod.JitDispatchTable;
 const JitEntry = jit_dispatch_mod.JitEntry;
 
 const Context = @import("context.zig").Context;
-const StackEffect = @import("stack_effect.zig").StackEffect;
+const stack_effect_mod = @import("stack_effect.zig");
+const StackEffect = stack_effect_mod.StackEffect;
 const signal = @import("signal.zig");
 const trace_mod = @import("trace.zig");
 const Scheduler = @import("scheduler.zig").Scheduler;
@@ -40,8 +41,20 @@ pub const IrCodegenError = error{
     UncompiledWords,
 };
 
+pub const QuotationFallbackReason = enum {
+    row_variables,
+    no_annotation,
+};
+
+pub const QuotationFallbackWarning = struct {
+    word_name: []const u8,
+    param_name: []const u8,
+    reason: QuotationFallbackReason,
+};
+
 pub const CodegenDiagnostics = struct {
     uncompiled_words: []const []const u8 = &.{},
+    quotation_fallbacks: []const QuotationFallbackWarning = &.{},
 };
 
 pub const CompiledWord = struct {
@@ -77,6 +90,9 @@ pub const AotWordDesc = struct {
     /// so that non-prelude words calling them are not rejected, but they
     /// must not enter compiled_names or be trial-compiled.
     is_native: bool = false,
+    /// Full stack effect declaration for this word. Used by the compiler
+    /// to track stack shapes through quotation calls.
+    stack_effect: ?StackEffect = null,
 };
 
 const supported_binary_ops = [_][]const u8{ "+", "-", "*", "/", "div", "rem", "%" };
@@ -371,6 +387,10 @@ pub const ResolvedWord = struct {
     output_count: u8,
     native_fn_ptr: ?usize = null,
     stack_effect_ptr: ?usize = null,
+    /// When non-null, the callee has row-variable quotation parameters.
+    /// The caller must specialize the effect at the call site using
+    /// resolveRowVariableEffect() before using input_count/output_count.
+    callee_effect: ?*const StackEffect = null,
 };
 
 /// Callback interface for resolving word names to dispatch table IDs.
@@ -659,6 +679,11 @@ const StackEntry = union(enum) {
     /// that can't be represented as IR scalars, i.e., anything other than
     /// fixnum / boolean.
     raw_at_slot: usize,
+    /// Opaque row region of unknown size inserted when a quotation call has
+    /// unresolved row variables. Operations on known entries above the
+    /// region work normally; operations that need exact positions within
+    /// the region return NotCompilable.
+    row_region,
 };
 
 /// Shared compilation state threaded through instruction compilation.
@@ -692,6 +717,11 @@ const CompileState = struct {
     iterator_fn: c.ir_ref = c.IR_UNUSED,
     native_call_fn: c.ir_ref = c.IR_UNUSED,
     interpreted_call_fn: c.ir_ref = c.IR_UNUSED,
+    /// Reference to jitRefreshStack: re-LOADs ctx.stack.items.items.ptr and
+    /// capacity into the JitContext after a callback may have reallocated
+    /// the stack. Emitted from emitCallbackPostCheck on the hot-path continue
+    /// branch.
+    refresh_stack_fn: c.ir_ref = c.IR_UNUSED,
     validate_params_fn: c.ir_ref = c.IR_UNUSED,
     interp_ctx: ?*const Context = null,
     error_propagate_status: c.ir_ref = c.IR_UNUSED,
@@ -723,11 +753,537 @@ const CompileState = struct {
     /// Accumulator for string/symbol literals encountered during AOT compilation.
     /// Each entry gets emitted as a `static const char[]` in the C preamble.
     aot_string_literals: ?*std.ArrayListUnmanaged(AotStringLiteral) = null,
+    /// Accumulator for quotation literals encountered during AOT compilation.
+    /// Each entry gets emitted as a `static const unsigned char[]` in the C preamble.
+    aot_quotation_literals: ?*std.ArrayListUnmanaged(AotQuotationLiteral) = null,
     /// Peak abstract stack pointer reached during compilation. Used to
     /// ensure the value stack has enough capacity before entering compiled
     /// code.
     peak_sp: u32 = 0,
+    /// Stack effect of the word being compiled. Used to resolve quotation
+    /// parameter effects through calls.
+    stack_effect: ?*const StackEffect = null,
+    /// Mapping from input slot indices to concrete quotation effects.
+    /// Populated when stack_effect is available and quotation parameters
+    /// have fixed (non-row-variable) arities.
+    quotation_slots: QuotationSlotMap = .{},
 };
+
+/// Concrete quotation effect for an input slot: the fixed number of values
+/// consumed and produced by calling the quotation at that slot.
+const QuotationSlotInfo = struct {
+    slot: usize,
+    input_count: u8,
+    output_count: u8,
+};
+
+/// Fixed-capacity mapping from input slot indices to concrete quotation effects.
+const QuotationSlotMap = struct {
+    items: [8]QuotationSlotInfo = undefined,
+    len: usize = 0,
+
+    fn add(self: *QuotationSlotMap, info: QuotationSlotInfo) void {
+        if (self.len < 8) {
+            self.items[self.len] = info;
+            self.len += 1;
+        }
+    }
+
+    fn findSlot(self: *const QuotationSlotMap, slot: usize) ?QuotationSlotInfo {
+        for (self.items[0..self.len]) |item| {
+            if (item.slot == slot) return item;
+        }
+        return null;
+    }
+};
+
+/// Build quotation slot mapping from a stack effect's input parameters.
+/// Records slots whose quotation_effect has concrete (non-row-variable) arities.
+fn buildQuotationSlotMap(effect: ?*const StackEffect) QuotationSlotMap {
+    var map = QuotationSlotMap{};
+    const eff = effect orelse return map;
+    var concrete_idx: usize = 0;
+    for (eff.inputs) |param| {
+        if (param.is_row_variable) continue;
+        if (param.quotation_effect) |qe| {
+            if (!stack_effect_mod.hasAnyRowVariable(qe.*)) {
+                map.add(.{
+                    .slot = concrete_idx,
+                    .input_count = @intCast(qe.concreteInputCount()),
+                    .output_count = @intCast(qe.concreteOutputCount()),
+                });
+            }
+        }
+        concrete_idx += 1;
+    }
+    return map;
+}
+
+/// Collect diagnostic warnings for quotation parameters that could not be
+/// given concrete effect mappings. Called after buildQuotationSlotMap to
+/// identify parameters skipped due to row variables or missing annotations.
+fn collectQuotationFallbacks(
+    effect: ?*const StackEffect,
+    slot_map: *const QuotationSlotMap,
+    word_name: []const u8,
+    out: *std.ArrayListUnmanaged(QuotationFallbackWarning),
+    allocator: Allocator,
+) Allocator.Error!void {
+    const eff = effect orelse return;
+    var concrete_idx: usize = 0;
+    for (eff.inputs) |param| {
+        if (param.is_row_variable) continue;
+        defer concrete_idx += 1;
+        if (param.quotation_effect) |qe| {
+            if (slot_map.findSlot(concrete_idx) == null) {
+                // Has quotation_effect but was skipped -- must be row variables
+                _ = qe;
+                try out.append(allocator, .{
+                    .word_name = word_name,
+                    .param_name = param.name,
+                    .reason = .row_variables,
+                });
+            }
+        }
+    }
+}
+
+/// Result of inferring a quotation body's stack effect by abstract simulation.
+const InferredEffect = struct {
+    input_count: u8,
+    output_count: u8,
+};
+
+/// Entry in the lightweight mini-stack used during quotation effect inference.
+/// Tracks whether a position holds a known quotation body (for resolving
+/// `call` and `if` within the body) or an opaque value.
+const MiniStackEntry = union(enum) {
+    quotation: []const Instruction,
+    other,
+};
+
+/// Infer the concrete stack effect of a quotation body by abstract stack
+/// simulation. Returns null if the effect cannot be statically determined
+/// (e.g., unresolvable word, dynamic call on unknown quotation).
+///
+/// Uses a low-water-mark algorithm: `input_count = -min_delta` and
+/// `output_count = input_count + final_delta`, where delta tracks the
+/// running net stack depth change.
+fn inferQuotationEffect(
+    instructions: []const Instruction,
+    resolver: ?WordResolver,
+) ?InferredEffect {
+    var delta: i32 = 0;
+    var min_delta: i32 = 0;
+
+    // Mini-stack tracks known quotation bodies above the initial level.
+    var mini_stack: [64]MiniStackEntry = undefined;
+    var sp: usize = 0;
+
+    for (instructions) |instr| {
+        switch (instr.op) {
+            .push_literal => |val| {
+                if (sp < 64) {
+                    mini_stack[sp] = if (val == .quotation)
+                        .{ .quotation = val.quotation.instructions }
+                    else
+                        .other;
+                    sp += 1;
+                }
+                delta += 1;
+            },
+            .call_word => |name| {
+                if (inferBuiltinEffect(name, &mini_stack, &sp, &delta, &min_delta, resolver)) |ok| {
+                    if (!ok) return null;
+                } else {
+                    // Not a built-in word: resolve via WordResolver.
+                    const res = resolver orelse return null;
+                    const resolved = res.resolve(name, res.user_data) orelse return null;
+
+                    // Row-variable callees have input_count/output_count
+                    // that include row variable params. Without knowing their
+                    // quotation arguments, the counts are unusable here.
+                    if (resolved.callee_effect != null) return null;
+
+                    // Consume inputs.
+                    const in: i32 = @intCast(resolved.input_count);
+                    const out: i32 = @intCast(resolved.output_count);
+                    delta -= in;
+                    min_delta = @min(min_delta, delta);
+                    delta += out;
+
+                    // Update mini-stack: pop consumed entries, push opaque outputs.
+                    var pops: usize = resolved.input_count;
+                    while (pops > 0 and sp > 0) {
+                        sp -= 1;
+                        pops -= 1;
+                    }
+                    var pushes: usize = resolved.output_count;
+                    while (pushes > 0 and sp < 64) {
+                        mini_stack[sp] = .other;
+                        sp += 1;
+                        pushes -= 1;
+                    }
+                }
+            },
+        }
+    }
+
+    const input_count: i32 = if (min_delta < 0) -min_delta else 0;
+    const output_count: i32 = input_count + delta;
+    if (output_count < 0) return null;
+    return .{
+        .input_count = @intCast(input_count),
+        .output_count = @intCast(output_count),
+    };
+}
+
+/// Handle built-in words during quotation effect inference.
+/// Returns `true` if the word was handled successfully, `false` if inference
+/// should abort (bail), or `null` if the word is not a built-in (caller should
+/// try the WordResolver).
+fn inferBuiltinEffect(
+    name: []const u8,
+    mini_stack: *[64]MiniStackEntry,
+    sp: *usize,
+    delta: *i32,
+    min_delta: *i32,
+    resolver: ?WordResolver,
+) ?bool {
+    // Stack shufflers need special mini-stack handling to propagate
+    // quotation-body knowledge through shuffles.
+    if (std.mem.eql(u8, name, "dup")) {
+        // ( a -- a a ): net +1, needs 1 input.
+        delta.* -= 1;
+        min_delta.* = @min(min_delta.*, delta.*);
+        delta.* += 2;
+        if (sp.* >= 1) {
+            // Duplicate top entry (preserving quotation body if present).
+            const top = mini_stack[sp.* - 1];
+            if (sp.* < 64) {
+                mini_stack[sp.*] = top;
+                sp.* += 1;
+            }
+        } else {
+            // Duping from below initial level: push two unknowns.
+            if (sp.* < 64) {
+                mini_stack[sp.*] = .other;
+                sp.* += 1;
+            }
+            if (sp.* < 64) {
+                mini_stack[sp.*] = .other;
+                sp.* += 1;
+            }
+        }
+        return true;
+    }
+    if (std.mem.eql(u8, name, "drop")) {
+        delta.* -= 1;
+        min_delta.* = @min(min_delta.*, delta.*);
+        if (sp.* > 0) sp.* -= 1;
+        return true;
+    }
+    if (std.mem.eql(u8, name, "swap")) {
+        // ( a b -- b a ): net 0, needs 2 inputs.
+        delta.* -= 2;
+        min_delta.* = @min(min_delta.*, delta.*);
+        delta.* += 2;
+        if (sp.* >= 2) {
+            const tmp = mini_stack[sp.* - 1];
+            mini_stack[sp.* - 1] = mini_stack[sp.* - 2];
+            mini_stack[sp.* - 2] = tmp;
+        }
+        // If sp < 2, entries are below initial level; no mini-stack change needed.
+        return true;
+    }
+    if (std.mem.eql(u8, name, "over")) {
+        // ( a b -- a b a ): net +1, needs 2 inputs.
+        delta.* -= 2;
+        min_delta.* = @min(min_delta.*, delta.*);
+        delta.* += 3;
+        if (sp.* >= 2 and sp.* < 64) {
+            // Copy second element to top.
+            mini_stack[sp.*] = mini_stack[sp.* - 2];
+            sp.* += 1;
+        } else if (sp.* < 64) {
+            // Some entries below initial level; push unknown.
+            mini_stack[sp.*] = .other;
+            sp.* += 1;
+        }
+        return true;
+    }
+
+    // Boolean literals.
+    if (std.mem.eql(u8, name, "t") or std.mem.eql(u8, name, "f")) {
+        applyFixedEffect(mini_stack, sp, delta, min_delta, 0, 1);
+        return true;
+    }
+
+    // abs: ( n -- n )
+    if (std.mem.eql(u8, name, "abs")) {
+        applyFixedEffect(mini_stack, sp, delta, min_delta, 1, 1);
+        return true;
+    }
+
+    // Binary ops: ( a b -- result )
+    if (isBinaryOp(name)) {
+        applyFixedEffect(mini_stack, sp, delta, min_delta, 2, 1);
+        return true;
+    }
+
+    // Comparison ops: ( a b -- bool )
+    if (isComparisonOp(name)) {
+        applyFixedEffect(mini_stack, sp, delta, min_delta, 2, 1);
+        return true;
+    }
+
+    // `call`: pop quotation, apply its effect.
+    if (std.mem.eql(u8, name, "call")) {
+        // Consume the quotation from the stack.
+        delta.* -= 1;
+        min_delta.* = @min(min_delta.*, delta.*);
+
+        // Check if top of mini-stack is a known quotation body.
+        if (sp.* > 0) {
+            sp.* -= 1;
+            switch (mini_stack[sp.*]) {
+                .quotation => |body| {
+                    // Recursively infer the quotation's effect.
+                    const effect = inferQuotationEffect(body, resolver) orelse return false;
+                    const in: i32 = @intCast(effect.input_count);
+                    const out: i32 = @intCast(effect.output_count);
+                    delta.* -= in;
+                    min_delta.* = @min(min_delta.*, delta.*);
+                    delta.* += out;
+
+                    // Push opaque outputs onto mini-stack.
+                    var pushes: usize = effect.output_count;
+                    while (pushes > 0 and sp.* < 64) {
+                        mini_stack[sp.*] = .other;
+                        sp.* += 1;
+                        pushes -= 1;
+                    }
+                    return true;
+                },
+                .other => return false, // Unknown quotation, bail.
+            }
+        } else {
+            // Popping from below initial level: unknown value, bail.
+            return false;
+        }
+    }
+
+    // `if`: ( cond true-quot false-quot -- results... )
+    if (std.mem.eql(u8, name, "if")) {
+        // Consume condition + two quotations.
+        delta.* -= 3;
+        min_delta.* = @min(min_delta.*, delta.*);
+
+        // Need both quotation bodies visible on mini-stack.
+        if (sp.* >= 3) {
+            const false_entry = mini_stack[sp.* - 1];
+            const true_entry = mini_stack[sp.* - 2];
+            sp.* -= 3; // pop condition + both quotations
+
+            const true_body = switch (true_entry) {
+                .quotation => |body| body,
+                .other => return false,
+            };
+            const false_body = switch (false_entry) {
+                .quotation => |body| body,
+                .other => return false,
+            };
+
+            const true_eff = inferQuotationEffect(true_body, resolver) orelse return false;
+            const false_eff = inferQuotationEffect(false_body, resolver) orelse return false;
+
+            // Both branches must have the same net delta.
+            const true_delta = @as(i32, @intCast(true_eff.output_count)) - @as(i32, @intCast(true_eff.input_count));
+            const false_delta = @as(i32, @intCast(false_eff.output_count)) - @as(i32, @intCast(false_eff.input_count));
+            if (true_delta != false_delta) return false;
+
+            // Both branches must consume the same number of inputs.
+            if (true_eff.input_count != false_eff.input_count) return false;
+
+            // Apply branch effect.
+            const in: i32 = @intCast(true_eff.input_count);
+            const out: i32 = @intCast(true_eff.output_count);
+            delta.* -= in;
+            min_delta.* = @min(min_delta.*, delta.*);
+            delta.* += out;
+
+            // Push opaque outputs.
+            var pushes: usize = true_eff.output_count;
+            while (pushes > 0 and sp.* < 64) {
+                mini_stack[sp.*] = .other;
+                sp.* += 1;
+                pushes -= 1;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    // Not a recognized built-in.
+    return null;
+}
+
+/// Apply a fixed (input_count, output_count) effect to delta, min_delta,
+/// and the mini-stack.
+fn applyFixedEffect(
+    mini_stack: *[64]MiniStackEntry,
+    sp: *usize,
+    delta: *i32,
+    min_delta: *i32,
+    input_count: u8,
+    output_count: u8,
+) void {
+    const in: i32 = @intCast(input_count);
+    const out: i32 = @intCast(output_count);
+    delta.* -= in;
+    min_delta.* = @min(min_delta.*, delta.*);
+    delta.* += out;
+
+    // Update mini-stack.
+    var pops: usize = input_count;
+    while (pops > 0 and sp.* > 0) {
+        sp.* -= 1;
+        pops -= 1;
+    }
+    var pushes: usize = output_count;
+    while (pushes > 0 and sp.* < 64) {
+        mini_stack[sp.*] = .other;
+        sp.* += 1;
+        pushes -= 1;
+    }
+}
+
+/// Row variable binding: maps a row variable name to its resolved size.
+const RowVarBinding = struct {
+    name: []const u8,
+    size: u8,
+};
+
+/// Resolve row-variable quotation effects at a call site. Given the callee's
+/// full stack effect and the caller's abstract stack, infer concrete effects
+/// for quotation arguments and bind row variables to compute specialized
+/// input/output counts.
+///
+/// Returns null if specialization is not possible (quotation not visible as
+/// a literal body, inference fails, or row variable bindings conflict).
+fn resolveRowVariableEffect(
+    effect: *const StackEffect,
+    stack: *const [64]StackEntry,
+    sp: usize,
+    resolver: ?WordResolver,
+) ?InferredEffect {
+    const concrete_in = effect.concreteInputCount();
+
+    // Map each concrete input parameter to its stack position.
+    // Row variable params don't occupy stack slots.
+    // Stack layout: [... | param_0 | param_1 | ... | param_(N-1) ]
+    //                      ^-- sp - concrete_in
+
+    if (sp < concrete_in) return null;
+    const base_pos = sp - concrete_in;
+
+    // Collect row variable bindings from quotation parameters.
+    var bindings: [16]RowVarBinding = undefined;
+    var num_bindings: usize = 0;
+
+    var concrete_idx: usize = 0;
+    for (effect.inputs) |param| {
+        if (param.is_row_variable) continue;
+        defer concrete_idx += 1;
+
+        const qe_ptr = param.quotation_effect orelse continue;
+        const qe = qe_ptr.*;
+        if (!stack_effect_mod.hasAnyRowVariable(qe)) continue;
+
+        // This quotation parameter has row-variable effects.
+        // Check if the corresponding stack entry is a visible quotation body.
+        const stack_pos = base_pos + concrete_idx;
+        const body = switch (stack[stack_pos]) {
+            .quotation_body => |b| b,
+            else => return null,
+        };
+
+        // Infer the concrete effect of the quotation body.
+        const inferred = inferQuotationEffect(body, resolver) orelse return null;
+
+        // Compute row variable sizes from the difference between
+        // inferred concrete counts and the quotation's declared
+        // concrete (non-row-variable) counts.
+        const declared_concrete_in = qe.concreteInputCount();
+        const declared_concrete_out = qe.concreteOutputCount();
+
+        if (inferred.input_count < declared_concrete_in) return null;
+        if (inferred.output_count < declared_concrete_out) return null;
+
+        const row_in_size: u8 = inferred.input_count - @as(u8, @intCast(declared_concrete_in));
+        const row_out_size: u8 = inferred.output_count - @as(u8, @intCast(declared_concrete_out));
+
+        // Bind row variables from the quotation's input side.
+        for (qe.inputs) |qp| {
+            if (!qp.is_row_variable) continue;
+            if (!addOrCheckBinding(&bindings, &num_bindings, qp.name, row_in_size)) return null;
+        }
+
+        // Bind row variables from the quotation's output side.
+        for (qe.outputs) |qp| {
+            if (!qp.is_row_variable) continue;
+            if (!addOrCheckBinding(&bindings, &num_bindings, qp.name, row_out_size)) return null;
+        }
+    }
+
+    // Compute specialized outer effect using row variable bindings.
+    var specialized_in: u8 = @intCast(concrete_in);
+    for (effect.inputs) |param| {
+        if (!param.is_row_variable) continue;
+        const size = lookupBinding(bindings[0..num_bindings], param.name) orelse return null;
+        specialized_in = std.math.add(u8, specialized_in, size) catch return null;
+    }
+
+    var specialized_out: u8 = @intCast(effect.concreteOutputCount());
+    for (effect.outputs) |param| {
+        if (!param.is_row_variable) continue;
+        const size = lookupBinding(bindings[0..num_bindings], param.name) orelse return null;
+        specialized_out = std.math.add(u8, specialized_out, size) catch return null;
+    }
+
+    return .{
+        .input_count = specialized_in,
+        .output_count = specialized_out,
+    };
+}
+
+/// Add a row variable binding or verify consistency with an existing one.
+/// Returns false if the binding conflicts with a previously recorded size.
+fn addOrCheckBinding(
+    bindings: *[16]RowVarBinding,
+    num_bindings: *usize,
+    name: []const u8,
+    size: u8,
+) bool {
+    for (bindings[0..num_bindings.*]) |b| {
+        if (std.mem.eql(u8, b.name, name)) {
+            return b.size == size;
+        }
+    }
+    if (num_bindings.* < 16) {
+        bindings[num_bindings.*] = .{ .name = name, .size = size };
+        num_bindings.* += 1;
+    }
+    return true;
+}
+
+/// Look up a row variable's bound size.
+fn lookupBinding(bindings: []const RowVarBinding, name: []const u8) ?u8 {
+    for (bindings) |b| {
+        if (std.mem.eql(u8, b.name, name)) return b.size;
+    }
+    return null;
+}
 
 const AotStringLiteral = struct {
     data: []const u8,
@@ -795,25 +1351,253 @@ fn resolveOperandPair(entry_a: StackEntry, entry_b: StackEntry, state: *CompileS
     return IrCodegenError.NotCompilable;
 }
 
+const AotQuotationLiteral = struct {
+    data: []const u8,
+};
+
+/// Serialize a quotation's instruction slice into a portable byte array
+/// suitable for embedding as a C constant. The format is:
+///   [u32 instruction_count]
+///   per instruction:
+///     [u32 line] [u32 column] [u8 op_tag: 0=push_literal, 1=call_word]
+///     push_literal: [u8 value_tag] + payload
+///       0=fixnum: [i64]  1=float: [f64]  2=bool: [u8]
+///       3=string: [u32 len][bytes]  4=symbol: [u32 len][bytes]
+///       5=quotation: [recursive]
+///     call_word: [u32 name_len][bytes]
+fn serializeQuotationInstructions(instructions: []const Instruction, allocator: Allocator) ![]u8 {
+    var buf = std.ArrayListUnmanaged(u8){};
+    errdefer buf.deinit(allocator);
+    try serializeInstructionsInto(&buf, instructions, allocator);
+    return buf.toOwnedSlice(allocator);
+}
+
+fn serializeInstructionsInto(buf: *std.ArrayListUnmanaged(u8), instructions: []const Instruction, allocator: Allocator) !void {
+    const count: u32 = @intCast(instructions.len);
+    try buf.appendSlice(allocator, std.mem.asBytes(&count));
+    for (instructions) |instr| {
+        const line: u32 = @intCast(instr.line);
+        const col: u32 = @intCast(instr.column);
+        try buf.appendSlice(allocator, std.mem.asBytes(&line));
+        try buf.appendSlice(allocator, std.mem.asBytes(&col));
+        switch (instr.op) {
+            .push_literal => |val| {
+                try buf.append(allocator, 0); // op tag: push_literal
+                switch (val) {
+                    .fixnum => |v| {
+                        try buf.append(allocator, 0);
+                        try buf.appendSlice(allocator, std.mem.asBytes(&v));
+                    },
+                    .float => |v| {
+                        try buf.append(allocator, 1);
+                        try buf.appendSlice(allocator, std.mem.asBytes(&v));
+                    },
+                    .boolean => |v| {
+                        try buf.append(allocator, 2);
+                        try buf.append(allocator, @intFromBool(v));
+                    },
+                    .string => |v| {
+                        try buf.append(allocator, 3);
+                        const len: u32 = @intCast(v.len);
+                        try buf.appendSlice(allocator, std.mem.asBytes(&len));
+                        try buf.appendSlice(allocator, v);
+                    },
+                    .symbol => |v| {
+                        try buf.append(allocator, 4);
+                        const len: u32 = @intCast(v.len);
+                        try buf.appendSlice(allocator, std.mem.asBytes(&len));
+                        try buf.appendSlice(allocator, v);
+                    },
+                    .quotation => |q| {
+                        try buf.append(allocator, 5);
+                        try serializeInstructionsInto(buf, q.instructions, allocator);
+                    },
+                    else => return IrCodegenError.NotCompilable,
+                }
+            },
+            .call_word => |name| {
+                try buf.append(allocator, 1); // op tag: call_word
+                const len: u32 = @intCast(name.len);
+                try buf.appendSlice(allocator, std.mem.asBytes(&len));
+                try buf.appendSlice(allocator, name);
+            },
+        }
+    }
+}
+
+fn deserializeQuotationInstructions(data: []const u8, allocator: Allocator) ![]Instruction {
+    var offset: usize = 0;
+    return deserializeInstructionsAt(data, &offset, allocator);
+}
+
+fn deserializeInstructionsAt(data: []const u8, offset: *usize, allocator: Allocator) ![]Instruction {
+    if (offset.* + 4 > data.len) return error.OutOfMemory;
+    const count = std.mem.readInt(u32, data[offset.*..][0..4], .little);
+    offset.* += 4;
+    const instructions = try allocator.alloc(Instruction, count);
+    for (instructions) |*instr| {
+        if (offset.* + 9 > data.len) return error.OutOfMemory; // line(4)+col(4)+op_tag(1)
+        const line = std.mem.readInt(u32, data[offset.*..][0..4], .little);
+        offset.* += 4;
+        const col = std.mem.readInt(u32, data[offset.*..][0..4], .little);
+        offset.* += 4;
+        const op_tag = data[offset.*];
+        offset.* += 1;
+        if (op_tag == 0) {
+            // push_literal
+            if (offset.* >= data.len) return error.OutOfMemory;
+            const val_tag = data[offset.*];
+            offset.* += 1;
+            const val: Value = switch (val_tag) {
+                0 => blk: { // fixnum
+                    if (offset.* + 8 > data.len) return error.OutOfMemory;
+                    const v = std.mem.readInt(i64, data[offset.*..][0..8], .little);
+                    offset.* += 8;
+                    break :blk .{ .fixnum = v };
+                },
+                1 => blk: { // float
+                    if (offset.* + 8 > data.len) return error.OutOfMemory;
+                    const v = @as(f64, @bitCast(std.mem.readInt(u64, data[offset.*..][0..8], .little)));
+                    offset.* += 8;
+                    break :blk .{ .float = v };
+                },
+                2 => blk: { // bool
+                    if (offset.* >= data.len) return error.OutOfMemory;
+                    const v = data[offset.*] != 0;
+                    offset.* += 1;
+                    break :blk .{ .boolean = v };
+                },
+                3 => blk: { // string
+                    if (offset.* + 4 > data.len) return error.OutOfMemory;
+                    const slen = std.mem.readInt(u32, data[offset.*..][0..4], .little);
+                    offset.* += 4;
+                    if (offset.* + slen > data.len) return error.OutOfMemory;
+                    const copy = try allocator.dupe(u8, data[offset.*..][0..slen]);
+                    offset.* += slen;
+                    break :blk .{ .string = copy };
+                },
+                4 => blk: { // symbol
+                    if (offset.* + 4 > data.len) return error.OutOfMemory;
+                    const slen = std.mem.readInt(u32, data[offset.*..][0..4], .little);
+                    offset.* += 4;
+                    if (offset.* + slen > data.len) return error.OutOfMemory;
+                    const copy = try allocator.dupe(u8, data[offset.*..][0..slen]);
+                    offset.* += slen;
+                    break :blk .{ .symbol = copy };
+                },
+                5 => blk: { // quotation
+                    const nested = try deserializeInstructionsAt(data, offset, allocator);
+                    break :blk .{ .quotation = .{ .instructions = nested } };
+                },
+                else => return error.OutOfMemory,
+            };
+            instr.* = .{ .op = .{ .push_literal = val }, .line = line, .column = col };
+        } else if (op_tag == 1) {
+            // call_word
+            if (offset.* + 4 > data.len) return error.OutOfMemory;
+            const nlen = std.mem.readInt(u32, data[offset.*..][0..4], .little);
+            offset.* += 4;
+            if (offset.* + nlen > data.len) return error.OutOfMemory;
+            const name_copy = try allocator.dupe(u8, data[offset.*..][0..nlen]);
+            offset.* += nlen;
+            instr.* = .{ .op = .{ .call_word = name_copy }, .line = line, .column = col };
+        } else {
+            return error.OutOfMemory;
+        }
+    }
+    return instructions;
+}
+
 /// Materialize any quotation_body entries as raw Values on the physical stack.
 /// flushToPhysicalStack skips quotation_body since it's normally consumed by
 /// `if`/`call`, but callback-based ops need them as proper Values for the
 /// interpreter to pop.
-fn materializeQuotations(state: *CompileState, stack: *[64]StackEntry, sp: usize) void {
+///
+/// In AOT mode, quotation bodies are serialized to byte arrays and pushed
+/// via the jitPushQuotation callback, avoiding dangling instruction pointers.
+fn materializeQuotations(state: *CompileState, stack: *[64]StackEntry, sp: usize) IrCodegenError!void {
     const ctx = state.ctx;
     const base_addr = state.base_addr;
     for (0..sp) |qi| {
         switch (stack[qi]) {
             .quotation_body => |body| {
-                const qval = Value{ .quotation = .{ .instructions = body, .code_ptr = null } };
-                const slot_byte_offset = c.ir_const_addr(ctx, qi * ValueLayout.value_size);
-                const dest_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
-                emitPushValue(ctx, &qval, dest_addr);
-                stack[qi] = .{ .raw_at_slot = qi };
+                if (state.aot_mode) {
+                    // Serialize the instruction body and record it for C emission.
+                    const serialized = serializeQuotationInstructions(body, std.heap.page_allocator) catch
+                        return IrCodegenError.NotCompilable;
+
+                    const lit_id = if (state.aot_quotation_literals) |lits| lits.items.len else 0;
+
+                    if (state.aot_quotation_literals) |lits| {
+                        lits.append(std.heap.page_allocator, .{ .data = serialized }) catch
+                            return IrCodegenError.NotCompilable;
+                    }
+
+                    // Emit callback: jitPushQuotation(ctx, data_ptr, data_len, dest_addr)
+                    // Writes the quotation Value directly to the slot address
+                    // rather than pushing to the stack top.
+                    const proto_4arg = c.ir_proto_4(ctx, 0, c.IR_I32, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR);
+                    const push_fn = c.ir_const_func(ctx, c.ir_str(ctx, "onez_push_quotation"), proto_4arg);
+
+                    const ctx_val = if (state.preloaded_ctx_val != c.IR_UNUSED)
+                        state.preloaded_ctx_val
+                    else blk: {
+                        JitContextLayout.ensureInit();
+                        const ctx_off = c.ir_const_addr(ctx, JitContextLayout.ctx_offset);
+                        const ctx_addr2 = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
+                        break :blk c._ir_LOAD(ctx, c.IR_ADDR, ctx_addr2);
+                    };
+
+                    // Reference the quotation data via a named symbol.
+                    var sym_buf: [32]u8 = undefined;
+                    const sym_name = std.fmt.bufPrint(&sym_buf, "onez_quot_{d}", .{lit_id}) catch unreachable;
+                    const sym_ref = c.ir_const_func(ctx, c.ir_strl(ctx, &sym_buf, sym_name.len), 0);
+                    const data_len_const = c.ir_const_addr(ctx, serialized.len);
+
+                    // Compute destination address for this slot.
+                    const slot_byte_offset = c.ir_const_addr(ctx, qi * ValueLayout.value_size);
+                    const dest_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+
+                    const call_result = c._ir_CALL_4(ctx, c.IR_I32, push_fn, ctx_val, sym_ref, data_len_const, dest_addr);
+                    emitCallbackPostCheck(state, call_result, state.error_propagate_status);
+
+                    stack[qi] = .{ .raw_at_slot = qi };
+                } else {
+                    const qval = Value{ .quotation = .{ .instructions = body, .code_ptr = null } };
+                    const slot_byte_offset = c.ir_const_addr(ctx, qi * ValueLayout.value_size);
+                    const dest_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+                    emitPushValue(ctx, &qval, dest_addr);
+                    stack[qi] = .{ .raw_at_slot = qi };
+                }
             },
             else => {},
         }
     }
+}
+
+/// Reload the physical stack pointer and recompute the base address after a
+/// quotation call with unresolved row variables updated sp_ptr. Sets base_idx
+/// to new_sp - 1 so that abstract slot 0 (row_region) maps to the physical
+/// slot just below the new stack top, and abstract slot 1 (the first push
+/// after the reload) maps to the new stack top.
+fn reloadBaseAfterDynamicCall(state: *CompileState) void {
+    const ctx = state.ctx;
+    const new_sp_val = c._ir_LOAD(ctx, c.IR_ADDR, state.sp_ptr);
+    const one_const = c.ir_const_addr(ctx, 1);
+    const adjusted = c.ir_fold2(ctx, c.IR_OPT(c.IR_SUB, c.IR_ADDR), new_sp_val, one_const);
+    const byte_off = c.ir_fold2(ctx, c.IR_OPT(c.IR_MUL, c.IR_ADDR), adjusted, state.value_size_const);
+    const new_base = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.items_ptr, byte_off);
+    state.base_addr = new_base;
+    state.base_idx = adjusted;
+    state.sp_val = new_sp_val;
+}
+
+/// Check whether any stack entry in 0..sp is a row_region.
+fn hasRowRegion(stack: *const [64]StackEntry, sp: usize) bool {
+    for (0..sp) |i| {
+        if (stack[i] == .row_region) return true;
+    }
+    return false;
 }
 
 /// Reset all stack entries from 0..sp to raw_at_slot identity (slot i = i).
@@ -872,6 +1656,7 @@ fn flushToPhysicalStack(state: *CompileState, stack: *[64]StackEntry, sp: usize)
             },
             .quotation_body => {},
             .raw_at_slot => {},
+            .row_region => {},
         }
     }
 
@@ -917,7 +1702,7 @@ fn emitTruthiness(state: *CompileState, entry: StackEntry, base_addr: c.ir_ref) 
             const is_falsy = c.ir_fold2(ctx, c.IR_OPT(c.IR_AND, c.IR_BOOL), is_bool_tag, is_false_payload);
             break :blk c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), is_falsy, false_const);
         },
-        .quotation_body => IrCodegenError.NotCompilable,
+        .quotation_body, .row_region => IrCodegenError.NotCompilable,
     };
 }
 
@@ -1047,6 +1832,14 @@ fn compilePredBodyLoop(
     c.ir_set_op2(ctx, loop_ref, loop_end);
 
     c._ir_IF_FALSE(ctx, if_continue);
+
+    // The safepoint on the IF_TRUE (continue) path updated
+    // state.items_ptr/base_addr to IR refs that don't dominate
+    // this exit path. Re-LOAD to get dominating refs.
+    if (state.refresh_stack_fn != c.IR_UNUSED) {
+        refreshCachedStackPointer(state);
+    }
+
     resetStackToPhysical(stack, sp.*);
 }
 
@@ -1161,7 +1954,7 @@ fn tryEmitInlineTypedValidateAndPromote(
             return false;
         },
         .raw_at_slot => {},
-        .quotation_body => return false,
+        .quotation_body, .row_region => return false,
     }
 
     const expected_tag_const = mapTypeNameToTagConst(state, expected_name) orelse return false;
@@ -1369,6 +2162,7 @@ fn compileInstructions(
                             emitCopySlot(ctx, base_addr, s, sp.*);
                             stack[sp.*] = .{ .raw_at_slot = sp.* };
                         },
+                        .row_region => return IrCodegenError.NotCompilable,
                     }
                     sp.* += 1;
                 } else if (std.mem.eql(u8, name, "drop")) {
@@ -1401,6 +2195,7 @@ fn compileInstructions(
                             emitCopySlot(ctx, base_addr, s, sp.*);
                             stack[sp.*] = .{ .raw_at_slot = sp.* };
                         },
+                        .row_region => return IrCodegenError.NotCompilable,
                     }
                     sp.* += 1;
                 } else if (std.mem.eql(u8, name, "t")) {
@@ -1530,7 +2325,7 @@ fn compileInstructions(
                             // is_truthy = not is_falsy (negate by comparing with false)
                             break :blk c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), is_falsy, false_const);
                         },
-                        .quotation_body => return IrCodegenError.NotCompilable,
+                        .quotation_body, .row_region => return IrCodegenError.NotCompilable,
                     };
 
                     // Save stack state for the false branch
@@ -1538,6 +2333,13 @@ fn compileInstructions(
                     var saved_stack = stack.*;
                     const saved_diverged = state.diverged;
                     const saved_loop_end_set = state.loop_end_set;
+
+                    // Save items_ptr/base_addr before the true branch so the
+                    // false branch can use refs that dominate both paths.
+                    // Callbacks in the true branch may update these to IR refs
+                    // that are only defined on the IF_TRUE path.
+                    const saved_items_ptr = state.items_ptr;
+                    const saved_base_addr = state.base_addr;
 
                     // Emit true branch
                     const if_ref = c._ir_IF(ctx, cond_ref);
@@ -1550,6 +2352,11 @@ fn compileInstructions(
                         flushToPhysicalStack(state, stack, sp.*);
                         end_true = c._ir_END(ctx);
                     }
+
+                    // Restore items_ptr/base_addr before the false branch so
+                    // it uses refs from before the IF that dominate both paths.
+                    state.items_ptr = saved_items_ptr;
+                    state.base_addr = saved_base_addr;
 
                     // Emit false branch
                     c._ir_IF_FALSE(ctx, if_ref);
@@ -1573,6 +2380,12 @@ fn compileInstructions(
                     } else if (false_diverged) {
                         // Only true path continues. Resume from true branch's END.
                         c._ir_BEGIN(ctx, end_true);
+                        // The false branch compilation may have updated
+                        // state.items_ptr/base_addr; re-LOAD so we use refs
+                        // that are live on the true path we're resuming.
+                        if (state.refresh_stack_fn != c.IR_UNUSED) {
+                            refreshCachedStackPointer(state);
+                        }
                         resetStackToPhysical(stack, sp.*);
                         state.diverged = saved_diverged;
                     } else {
@@ -1581,6 +2394,12 @@ fn compileInstructions(
                         const end_false = c._ir_END(ctx);
                         c._ir_MERGE_2(ctx, end_true, end_false);
                         if (sp.* != false_sp) return IrCodegenError.StackShapeMismatch;
+                        // Both branches may have updated state.items_ptr/
+                        // base_addr to branch-local refs. Re-LOAD after
+                        // the merge so subsequent code uses dominating refs.
+                        if (state.refresh_stack_fn != c.IR_UNUSED) {
+                            refreshCachedStackPointer(state);
+                        }
                         resetStackToPhysical(stack, sp.*);
                         state.diverged = saved_diverged;
                         state.loop_end_set = saved_loop_end_set;
@@ -1645,9 +2464,31 @@ fn compileInstructions(
 
                             c._ir_MERGE_2(ctx, end_fallback, end_compiled);
 
-                            state.dynamic_call_emitted = true;
+                            // Both branches called emitCallbackPostCheck which
+                            // updated state.items_ptr/base_addr to branch-local
+                            // IR refs. Re-LOAD after the merge so subsequent
+                            // code uses refs that dominate this point.
+                            if (state.refresh_stack_fn != c.IR_UNUSED) {
+                                refreshCachedStackPointer(state);
+                            }
+
+                            if (state.quotation_slots.findSlot(s)) |info| {
+                                // Concrete effect known: apply it to the abstract stack
+                                // and continue compilation.
+                                if (sp.* < info.input_count) return IrCodegenError.StackUnderflow;
+                                sp.* = sp.* - info.input_count + info.output_count;
+                                resetStackToPhysical(stack, sp.*);
+                            } else {
+                                // Unresolved quotation effect (row variables).
+                                // Reload physical sp and insert row_region so
+                                // subsequent instructions above the region can
+                                // continue compiling.
+                                reloadBaseAfterDynamicCall(state);
+                                sp.* = 1;
+                                stack[0] = .row_region;
+                            }
                         },
-                        .i64_ref, .f64_ref, .bool_ref => return IrCodegenError.NotCompilable,
+                        .i64_ref, .f64_ref, .bool_ref, .row_region => return IrCodegenError.NotCompilable,
                     }
                 } else if (std.mem.eql(u8, name, "times")) {
                     if (sp.* < 2) return IrCodegenError.StackUnderflow;
@@ -1716,6 +2557,13 @@ fn compileInstructions(
 
                     c._ir_MERGE_2(ctx, skip_end, exit_end);
 
+                    // The safepoint on the loop-continue path updated
+                    // state.items_ptr/base_addr to IR refs that don't dominate
+                    // this merge point. Re-LOAD to get dominating refs.
+                    if (state.refresh_stack_fn != c.IR_UNUSED) {
+                        refreshCachedStackPointer(state);
+                    }
+
                     // After loop, reload sp from memory if dynamic calls were made
                     if (state.dynamic_call_emitted) {
                         // sp may have been modified by indirect calls; leave it
@@ -1768,6 +2616,13 @@ fn compileInstructions(
                     c.ir_set_op2(ctx, loop_ref, loop_end);
 
                     c._ir_IF_FALSE(ctx, if_continue);
+
+                    // The safepoint on the IF_TRUE (continue) path updated
+                    // state.items_ptr/base_addr to IR refs that don't dominate
+                    // this exit path. Re-LOAD to get dominating refs.
+                    if (state.refresh_stack_fn != c.IR_UNUSED) {
+                        refreshCachedStackPointer(state);
+                    }
                 } else if (std.mem.eql(u8, name, "while") or std.mem.eql(u8, name, "until")) {
                     if (sp.* < 2) return IrCodegenError.StackUnderflow;
                     sp.* -= 2;
@@ -1827,7 +2682,7 @@ fn compileInstructions(
                 } else if (isErrorHandlingOp(name)) {
                     if (sp.* < 2) return IrCodegenError.StackUnderflow;
 
-                    materializeQuotations(state, stack, sp.*);
+                    try materializeQuotations(state, stack, sp.*);
                     flushToPhysicalStack(state, stack, sp.*);
                     const ctx_val = emitCallbackPreamble(state, sp.*);
 
@@ -1846,7 +2701,7 @@ fn compileInstructions(
                     const required: usize = if (is_get) 1 else 3;
                     if (sp.* < required) return IrCodegenError.StackUnderflow;
 
-                    materializeQuotations(state, stack, sp.*);
+                    try materializeQuotations(state, stack, sp.*);
                     flushToPhysicalStack(state, stack, sp.*);
                     const ctx_val = emitCallbackPreamble(state, sp.*);
 
@@ -1867,7 +2722,7 @@ fn compileInstructions(
                     const effects = iteratorEffects(opcode);
                     if (sp.* < effects.inputs) return IrCodegenError.StackUnderflow;
 
-                    materializeQuotations(state, stack, sp.*);
+                    try materializeQuotations(state, stack, sp.*);
                     flushToPhysicalStack(state, stack, sp.*);
                     const ctx_val = emitCallbackPreamble(state, sp.*);
 
@@ -1979,7 +2834,7 @@ fn compileInstructions(
                     if (resolved.native_fn_ptr != null) {
                         if (sp.* < resolved.input_count) return IrCodegenError.StackUnderflow;
 
-                        materializeQuotations(state, stack, sp.*);
+                        try materializeQuotations(state, stack, sp.*);
                         flushToPhysicalStack(state, stack, sp.*);
                         const ctx_val = emitCallbackPreamble(state, sp.*);
 
@@ -2004,7 +2859,7 @@ fn compileInstructions(
                     if (resolved.native_fn_ptr != null) {
                         if (sp.* < resolved.input_count) return IrCodegenError.StackUnderflow;
 
-                        materializeQuotations(state, stack, sp.*);
+                        try materializeQuotations(state, stack, sp.*);
                         flushToPhysicalStack(state, stack, sp.*);
                         const ctx_val = emitCallbackPreamble(state, sp.*);
 
@@ -2029,7 +2884,7 @@ fn compileInstructions(
                     if (resolved.native_fn_ptr != null) {
                         if (sp.* < resolved.input_count) return IrCodegenError.StackUnderflow;
 
-                        materializeQuotations(state, stack, sp.*);
+                        try materializeQuotations(state, stack, sp.*);
                         flushToPhysicalStack(state, stack, sp.*);
                         const ctx_val = emitCallbackPreamble(state, sp.*);
 
@@ -2049,11 +2904,23 @@ fn compileInstructions(
                     const res = state.resolver orelse return IrCodegenError.NotCompilable;
                     const resolved = res.resolve(name, res.user_data) orelse return IrCodegenError.NotCompilable;
 
+                    // Specialize input/output counts for row-variable effects
+                    // using literal quotation bodies visible on the abstract stack.
+                    // Must happen before materializeQuotations destroys quotation_body entries.
+                    var effective_in = resolved.input_count;
+                    var effective_out = resolved.output_count;
+                    if (resolved.callee_effect) |callee_eff| {
+                        const specialized = resolveRowVariableEffect(callee_eff, stack, sp.*, state.resolver) orelse
+                            return IrCodegenError.NotCompilable;
+                        effective_in = specialized.input_count;
+                        effective_out = specialized.output_count;
+                    }
+
                     if (resolved.native_fn_ptr != null) {
                         // Generic native word callback
-                        if (sp.* < resolved.input_count) return IrCodegenError.StackUnderflow;
+                        if (sp.* < effective_in) return IrCodegenError.StackUnderflow;
 
-                        materializeQuotations(state, stack, sp.*);
+                        try materializeQuotations(state, stack, sp.*);
                         flushToPhysicalStack(state, stack, sp.*);
                         const ctx_val = emitCallbackPreamble(state, sp.*);
 
@@ -2063,14 +2930,14 @@ fn compileInstructions(
 
                         emitNativeWordCall(state, ctx_val, resolved, instr.line);
 
-                        // Adjust abstract stack by declared effect
-                        sp.* = sp.* - resolved.input_count + resolved.output_count;
+                        // Adjust abstract stack by specialized effect
+                        sp.* = sp.* - effective_in + effective_out;
                         resetStackToPhysical(stack, sp.*);
                     } else if (state.aot_mode) {
                         // AOT mode: direct call by name or interpreter fallback
-                        if (sp.* < resolved.input_count) return IrCodegenError.StackUnderflow;
+                        if (sp.* < effective_in) return IrCodegenError.StackUnderflow;
 
-                        materializeQuotations(state, stack, sp.*);
+                        try materializeQuotations(state, stack, sp.*);
                         flushToPhysicalStack(state, stack, sp.*);
                         const ctx_val = emitCallbackPreamble(state, sp.*);
 
@@ -2080,15 +2947,15 @@ fn compileInstructions(
 
                         emitAotWordCall(state, ctx_val, name, resolved, instr.line);
 
-                        sp.* = sp.* - resolved.input_count + resolved.output_count;
+                        sp.* = sp.* - effective_in + effective_out;
                         resetStackToPhysical(stack, sp.*);
                     } else {
                         // Compound word: dispatch table indirect call
                         DispatchLayout.ensureInit();
 
-                        if (sp.* < resolved.input_count) return IrCodegenError.StackUnderflow;
+                        if (sp.* < effective_in) return IrCodegenError.StackUnderflow;
 
-                        materializeQuotations(state, stack, sp.*);
+                        try materializeQuotations(state, stack, sp.*);
                         flushToPhysicalStack(state, stack, sp.*);
                         _ = emitCallbackPreamble(state, sp.*);
 
@@ -2136,8 +3003,16 @@ fn compileInstructions(
 
                         c._ir_MERGE_2(ctx, end_fallback, end_compiled);
 
-                        // Adjust abstract stack based on callee's known stack effect
-                        sp.* = sp.* - resolved.input_count + resolved.output_count;
+                        // Both branches called emitCallbackPostCheck which
+                        // updated state.items_ptr/base_addr to branch-local
+                        // IR refs. Re-LOAD after the merge so subsequent
+                        // code uses refs that dominate this point.
+                        if (state.refresh_stack_fn != c.IR_UNUSED) {
+                            refreshCachedStackPointer(state);
+                        }
+
+                        // Adjust abstract stack based on specialized effect
+                        sp.* = sp.* - effective_in + effective_out;
                         resetStackToPhysical(stack, sp.*);
                     }
                 }
@@ -2188,7 +3063,7 @@ fn mergeEntries(
             },
             else => return IrCodegenError.NotCompilable,
         },
-        .quotation_body => return IrCodegenError.NotCompilable,
+        .quotation_body, .row_region => return IrCodegenError.NotCompilable,
     }
 }
 
@@ -2336,6 +3211,11 @@ fn preScanInstructions(
 /// The compiled function operates directly on the per-task Value stack.
 /// Supports push_literal of any Value variant and call_word of supported
 /// arithmetic ops (arithmetic still requires fixnum operands at runtime).
+///
+/// Runs two internal passes so the prologue capacity check can see the final
+/// peak stack depth as an IR constant. Pass 1 discovers `peak_sp` by emitting
+/// the body into a throwaway IR context; pass 2 emits the prologue check
+/// using that peak and JIT-compiles the result.
 pub fn compileWord(
     instructions: []const Instruction,
     input_count: u8,
@@ -2344,7 +3224,29 @@ pub fn compileWord(
     self_name: ?[]const u8,
     interp_ctx: ?*const Context,
     mutual_group: ?[]const []const u8,
+    stack_effect: ?*const StackEffect,
 ) IrCodegenError!CompiledWord {
+    const discovered = try compileWordPass(instructions, input_count, output_count, resolver, self_name, interp_ctx, mutual_group, stack_effect, null);
+    const second = try compileWordPass(instructions, input_count, output_count, resolver, self_name, interp_ctx, mutual_group, stack_effect, discovered.peak_stack_depth);
+    return second.compiled orelse IrCodegenError.CompilationFailed;
+}
+
+const CompileWordPassResult = struct {
+    compiled: ?CompiledWord,
+    peak_stack_depth: u32,
+};
+
+fn compileWordPass(
+    instructions: []const Instruction,
+    input_count: u8,
+    output_count: u8,
+    resolver: ?WordResolver,
+    self_name: ?[]const u8,
+    interp_ctx: ?*const Context,
+    mutual_group: ?[]const []const u8,
+    stack_effect: ?*const StackEffect,
+    known_peak: ?u32,
+) IrCodegenError!CompileWordPassResult {
     ValueLayout.ensureInit();
 
     if (input_count > 8) return IrCodegenError.NotCompilable;
@@ -2420,6 +3322,17 @@ pub fn compileWord(
     else
         c.IR_UNUSED;
 
+    // jitRefreshStack is emitted unconditionally: any callback in the body
+    // may reallocate ctx.stack, so emitCallbackPostCheck refreshes regardless
+    // of which callbacks the pre-scan flagged.
+    const refresh_stack_fn = c.ir_const_addr(&ctx, @intFromPtr(&jitRefreshStack));
+
+    // jitEnsureStackCapacity grows ctx.stack to cover the word's peak depth
+    // when the capacity reserved by executeCompiled is insufficient. Needed
+    // because compiled-to-compiled recursion bypasses executeCompiled's
+    // capacity check, so each compiled entry re-validates.
+    const ensure_cap_fn = c.ir_const_addr(&ctx, @intFromPtr(&jitEnsureStackCapacity));
+
     const validate_params_fn = if (scan_flags.needs_param_validation)
         c.ir_const_addr(&ctx, @intFromPtr(&jitValidateParamEffects))
     else
@@ -2431,6 +3344,29 @@ pub fn compileWord(
 
     // Load current stack depth
     const sp_val = c._ir_LOAD(&ctx, c.IR_ADDR, sp_ptr);
+
+    // Prologue capacity check: unconditionally call jitEnsureStackCapacity to
+    // grow the stack if sp + peak_stack_depth exceeds the current capacity.
+    // The helper is a fast no-op when capacity already suffices. An
+    // unconditional call avoids the PHI / diamond control flow that can
+    // interact badly with the register allocator. known_peak is null on the
+    // discovery pass and non-null on the emission pass.
+    var items_ptr_after_check = items_ptr;
+    if (known_peak) |peak| {
+        if (peak > 0) {
+            const peak_const = c.ir_const_addr(&ctx, peak);
+            const needed = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), sp_val, peak_const);
+            const ensure_status = c._ir_CALL_2(&ctx, c.IR_I32, ensure_cap_fn, jit_ctx_ptr, needed);
+            const ensure_failed = c.ir_fold2(&ctx, c.IR_OPT(c.IR_NE, c.IR_BOOL), ensure_status, ok_status);
+            const if_oom = c._ir_IF(&ctx, ensure_failed);
+            c._ir_IF_TRUE_cold(&ctx, if_oom);
+            c._ir_RETURN(&ctx, bail_status);
+            c._ir_IF_FALSE(&ctx, if_oom);
+            // Re-LOAD items_ptr after the call. IR treats calls as memory
+            // clobbers, so this LOAD is not CSE'd against the original.
+            items_ptr_after_check = c._ir_LOAD(&ctx, c.IR_ADDR, jit_ctx_ptr);
+        }
+    }
 
     // Check stack has enough values (sp >= input_count)
     if (input_count > 0) {
@@ -2457,7 +3393,7 @@ pub fn compileWord(
     const input_count_const = c.ir_const_addr(&ctx, input_count);
     const base_idx = c.ir_fold2(&ctx, c.IR_OPT(c.IR_SUB, c.IR_ADDR), sp_val, input_count_const);
     const base_byte_offset = c.ir_fold2(&ctx, c.IR_OPT(c.IR_MUL, c.IR_ADDR), base_idx, value_size_const);
-    const base_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), items_ptr, base_byte_offset);
+    const base_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), items_ptr_after_check, base_byte_offset);
 
     // Initialize inputs as raw_at_slot entries. Tag checking and unboxing
     // happen lazily at use sites (e.g., when arithmetic needs a fixnum).
@@ -2480,7 +3416,7 @@ pub fn compileWord(
         .struct_instance_tag_const = struct_instance_tag_const,
         .bail_status = bail_status,
         .ok_status = ok_status,
-        .items_ptr = items_ptr,
+        .items_ptr = items_ptr_after_check,
         .sp_ptr = sp_ptr,
         .capacity_param = capacity_param,
         .sp_val = sp_val,
@@ -2497,10 +3433,13 @@ pub fn compileWord(
         .iterator_fn = iterator_fn,
         .native_call_fn = native_call_fn,
         .interpreted_call_fn = interpreted_call_fn,
+        .refresh_stack_fn = refresh_stack_fn,
         .validate_params_fn = validate_params_fn,
         .interp_ctx = interp_ctx,
         .error_propagate_status = error_propagate_status,
         .peak_sp = @intCast(input_count),
+        .stack_effect = stack_effect,
+        .quotation_slots = buildQuotationSlotMap(stack_effect),
     };
 
     // If this word contains a self-tail-call, wrap the body in a LOOP_BEGIN
@@ -2536,6 +3475,14 @@ pub fn compileWord(
         // The callee updated sp_ptr and the physical stack directly.
         // Just return success.
         c._ir_RETURN(&ctx, ok_status);
+    } else if (hasRowRegion(&stack, sp)) {
+        // Row region present: flush any entries above it to physical memory,
+        // update sp_ptr, and return success.
+        flushToPhysicalStack(&state, &stack, sp);
+        const final_sp_const = c.ir_const_addr(&ctx, sp);
+        const final_sp = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, final_sp_const);
+        c._ir_STORE(&ctx, state.sp_ptr, final_sp);
+        c._ir_RETURN(&ctx, ok_status);
     } else {
         if (sp != output_count) return IrCodegenError.StackShapeMismatch;
 
@@ -2564,7 +3511,7 @@ pub fn compileWord(
                     const dest_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
                     emitBoxPayload(&ctx, dest_addr, tag_offset_const, payload_offset_const, boolean_tag_const, ref);
                 },
-                .quotation_body => return IrCodegenError.NotCompilable,
+                .quotation_body, .row_region => return IrCodegenError.NotCompilable,
                 .raw_at_slot => |s| {
                     if (s != i) {
                         // Check for swap pattern: stack[i] -> s and stack[s] -> i
@@ -2598,13 +3545,22 @@ pub fn compileWord(
         c._ir_RETURN(&ctx, ok_status);
     }
 
+    // Discovery pass: the IR we just built is throwaway. Skip JIT and let
+    // the caller re-run with known_peak to emit the prologue capacity check.
+    if (known_peak == null) {
+        return .{ .compiled = null, .peak_stack_depth = state.peak_sp };
+    }
+
     // JIT compile
     var size: usize = 0;
     const code: ?*anyopaque = c.ir_jit_compile(&ctx, 2, &size);
     if (code) |ptr| {
         return .{
-            .code_ptr = ptr,
-            .jit_buf = .{ .code = ptr, .size = size },
+            .compiled = .{
+                .code_ptr = ptr,
+                .jit_buf = .{ .code = ptr, .size = size },
+                .peak_stack_depth = state.peak_sp,
+            },
             .peak_stack_depth = state.peak_sp,
         };
     }
@@ -2753,6 +3709,12 @@ pub fn emitWordC(
         c._ir_RETURN(&ctx, ok_status);
     } else if (state.dynamic_call_emitted) {
         c._ir_RETURN(&ctx, ok_status);
+    } else if (hasRowRegion(&stack, sp)) {
+        flushToPhysicalStack(&state, &stack, sp);
+        const final_sp_const = c.ir_const_addr(&ctx, sp);
+        const final_sp = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, final_sp_const);
+        c._ir_STORE(&ctx, state.sp_ptr, final_sp);
+        c._ir_RETURN(&ctx, ok_status);
     } else {
         if (sp != output_count) return IrCodegenError.StackShapeMismatch;
         for (0..sp) |i| {
@@ -2772,7 +3734,7 @@ pub fn emitWordC(
                     const dest_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
                     emitBoxPayload(&ctx, dest_addr, tag_offset_const, payload_offset_const, boolean_tag_const, ref);
                 },
-                .quotation_body => return IrCodegenError.NotCompilable,
+                .quotation_body, .row_region => return IrCodegenError.NotCompilable,
                 .raw_at_slot => |s| {
                     if (s != i) {
                         if (s < sp and stack[s] == .raw_at_slot and stack[s].raw_at_slot == i) {
@@ -2814,6 +3776,9 @@ pub fn emitWordC(
 /// Emit a single word as a C function body for AOT compilation. Uses named
 /// extern references (ir_const_func) for callbacks instead of baked addresses.
 /// Does NOT include the #include preamble -- the caller (emitProgramC) adds it.
+///
+/// Runs two internal passes: the first discovers `peak_sp`, the second emits
+/// the prologue capacity check using that peak and produces the final C.
 pub fn emitWordCAot(
     instructions: []const Instruction,
     input_count: u8,
@@ -2823,8 +3788,35 @@ pub fn emitWordCAot(
     self_name: ?[]const u8,
     aot_compiled_names: *const std.StringHashMapUnmanaged(u32),
     string_literals: ?*std.ArrayListUnmanaged(AotStringLiteral),
+    quotation_literals: ?*std.ArrayListUnmanaged(AotQuotationLiteral),
     allocator: Allocator,
+    stack_effect: ?*const StackEffect,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
+    const discovered = try emitWordCAotPass(instructions, input_count, output_count, name, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, allocator, stack_effect, null);
+    if (discovered.body) |b| allocator.free(b);
+    const result = try emitWordCAotPass(instructions, input_count, output_count, name, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, allocator, stack_effect, discovered.peak_stack_depth);
+    return result.body orelse return IrCodegenError.CompilationFailed;
+}
+
+const EmitWordCAotPassResult = struct {
+    body: ?[]u8,
+    peak_stack_depth: u32,
+};
+
+fn emitWordCAotPass(
+    instructions: []const Instruction,
+    input_count: u8,
+    output_count: u8,
+    name: []const u8,
+    resolver: ?WordResolver,
+    self_name: ?[]const u8,
+    aot_compiled_names: *const std.StringHashMapUnmanaged(u32),
+    string_literals: ?*std.ArrayListUnmanaged(AotStringLiteral),
+    quotation_literals: ?*std.ArrayListUnmanaged(AotQuotationLiteral),
+    allocator: Allocator,
+    stack_effect: ?*const StackEffect,
+    known_peak: ?u32,
+) (IrCodegenError || ir_mod.IrError || Allocator.Error)!EmitWordCAotPassResult {
     ValueLayout.ensureInit();
 
     if (input_count > 8) return IrCodegenError.NotCompilable;
@@ -2908,6 +3900,19 @@ pub fn emitWordCAot(
     else
         c.IR_UNUSED;
 
+    // jitRefreshStack is emitted unconditionally: any callback in the body
+    // may reallocate ctx.stack, so emitCallbackPostCheck refreshes regardless
+    // of which callbacks the pre-scan flagged.
+    const refresh_stack_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitRefreshStack"), proto_1arg);
+
+    // jitEnsureStackCapacity is called unconditionally in the AOT prologue to
+    // grow ctx.stack when the capacity reserved by executeCompiled is
+    // insufficient. Unconditional (rather than branching as the JIT path does)
+    // sidesteps the ir_emit_c vreg-0 bug documented at the capacity_param
+    // load above. Cheap: one call per compiled-word entry, no-op when
+    // capacity already suffices.
+    const ensure_cap_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitEnsureStackCapacity"), proto_2arg);
+
     const validate_params_fn = if (scan_flags.needs_param_validation)
         c.ir_const_func(&ctx, c.ir_str(&ctx, "jitValidateParamEffects"), proto_2arg)
     else
@@ -2927,6 +3932,25 @@ pub fn emitWordCAot(
     const ctx_off = c.ir_const_addr(&ctx, JitContextLayout.ctx_offset);
     const ctx_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), jit_ctx_ptr, ctx_off);
     const preloaded_ctx_val = c._ir_LOAD(&ctx, c.IR_ADDR, ctx_addr);
+
+    // Prologue capacity growth (unconditional). known_peak is null on the
+    // discovery pass and non-null on the emission pass.
+    var items_ptr_after_check = items_ptr;
+    if (known_peak) |peak| {
+        if (peak > 0) {
+            const peak_const = c.ir_const_addr(&ctx, peak);
+            const needed = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), sp_val, peak_const);
+            const ensure_status = c._ir_CALL_2(&ctx, c.IR_I32, ensure_cap_fn, jit_ctx_ptr, needed);
+            const ensure_failed = c.ir_fold2(&ctx, c.IR_OPT(c.IR_NE, c.IR_BOOL), ensure_status, ok_status);
+            const if_oom = c._ir_IF(&ctx, ensure_failed);
+            c._ir_IF_TRUE_cold(&ctx, if_oom);
+            c._ir_RETURN(&ctx, bail_status);
+            c._ir_IF_FALSE(&ctx, if_oom);
+            // Re-load items_ptr from the JitContext since ensureStackCapacity
+            // may have grown the backing slice and moved the pointer.
+            items_ptr_after_check = c._ir_LOAD(&ctx, c.IR_ADDR, jit_ctx_ptr);
+        }
+    }
 
     if (input_count > 0) {
         const min_sp = c.ir_const_addr(&ctx, input_count);
@@ -2949,7 +3973,7 @@ pub fn emitWordCAot(
     const input_count_const = c.ir_const_addr(&ctx, input_count);
     const base_idx = c.ir_fold2(&ctx, c.IR_OPT(c.IR_SUB, c.IR_ADDR), sp_val, input_count_const);
     const base_byte_offset = c.ir_fold2(&ctx, c.IR_OPT(c.IR_MUL, c.IR_ADDR), base_idx, value_size_const);
-    const base_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), items_ptr, base_byte_offset);
+    const base_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), items_ptr_after_check, base_byte_offset);
 
     var stack_buf: [64]StackEntry = undefined;
     var sp: usize = 0;
@@ -2970,7 +3994,7 @@ pub fn emitWordCAot(
         .struct_instance_tag_const = struct_instance_tag_const,
         .bail_status = bail_status,
         .ok_status = ok_status,
-        .items_ptr = items_ptr,
+        .items_ptr = items_ptr_after_check,
         .sp_ptr = sp_ptr,
         .capacity_param = capacity_param,
         .sp_val = sp_val,
@@ -2986,6 +4010,7 @@ pub fn emitWordCAot(
         .iterator_fn = iterator_fn,
         .native_call_fn = native_call_fn,
         .interpreted_call_fn = interpreted_call_fn,
+        .refresh_stack_fn = refresh_stack_fn,
         .validate_params_fn = validate_params_fn,
         .error_propagate_status = error_propagate_status,
         .aot_mode = true,
@@ -2995,6 +4020,9 @@ pub fn emitWordCAot(
         .call_quotation_fn = call_quotation_fn,
         .preloaded_ctx_val = preloaded_ctx_val,
         .aot_string_literals = string_literals,
+        .aot_quotation_literals = quotation_literals,
+        .stack_effect = stack_effect,
+        .quotation_slots = buildQuotationSlotMap(stack_effect),
     };
 
     // Self-tail-call detection for AOT
@@ -3015,8 +4043,11 @@ pub fn emitWordCAot(
 
     if (state.diverged) {
         c._ir_RETURN(&ctx, ok_status);
-    } else if (state.dynamic_call_emitted) {
-        c._ir_RETURN(&ctx, ok_status);
+    } else if (state.dynamic_call_emitted or hasRowRegion(&stack_buf, sp)) {
+        // Dynamic quotation calls generate C code that calls through a raw
+        // address (uintptr_t), which is not a valid C function call. Reject
+        // these words so they fall back to the interpreter.
+        return IrCodegenError.NotCompilable;
     } else {
         if (sp != output_count) return IrCodegenError.StackShapeMismatch;
         for (0..sp) |i| {
@@ -3036,7 +4067,7 @@ pub fn emitWordCAot(
                     const dest_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
                     emitBoxPayload(&ctx, dest_addr, tag_offset_const, payload_offset_const, boolean_tag_const, ref);
                 },
-                .quotation_body => return IrCodegenError.NotCompilable,
+                .quotation_body, .row_region => return IrCodegenError.NotCompilable,
                 .raw_at_slot => |s| {
                     if (s != i) {
                         if (s < sp and stack_buf[s] == .raw_at_slot and stack_buf[s].raw_at_slot == i) {
@@ -3063,7 +4094,13 @@ pub fn emitWordCAot(
         c._ir_RETURN(&ctx, ok_status);
     }
 
-    return ir_mod.emitC(&ctx, c_name.ptr, allocator);
+    // Discovery pass: skip C emission, let the caller re-run with the peak.
+    if (known_peak == null) {
+        return .{ .body = null, .peak_stack_depth = state.peak_sp };
+    }
+
+    const body = try ir_mod.emitC(&ctx, c_name.ptr, allocator);
+    return .{ .body = body, .peak_stack_depth = state.peak_sp };
 }
 
 /// Work around ir_emit_c vreg 0 bug: if the emitted C body uses `d_0` but
@@ -3131,12 +4168,16 @@ pub fn emitProgramC(
     try out.appendSlice(allocator, "extern int32_t jitIteratorOp(uintptr_t ctx, uintptr_t opcode);\n");
     try out.appendSlice(allocator, "extern int32_t jitNativeCall(uintptr_t ctx, uintptr_t fn_ptr);\n");
     try out.appendSlice(allocator, "extern int32_t jitInterpretedCall(uintptr_t ctx, uintptr_t word_id, uintptr_t line);\n");
+    try out.appendSlice(allocator, "extern int32_t jitRefreshStack(uintptr_t jit_ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitEnsureStackCapacity(uintptr_t jit_ctx, uintptr_t needed);\n");
     try out.appendSlice(allocator, "extern int32_t jitValidateParamEffects(uintptr_t ctx, uintptr_t effect_ptr);\n");
     try out.appendSlice(allocator, "extern int32_t jitCallQuotation(uintptr_t ctx);\n");
     try out.appendSlice(allocator, "extern int32_t jitPushString(uintptr_t ctx, uintptr_t str_ptr, uintptr_t str_len);\n");
     try out.appendSlice(allocator, "extern int32_t jitPushSymbol(uintptr_t ctx, uintptr_t str_ptr, uintptr_t str_len);\n");
+    try out.appendSlice(allocator, "extern int32_t jitPushQuotation(uintptr_t ctx, uintptr_t data, uintptr_t len, uintptr_t dest);\n");
     try out.appendSlice(allocator, "static int32_t onez_push_string(uintptr_t ctx, const char *str, uintptr_t len) { return jitPushString(ctx, (uintptr_t)str, len); }\n");
     try out.appendSlice(allocator, "static int32_t onez_push_symbol(uintptr_t ctx, const char *str, uintptr_t len) { return jitPushSymbol(ctx, (uintptr_t)str, len); }\n");
+    try out.appendSlice(allocator, "static int32_t onez_push_quotation(uintptr_t ctx, const unsigned char *data, uintptr_t len, uintptr_t dest) { return jitPushQuotation(ctx, (uintptr_t)data, len, dest); }\n");
 
     // Runtime entry point externs
     try out.appendSlice(allocator,
@@ -3164,12 +4205,18 @@ pub fn emitProgramC(
 
         fn resolve(name_ptr: []const u8, user_data: *anyopaque) ?ResolvedWord {
             const self: *const @This() = @ptrCast(@alignCast(user_data));
-            const w = self.map.get(name_ptr) orelse return null;
-            return ResolvedWord{
-                .word_id = w.word_id,
-                .input_count = w.input_count,
-                .output_count = w.output_count,
+            const entry = self.map.getPtr(name_ptr) orelse return null;
+            var result = ResolvedWord{
+                .word_id = entry.word_id,
+                .input_count = entry.input_count,
+                .output_count = entry.output_count,
             };
+            if (entry.stack_effect) |*eff| {
+                if (stack_effect_mod.hasAnyRowVariable(eff.*)) {
+                    result.callee_effect = eff;
+                }
+            }
+            return result;
         }
     };
 
@@ -3187,7 +4234,7 @@ pub fn emitProgramC(
     // Pass 1: trial compile to discover the compilable set.
     var compilable_names: std.StringHashMapUnmanaged(u32) = .{};
     defer compilable_names.deinit(allocator);
-    for (words) |w| {
+    for (words) |*w| {
         if (w.is_native) continue;
         const trial = emitWordCAot(
             w.instructions,
@@ -3198,7 +4245,9 @@ pub fn emitProgramC(
             w.name,
             &compiled_names,
             null,
+            null,
             allocator,
+            if (w.stack_effect != null) &w.stack_effect.? else null,
         ) catch continue;
         allocator.free(trial);
         try compilable_names.put(allocator, w.name, w.word_id);
@@ -3207,6 +4256,10 @@ pub fn emitProgramC(
     // String literal table populated during pass 2.
     var string_literals: std.ArrayListUnmanaged(AotStringLiteral) = .{};
     defer string_literals.deinit(std.heap.page_allocator);
+
+    // Quotation literal table populated during pass 2.
+    var quotation_literals: std.ArrayListUnmanaged(AotQuotationLiteral) = .{};
+    defer quotation_literals.deinit(std.heap.page_allocator);
 
     // Pass 2: compile with only the compilable set.
     var compiled_bodies: std.ArrayListUnmanaged(struct { word_id: u32, body: []u8 }) = .{};
@@ -3218,7 +4271,7 @@ pub fn emitProgramC(
     var actually_compiled: std.AutoHashMapUnmanaged(u32, void) = .{};
     defer actually_compiled.deinit(allocator);
 
-    for (words) |w| {
+    for (words) |*w| {
         if (!compilable_names.contains(w.name)) continue;
         const raw_body = emitWordCAot(
             w.instructions,
@@ -3229,7 +4282,9 @@ pub fn emitProgramC(
             w.name,
             &compilable_names,
             &string_literals,
+            &quotation_literals,
             allocator,
+            if (w.stack_effect != null) &w.stack_effect.? else null,
         ) catch |err| switch (err) {
             error.NotCompilable => continue,
             else => return err,
@@ -3238,6 +4293,27 @@ pub fn emitProgramC(
         if (body.ptr != raw_body.ptr) allocator.free(raw_body);
         try compiled_bodies.append(allocator, .{ .word_id = w.word_id, .body = body });
         try actually_compiled.put(allocator, w.word_id, {});
+    }
+
+    // Collect quotation fallback warnings for all words with stack effects.
+    {
+        var fallbacks: std.ArrayListUnmanaged(QuotationFallbackWarning) = .{};
+        for (words) |w| {
+            if (w.is_native) continue;
+            if (w.stack_effect == null) continue;
+            const slot_map = buildQuotationSlotMap(&w.stack_effect.?);
+            try collectQuotationFallbacks(
+                &w.stack_effect.?,
+                &slot_map,
+                w.name,
+                &fallbacks,
+                allocator,
+            );
+        }
+        if (fallbacks.items.len > 0) {
+            diagnostics.quotation_fallbacks = try allocator.dupe(QuotationFallbackWarning, fallbacks.items);
+        }
+        fallbacks.deinit(allocator);
     }
 
     // Strict codegen: verify all non-prelude input words were compiled.
@@ -3282,6 +4358,25 @@ pub fn emitProgramC(
         try out.appendSlice(allocator, "\";\n");
     }
     if (string_literals.items.len > 0) {
+        try out.appendSlice(allocator, "\n");
+    }
+
+    // 3.6. Quotation literal constants
+    for (quotation_literals.items, 0..) |lit, lit_idx| {
+        var idx_buf: [20]u8 = undefined;
+        const idx_str = std.fmt.bufPrint(&idx_buf, "{d}", .{lit_idx}) catch unreachable;
+        try out.appendSlice(allocator, "static const unsigned char onez_quot_");
+        try out.appendSlice(allocator, idx_str);
+        try out.appendSlice(allocator, "[] = {");
+        for (lit.data, 0..) |byte, bi| {
+            if (bi > 0) try out.appendSlice(allocator, ",");
+            var byte_buf: [4]u8 = undefined;
+            const byte_str = std.fmt.bufPrint(&byte_buf, "{d}", .{byte}) catch unreachable;
+            try out.appendSlice(allocator, byte_str);
+        }
+        try out.appendSlice(allocator, "};\n");
+    }
+    if (quotation_literals.items.len > 0) {
         try out.appendSlice(allocator, "\n");
     }
 
@@ -3513,6 +4608,19 @@ fn emitCallbackPreamble(state: *CompileState, sp: usize) c.ir_ref {
 
 /// Check if a callback returned non-zero and bail with the callback's return
 /// code if so. Used after interpreter callbacks from compiled code.
+///
+/// On the hot-path continue branch, also refreshes state.items_ptr and
+/// state.base_addr from the JitContext via jitRefreshStack. Any callback
+/// that runs Zig interpreter code (jitInterpretedCall, jitCallQuotation,
+/// jitNativeCall, jitRecover, jitCleanup, jitPushString, jitPushSymbol,
+/// jitPushQuotation, jitGet, jitWithParameter, jitIteratorOp,
+/// jitValidateParamEffects, jitSafepoint) may push values onto ctx.stack
+/// and trigger ArrayListUnmanaged.append to reallocate the backing slice.
+/// Without the refresh, subsequent compiled writes through state.items_ptr
+/// (or its derived state.base_addr) land in freed memory. The refresh is
+/// unconditional -- cheaper than auditing every callback for push safety,
+/// and keeps the invariant "items_ptr is live after any callback" trivially
+/// maintained as new callbacks are added.
 fn emitCallbackPostCheck(state: *CompileState, call_result: c.ir_ref, return_status: c.ir_ref) void {
     const ctx = state.ctx;
     const zero_status = c.ir_const_i32(ctx, 0);
@@ -3521,6 +4629,27 @@ fn emitCallbackPostCheck(state: *CompileState, call_result: c.ir_ref, return_sta
     c._ir_IF_TRUE_cold(ctx, if_bail);
     c._ir_RETURN(ctx, return_status);
     c._ir_IF_FALSE(ctx, if_bail);
+
+    // Hot-path continue: refresh cached stack pointer in case the callback
+    // reallocated ctx.stack.items. See refreshCachedStackPointer.
+    if (state.refresh_stack_fn == c.IR_UNUSED) return;
+    _ = c._ir_CALL_1(ctx, c.IR_I32, state.refresh_stack_fn, state.jit_ctx_ptr);
+    refreshCachedStackPointer(state);
+}
+
+/// Re-LOAD items_ptr from the JitContext struct and recompute base_addr,
+/// updating state.items_ptr and state.base_addr so subsequent emissions use
+/// the fresh refs. Call this immediately after any IR call that may have
+/// moved ctx.stack.items (jitRefreshStack or jitEnsureStackCapacity).
+/// IR treats calls as memory-clobbering barriers, so the fresh LOAD will
+/// not be CSE'd across the preceding call.
+fn refreshCachedStackPointer(state: *CompileState) void {
+    const ctx = state.ctx;
+    const fresh_items_ptr = c._ir_LOAD(ctx, c.IR_ADDR, state.jit_ctx_ptr);
+    const base_byte_offset = c.ir_fold2(ctx, c.IR_OPT(c.IR_MUL, c.IR_ADDR), state.base_idx, state.value_size_const);
+    const fresh_base_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), fresh_items_ptr, base_byte_offset);
+    state.items_ptr = fresh_items_ptr;
+    state.base_addr = fresh_base_addr;
 }
 
 /// Emit a safepoint call at the current IR position. Loads the ctx field
@@ -3764,6 +4893,67 @@ export fn jitPushSymbol(ctx_raw: usize, str_ptr: usize, str_len: usize) callconv
     return 0;
 }
 
+/// Materialize a quotation literal at a specific memory address. The serialized
+/// instruction data is at `data_ptr` with length `data_len`. The runtime
+/// deserializes into an Instruction slice and writes the quotation Value to
+/// `dest_ptr`. Unlike jitPushString which appends to the stack, this writes
+/// to an existing slot position used by materializeQuotations.
+export fn jitPushQuotation(ctx_raw: usize, data_ptr: usize, data_len: usize, dest_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const src: [*]const u8 = @ptrFromInt(data_ptr);
+    const alloc = ctx.quotationAllocator();
+    const instructions = deserializeQuotationInstructions(src[0..data_len], alloc) catch {
+        ctx.jit_pending_error = error.OutOfMemory;
+        return 2;
+    };
+    const dest: *Value = @ptrFromInt(dest_raw);
+    dest.* = .{ .quotation = .{ .instructions = instructions } };
+    return 0;
+}
+
+/// Refresh cached stack-buffer pointer and capacity in the JitContext after
+/// a callback that may have caused ctx.stack to reallocate. Compiled code
+/// addresses the stack through JitContext.items_ptr, which becomes stale if
+/// an interpreter callback (e.g. jitInterpretedCall during non-tail
+/// recursion) pushes enough values to force ArrayListUnmanaged.append to
+/// move the backing slice. Subsequent compiled writes through the stale
+/// pointer would scribble into freed memory; this call re-reads the live
+/// ptr+capacity from the Context so emitted code can re-LOAD both fields.
+export fn jitRefreshStack(jit_ctx_raw: usize) callconv(.c) i32 {
+    if (jit_ctx_raw == 0) return 0;
+    const jc: *JitContext = @ptrFromInt(jit_ctx_raw);
+    const ctx_raw: usize = @intFromPtr(jc.ctx);
+    if (ctx_raw == 0 or ctx_raw % @alignOf(Context) != 0) return 0;
+    const ctx: *Context = @ptrCast(@alignCast(jc.ctx));
+    jc.items_ptr = ctx.stack.items.items.ptr;
+    jc.capacity = ctx.stack.items.capacity;
+    return 0;
+}
+
+/// Grow ctx.stack capacity to at least `needed` slots and refresh the
+/// JitContext fields. Called from the compiled prologue when
+/// `sp + peak_stack_depth` exceeds the capacity captured when
+/// `executeCompiled` entered the initial frame. Recursive
+/// compiled-to-compiled calls bypass `executeCompiled`'s capacity
+/// reservation, so each compiled entry must re-check and grow the stack
+/// itself. Returns 0 on success, 1 on OOM.
+export fn jitEnsureStackCapacity(jit_ctx_raw: usize, needed: usize) callconv(.c) i32 {
+    if (jit_ctx_raw == 0) return 1;
+    const jc: *JitContext = @ptrFromInt(jit_ctx_raw);
+    // Fast path: capacity already suffices, so there is nothing to do and
+    // ctx does not need to be dereferenced. This keeps unit tests that pass
+    // a sentinel ctx working.
+    if (needed <= jc.capacity) return 0;
+    const ctx_raw: usize = @intFromPtr(jc.ctx);
+    if (ctx_raw == 0 or ctx_raw % @alignOf(Context) != 0) return 1;
+    const ctx: *Context = @ptrCast(@alignCast(jc.ctx));
+    ctx.stack.items.ensureTotalCapacity(ctx.stack.allocator, needed) catch return 1;
+    jc.items_ptr = ctx.stack.items.items.ptr;
+    jc.capacity = ctx.stack.items.capacity;
+    return 0;
+}
+
 export fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize, line_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
@@ -3976,19 +5166,25 @@ fn callCompiled(func: CompiledFn, inputs: []const i64, result: *i64) i32 {
 }
 
 /// Helper to call a compiled function with raw Value stack for non-fixnum tests.
+/// Uses a large internal buffer so the prologue capacity check never tries to
+/// grow through the sentinel ctx pointer.
 fn callCompiledValues(func: CompiledFn, values: []Value, sp: *usize) i32 {
+    var buf: [64]Value = undefined;
+    @memcpy(buf[0..values.len], values);
     var jit_ctx = JitContext{
-        .items_ptr = values.ptr,
+        .items_ptr = &buf,
         .sp_ptr = sp,
-        .capacity = values.len,
+        .capacity = buf.len,
         .ctx = @ptrFromInt(@as(usize, 1)),
     };
-    return func(&jit_ctx);
+    const status = func(&jit_ctx);
+    @memcpy(values, buf[0..values.len]);
+    return status;
 }
 
 test "compile double: 2 *" {
     const instrs = makeInstructions(.{ @as(i64, 2), "*" });
-    const result = try compileWord(&instrs, 1, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4001,7 +5197,7 @@ test "compile double: 2 *" {
 
 test "compile (a+3)*4" {
     const instrs = makeInstructions(.{ @as(i64, 3), "+", @as(i64, 4), "*" });
-    const result = try compileWord(&instrs, 1, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4012,7 +5208,7 @@ test "compile (a+3)*4" {
 
 test "compile a+b with two inputs" {
     const instrs = makeInstructions(.{"+"});
-    const result = try compileWord(&instrs, 2, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4026,7 +5222,7 @@ test "compiled direct call preserves aliased lower stack values" {
     defer dispatch.deinit();
 
     const callee_instrs = makeInstructions(.{"+"});
-    const callee = try compileWord(&callee_instrs, 2, 1, null, null, null, null);
+    const callee = try compileWord(&callee_instrs, 2, 1, null, null, null, null, null);
     const callee_id = try dispatch.assignId("sum2");
     dispatch.update(callee_id, callee.code_ptr, callee.jit_buf, callee.peak_stack_depth);
 
@@ -4052,7 +5248,7 @@ test "compiled direct call preserves aliased lower stack values" {
     };
 
     const caller_instrs = makeInstructions(.{ @as(i64, 1), "-", "over", "swap", "sum2", "*" });
-    const caller = try compileWord(&caller_instrs, 2, 1, resolver, null, null, null);
+    const caller = try compileWord(&caller_instrs, 2, 1, resolver, null, null, null, null);
     defer caller.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(caller.code_ptr));
@@ -4063,7 +5259,7 @@ test "compiled direct call preserves aliased lower stack values" {
 
 test "overflow bails out" {
     const instrs = makeInstructions(.{ std.math.maxInt(i64), "+" });
-    const result = try compileWord(&instrs, 1, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4075,7 +5271,7 @@ test "overflow bails out" {
 
 test "overflow preserves sp" {
     const instrs = makeInstructions(.{ std.math.maxInt(i64), "+" });
-    const result = try compileWord(&instrs, 1, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4088,7 +5284,7 @@ test "overflow preserves sp" {
 
 test "division by zero bails out" {
     const instrs = makeInstructions(.{"/"});
-    const result = try compileWord(&instrs, 2, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4100,7 +5296,7 @@ test "division by zero bails out" {
 
 test "division minInt/-1 bails out" {
     const instrs = makeInstructions(.{"/"});
-    const result = try compileWord(&instrs, 2, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4110,7 +5306,7 @@ test "division minInt/-1 bails out" {
 
 test "bail on non-fixnum input" {
     const instrs = makeInstructions(.{ @as(i64, 1), "+" });
-    const result = try compileWord(&instrs, 1, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4123,7 +5319,7 @@ test "bail on non-fixnum input" {
 
 test "bail on stack underflow" {
     const instrs = makeInstructions(.{"+"});
-    const result = try compileWord(&instrs, 2, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4138,7 +5334,7 @@ test "compile string literal" {
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = .{ .string = "hello" } }, .line = 1 },
     };
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4155,7 +5351,7 @@ test "compile float literal" {
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = .{ .float = 3.14 } }, .line = 1 },
     };
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4172,7 +5368,7 @@ test "compile boolean literal" {
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = .{ .boolean = true } }, .line = 1 },
     };
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4189,7 +5385,7 @@ test "compile symbol literal" {
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = .{ .symbol = "foo" } }, .line = 1 },
     };
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4206,7 +5402,7 @@ test "compile unit literal" {
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = .unit }, .line = 1 },
     };
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4223,7 +5419,7 @@ test "arithmetic on opaque operand bails at runtime" {
         .{ .op = .{ .push_literal = .{ .string = "hello" } }, .line = 1 },
         .{ .op = .{ .call_word = "+" }, .line = 2 },
     };
-    const result = try compileWord(&instrs, 1, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4237,7 +5433,7 @@ test "arithmetic on opaque operand bails at runtime" {
 
 test "bail on float input to arithmetic" {
     const instrs = makeInstructions(.{ @as(i64, 1), "+" });
-    const result = try compileWord(&instrs, 1, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4250,7 +5446,7 @@ test "bail on float input to arithmetic" {
 
 test "bail on boolean input to arithmetic" {
     const instrs = makeInstructions(.{ @as(i64, 1), "+" });
-    const result = try compileWord(&instrs, 1, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4265,7 +5461,7 @@ test "fixnum literal still works after refactor" {
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = .{ .fixnum = 42 } }, .line = 1 },
     };
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4282,12 +5478,12 @@ test "reject non-compilable: unsupported word" {
     const instrs = [_]Instruction{
         .{ .op = .{ .call_word = "print" }, .line = 1 },
     };
-    try testing.expectError(IrCodegenError.NotCompilable, compileWord(&instrs, 1, 1, null, null, null, null));
+    try testing.expectError(IrCodegenError.NotCompilable, compileWord(&instrs, 1, 1, null, null, null, null, null));
 }
 
 test "compile with output_count 2" {
     const instrs = makeInstructions(.{ @as(i64, 10), @as(i64, 20) });
-    const result = try compileWord(&instrs, 0, 2, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 2, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4302,7 +5498,7 @@ test "compile with output_count 2" {
 
 test "rem with div-by-zero guard" {
     const instrs = makeInstructions(.{"rem"});
-    const result = try compileWord(&instrs, 2, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4316,7 +5512,7 @@ test "rem with div-by-zero guard" {
 
 test "compile dup on fixnum" {
     const instrs = makeInstructions(.{"dup"});
-    const result = try compileWord(&instrs, 1, 2, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 2, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4332,7 +5528,7 @@ test "compile dup on fixnum" {
 
 test "compile drop on fixnum" {
     const instrs = makeInstructions(.{"drop"});
-    const result = try compileWord(&instrs, 2, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4346,7 +5542,7 @@ test "compile drop on fixnum" {
 
 test "compile swap on fixnums" {
     const instrs = makeInstructions(.{"swap"});
-    const result = try compileWord(&instrs, 2, 2, null, null, null, null);
+    const result = try compileWord(&instrs, 2, 2, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4361,7 +5557,7 @@ test "compile swap on fixnums" {
 
 test "compile over on fixnums" {
     const instrs = makeInstructions(.{"over"});
-    const result = try compileWord(&instrs, 2, 3, null, null, null, null);
+    const result = try compileWord(&instrs, 2, 3, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4379,7 +5575,7 @@ test "compile over on fixnums" {
 
 test "compile dup * (square)" {
     const instrs = makeInstructions(.{ "dup", "*" });
-    const result = try compileWord(&instrs, 1, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4392,7 +5588,7 @@ test "compile dup * (square)" {
 
 test "compile swap - (reverse subtract)" {
     const instrs = makeInstructions(.{ "swap", "-" });
-    const result = try compileWord(&instrs, 2, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4403,7 +5599,7 @@ test "compile swap - (reverse subtract)" {
 
 test "compile swap drop (nip)" {
     const instrs = makeInstructions(.{ "swap", "drop" });
-    const result = try compileWord(&instrs, 2, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4417,7 +5613,7 @@ test "compile non-fixnum literal dup" {
         .{ .op = .{ .push_literal = .{ .string = "hello" } }, .line = 1 },
         .{ .op = .{ .call_word = "dup" }, .line = 2 },
     };
-    const result = try compileWord(&instrs, 0, 2, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 2, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4438,7 +5634,7 @@ test "compile non-fixnum literal swap" {
         .{ .op = .{ .push_literal = .{ .string = "bbb" } }, .line = 2 },
         .{ .op = .{ .call_word = "swap" }, .line = 3 },
     };
-    const result = try compileWord(&instrs, 0, 2, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 2, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4455,7 +5651,7 @@ test "compile non-fixnum literal swap" {
 
 test "compile = comparison" {
     const instrs = makeInstructions(.{"="});
-    const result = try compileWord(&instrs, 2, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4481,7 +5677,7 @@ test "compile = comparison" {
 
 test "compile < comparison" {
     const instrs = makeInstructions(.{"<"});
-    const result = try compileWord(&instrs, 2, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4505,7 +5701,7 @@ test "compile < comparison" {
 
 test "compile > comparison" {
     const instrs = makeInstructions(.{">"});
-    const result = try compileWord(&instrs, 2, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4529,7 +5725,7 @@ test "compile > comparison" {
 
 test "compile comparison on non-fixnum bails" {
     const instrs = makeInstructions(.{"="});
-    const result = try compileWord(&instrs, 2, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4552,7 +5748,7 @@ test "compile if with bool condition" {
         .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
         .{ .op = .{ .call_word = "if" }, .line = 4 },
     };
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4577,7 +5773,7 @@ test "compile if with false condition" {
         .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
         .{ .op = .{ .call_word = "if" }, .line = 4 },
     };
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4602,7 +5798,7 @@ test "compile comparison + if" {
         .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
         .{ .op = .{ .call_word = "if" }, .line = 4 },
     };
-    const result = try compileWord(&instrs, 2, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 2, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4641,7 +5837,7 @@ test "compile if with arithmetic in branches" {
         .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
         .{ .op = .{ .call_word = "if" }, .line = 4 },
     };
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4666,7 +5862,7 @@ test "compile if with stack shape mismatch fails" {
         .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
         .{ .op = .{ .call_word = "if" }, .line = 4 },
     };
-    try testing.expectError(IrCodegenError.StackShapeMismatch, compileWord(&instrs, 0, 1, null, null, null, null));
+    try testing.expectError(IrCodegenError.StackShapeMismatch, compileWord(&instrs, 0, 1, null, null, null, null, null));
 }
 
 test "compile if with non-compilable body fails" {
@@ -4682,7 +5878,7 @@ test "compile if with non-compilable body fails" {
         .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
         .{ .op = .{ .call_word = "if" }, .line = 4 },
     };
-    try testing.expectError(IrCodegenError.NotCompilable, compileWord(&instrs, 0, 1, null, null, null, null));
+    try testing.expectError(IrCodegenError.NotCompilable, compileWord(&instrs, 0, 1, null, null, null, null, null));
 }
 
 test "compile float dup" {
@@ -4690,7 +5886,7 @@ test "compile float dup" {
         .{ .op = .{ .push_literal = .{ .float = 2.5 } }, .line = 1 },
         .{ .op = .{ .call_word = "dup" }, .line = 2 },
     };
-    const result = try compileWord(&instrs, 0, 2, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 2, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4710,7 +5906,7 @@ test "compile float swap" {
         .{ .op = .{ .push_literal = .{ .float = 2.0 } }, .line = 2 },
         .{ .op = .{ .call_word = "swap" }, .line = 3 },
     };
-    const result = try compileWord(&instrs, 0, 2, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 2, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4737,7 +5933,7 @@ test "compile float if-else merge" {
         .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
         .{ .op = .{ .call_word = "if" }, .line = 4 },
     };
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4762,7 +5958,7 @@ test "compile float truthiness in if" {
         .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = false_body } } }, .line = 3 },
         .{ .op = .{ .call_word = "if" }, .line = 4 },
     };
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4780,7 +5976,7 @@ test "compile float addition" {
         .{ .op = .{ .push_literal = .{ .float = 2.5 } }, .line = 2 },
         .{ .op = .{ .call_word = "+" }, .line = 3 },
     };
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4798,7 +5994,7 @@ test "compile float subtraction" {
         .{ .op = .{ .push_literal = .{ .float = 2.0 } }, .line = 2 },
         .{ .op = .{ .call_word = "-" }, .line = 3 },
     };
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4816,7 +6012,7 @@ test "compile float multiplication" {
         .{ .op = .{ .push_literal = .{ .float = 3.0 } }, .line = 2 },
         .{ .op = .{ .call_word = "*" }, .line = 3 },
     };
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4834,7 +6030,7 @@ test "compile float division" {
         .{ .op = .{ .push_literal = .{ .float = 2.0 } }, .line = 2 },
         .{ .op = .{ .call_word = "/" }, .line = 3 },
     };
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4852,7 +6048,7 @@ test "compile float comparison =" {
         .{ .op = .{ .push_literal = .{ .float = 1.5 } }, .line = 2 },
         .{ .op = .{ .call_word = "=" }, .line = 3 },
     };
-    const result_eq = try compileWord(&instrs_eq, 0, 1, null, null, null, null);
+    const result_eq = try compileWord(&instrs_eq, 0, 1, null, null, null, null, null);
     defer result_eq.jit_buf.deinit();
 
     const func_eq: CompiledFn = @ptrCast(@alignCast(result_eq.code_ptr));
@@ -4868,7 +6064,7 @@ test "compile float comparison =" {
         .{ .op = .{ .push_literal = .{ .float = 2.5 } }, .line = 2 },
         .{ .op = .{ .call_word = "=" }, .line = 3 },
     };
-    const result_ne = try compileWord(&instrs_ne, 0, 1, null, null, null, null);
+    const result_ne = try compileWord(&instrs_ne, 0, 1, null, null, null, null, null);
     defer result_ne.jit_buf.deinit();
 
     const func_ne: CompiledFn = @ptrCast(@alignCast(result_ne.code_ptr));
@@ -4885,7 +6081,7 @@ test "compile float comparison <" {
         .{ .op = .{ .push_literal = .{ .float = 2.5 } }, .line = 2 },
         .{ .op = .{ .call_word = "<" }, .line = 3 },
     };
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4903,7 +6099,7 @@ test "compile float comparison >" {
         .{ .op = .{ .push_literal = .{ .float = 1.5 } }, .line = 2 },
         .{ .op = .{ .call_word = ">" }, .line = 3 },
     };
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4922,7 +6118,7 @@ test "compile float + raw_at_slot input" {
         .{ .op = .{ .push_literal = .{ .float = 1.5 } }, .line = 1 },
         .{ .op = .{ .call_word = "+" }, .line = 2 },
     };
-    const result = try compileWord(&instrs, 1, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4942,7 +6138,7 @@ test "div with float operand bails" {
         .{ .op = .{ .push_literal = .{ .float = 2.0 } }, .line = 2 },
         .{ .op = .{ .call_word = "div" }, .line = 3 },
     };
-    try testing.expectError(IrCodegenError.NotCompilable, compileWord(&instrs, 0, 1, null, null, null, null));
+    try testing.expectError(IrCodegenError.NotCompilable, compileWord(&instrs, 0, 1, null, null, null, null, null));
 }
 
 test "% with float operand bails" {
@@ -4951,7 +6147,7 @@ test "% with float operand bails" {
         .{ .op = .{ .push_literal = .{ .float = 2.0 } }, .line = 2 },
         .{ .op = .{ .call_word = "%" }, .line = 3 },
     };
-    try testing.expectError(IrCodegenError.NotCompilable, compileWord(&instrs, 0, 1, null, null, null, null));
+    try testing.expectError(IrCodegenError.NotCompilable, compileWord(&instrs, 0, 1, null, null, null, null, null));
 }
 
 test "compile inline virtual-unwrap" {
@@ -4966,7 +6162,7 @@ test "compile inline virtual-unwrap" {
         .{ .op = .{ .call_word = "native.virtual-unwrap" }, .line = 3 },
     };
 
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -4991,7 +6187,7 @@ test "inline virtual-unwrap bails on wrong vtype" {
         .{ .op = .{ .call_word = "native.virtual-unwrap" }, .line = 3 },
     };
 
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -5009,7 +6205,7 @@ test "inline virtual-unwrap bails on non-tagged value" {
         .{ .op = .{ .call_word = "native.virtual-unwrap" }, .line = 2 },
     };
 
-    const result = try compileWord(&instrs, 1, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -5028,7 +6224,7 @@ test "inline virtual-unwrap on input parameter" {
         .{ .op = .{ .call_word = "native.virtual-unwrap" }, .line = 2 },
     };
 
-    const result = try compileWord(&instrs, 1, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -5052,7 +6248,7 @@ test "inline virtual-unwrap then arithmetic" {
         .{ .op = .{ .call_word = "+" }, .line = 4 },
     };
 
-    const result = try compileWord(&instrs, 1, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -5076,7 +6272,7 @@ test "compile inline struct-field-get field 0" {
         .{ .op = .{ .call_word = "native.struct-field-get" }, .line = 4 },
     };
 
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -5100,7 +6296,7 @@ test "compile inline struct-field-get field 1" {
         .{ .op = .{ .call_word = "native.struct-field-get" }, .line = 4 },
     };
 
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -5123,7 +6319,7 @@ test "inline struct-field-get on input parameter" {
         .{ .op = .{ .call_word = "native.struct-field-get" }, .line = 3 },
     };
 
-    const result = try compileWord(&instrs, 1, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -5144,7 +6340,7 @@ test "inline struct-field-get bails on non-struct value" {
         .{ .op = .{ .call_word = "native.struct-field-get" }, .line = 3 },
     };
 
-    const result = try compileWord(&instrs, 1, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -5165,7 +6361,7 @@ test "inline struct-field-get bails on wrong struct type" {
         .{ .op = .{ .call_word = "native.struct-field-get" }, .line = 3 },
     };
 
-    const result = try compileWord(&instrs, 1, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -5186,7 +6382,7 @@ test "compile inline typed-validate-and-promote with fixnum" {
         .{ .op = .{ .call_word = "native.typed-validate-and-promote" }, .line = 3 },
     };
 
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -5210,7 +6406,7 @@ test "compile inline typed-validate-and-promote with float" {
         .{ .op = .{ .call_word = "native.typed-validate-and-promote" }, .line = 3 },
     };
 
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -5233,7 +6429,7 @@ test "inline typed-validate-and-promote bails on type mismatch" {
         .{ .op = .{ .call_word = "native.typed-validate-and-promote" }, .line = 2 },
     };
 
-    const result = try compileWord(&instrs, 1, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -5252,7 +6448,7 @@ test "inline typed-validate-and-promote no-op when no type_params" {
         .{ .op = .{ .call_word = "native.typed-validate-and-promote" }, .line = 3 },
     };
 
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -5275,7 +6471,7 @@ test "inline typed-validate-and-promote on input parameter" {
         .{ .op = .{ .call_word = "native.typed-validate-and-promote" }, .line = 2 },
     };
 
-    const result = try compileWord(&instrs, 1, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -5301,7 +6497,7 @@ test "inline typed-validate-and-promote then arithmetic" {
         .{ .op = .{ .call_word = "+" }, .line = 5 },
     };
 
-    const result = try compileWord(&instrs, 0, 1, null, null, null, null);
+    const result = try compileWord(&instrs, 0, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
@@ -5412,7 +6608,9 @@ test "emitWordCAot emits named callback for safepoint" {
         null,
         &compiled_names,
         null,
+        null,
         testing.allocator,
+        null,
     ) catch |err| {
         // times requires a quotation on stack which we don't have in this
         // minimal test -- NotCompilable is expected. Skip this test case
@@ -5442,7 +6640,9 @@ test "emitWordCAot basic arithmetic" {
         null,
         &compiled_names,
         null,
+        null,
         testing.allocator,
+        null,
     );
     defer testing.allocator.free(source);
 
@@ -5542,4 +6742,787 @@ test "emitProgramC output compiles with cc" {
     try child.spawn();
     const result = try child.wait();
     try testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, result);
+}
+
+// =============================================================================
+// QuotationSlotMap tests
+// =============================================================================
+
+const StackEffectParam = stack_effect_mod.StackEffectParam;
+
+test "QuotationSlotMap add and findSlot" {
+    var map = QuotationSlotMap{};
+    try testing.expectEqual(@as(usize, 0), map.len);
+    try testing.expect(map.findSlot(0) == null);
+
+    map.add(.{ .slot = 1, .input_count = 1, .output_count = 1 });
+    map.add(.{ .slot = 3, .input_count = 2, .output_count = 0 });
+    try testing.expectEqual(@as(usize, 2), map.len);
+
+    const info1 = map.findSlot(1).?;
+    try testing.expectEqual(@as(usize, 1), info1.slot);
+    try testing.expectEqual(@as(u8, 1), info1.input_count);
+    try testing.expectEqual(@as(u8, 1), info1.output_count);
+
+    const info3 = map.findSlot(3).?;
+    try testing.expectEqual(@as(u8, 2), info3.input_count);
+    try testing.expectEqual(@as(u8, 0), info3.output_count);
+
+    try testing.expect(map.findSlot(0) == null);
+    try testing.expect(map.findSlot(2) == null);
+}
+
+test "buildQuotationSlotMap with concrete effect" {
+    // ( seq quot: ( a -- b ) -- seq' )
+    const nested = StackEffect{
+        .inputs = &[_]StackEffectParam{.{ .name = "a" }},
+        .outputs = &[_]StackEffectParam{.{ .name = "b" }},
+    };
+    const effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "seq" },
+            .{ .name = "quot", .quotation_effect = &nested },
+        },
+        .outputs = &[_]StackEffectParam{.{ .name = "seq'" }},
+    };
+
+    const map = buildQuotationSlotMap(&effect);
+    try testing.expectEqual(@as(usize, 1), map.len);
+
+    const info = map.findSlot(1).?;
+    try testing.expectEqual(@as(usize, 1), info.slot);
+    try testing.expectEqual(@as(u8, 1), info.input_count);
+    try testing.expectEqual(@as(u8, 1), info.output_count);
+
+    try testing.expect(map.findSlot(0) == null);
+}
+
+test "buildQuotationSlotMap skips row-variable effects" {
+    // ( ..a quot: ( ..x -- ..y ) -- ..b )
+    const nested = StackEffect{
+        .inputs = &[_]StackEffectParam{.{ .name = "..x", .is_row_variable = true }},
+        .outputs = &[_]StackEffectParam{.{ .name = "..y", .is_row_variable = true }},
+    };
+    const effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "..a", .is_row_variable = true },
+            .{ .name = "quot", .quotation_effect = &nested },
+        },
+        .outputs = &[_]StackEffectParam{.{ .name = "..b", .is_row_variable = true }},
+    };
+
+    const map = buildQuotationSlotMap(&effect);
+    try testing.expectEqual(@as(usize, 0), map.len);
+}
+
+test "buildQuotationSlotMap mixed concrete and row-variable" {
+    // ( ..a pred: ( x -- ? ) transform: ( ..c -- ..d ) -- ..a seq )
+    const concrete_effect = StackEffect{
+        .inputs = &[_]StackEffectParam{.{ .name = "x" }},
+        .outputs = &[_]StackEffectParam{.{ .name = "?" }},
+    };
+    const row_effect = StackEffect{
+        .inputs = &[_]StackEffectParam{.{ .name = "..c", .is_row_variable = true }},
+        .outputs = &[_]StackEffectParam{.{ .name = "..d", .is_row_variable = true }},
+    };
+    const effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "..a", .is_row_variable = true },
+            .{ .name = "pred", .quotation_effect = &concrete_effect },
+            .{ .name = "transform", .quotation_effect = &row_effect },
+        },
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "..a", .is_row_variable = true },
+            .{ .name = "seq" },
+        },
+    };
+
+    const map = buildQuotationSlotMap(&effect);
+    try testing.expectEqual(@as(usize, 1), map.len);
+
+    // pred is concrete slot 0 (first non-row-variable input)
+    const info = map.findSlot(0).?;
+    try testing.expectEqual(@as(u8, 1), info.input_count);
+    try testing.expectEqual(@as(u8, 1), info.output_count);
+
+    // transform has row variables, not mapped
+    try testing.expect(map.findSlot(1) == null);
+}
+
+test "buildQuotationSlotMap with null effect" {
+    const map = buildQuotationSlotMap(null);
+    try testing.expectEqual(@as(usize, 0), map.len);
+}
+
+test "concrete quotation effect continues compilation past call" {
+    // ( x quot: ( x -- y ) -- y y )  body: call dup
+    // Without concrete effect tracking, `dup` after `call` would return NotCompilable.
+    const nested = StackEffect{
+        .inputs = &[_]StackEffectParam{.{ .name = "x" }},
+        .outputs = &[_]StackEffectParam{.{ .name = "y" }},
+    };
+    const effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "x" },
+            .{ .name = "quot", .quotation_effect = &nested },
+        },
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "y" },
+            .{ .name = "y'" },
+        },
+    };
+    const instrs = makeInstructions(.{ "call", "dup" });
+    const result = try compileWord(&instrs, 2, 2, null, null, null, null, &effect);
+    defer result.jit_buf.deinit();
+}
+
+test "call on raw slot without effect returns NotCompilable when dup touches row_region" {
+    // ( x quot -- y y )  body: call dup -- no concrete effect, so call inserts
+    // row_region; dup on the row_region entry returns NotCompilable.
+    const instrs = makeInstructions(.{ "call", "dup" });
+    try testing.expectError(IrCodegenError.NotCompilable, compileWord(&instrs, 2, 2, null, null, null, null, null));
+}
+
+test "concrete quotation effect adjusts sp for multi-output" {
+    // ( x quot: ( x -- a b ) -- a b )  body: call
+    // Effect is (1 in, 2 out), so sp goes from 1 to 2 after call.
+    const nested = StackEffect{
+        .inputs = &[_]StackEffectParam{.{ .name = "x" }},
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "a" },
+            .{ .name = "b" },
+        },
+    };
+    const effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "x" },
+            .{ .name = "quot", .quotation_effect = &nested },
+        },
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "a" },
+            .{ .name = "b" },
+        },
+    };
+    const instrs = makeInstructions(.{"call"});
+    const result = try compileWord(&instrs, 2, 2, null, null, null, null, &effect);
+    defer result.jit_buf.deinit();
+}
+
+test "concrete quotation effect adjusts sp for consuming call" {
+    // ( x y quot: ( a b -- ) -- )  body: call
+    // Effect is (2 in, 0 out), so sp goes from 2 to 0 after call.
+    const nested = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "a" },
+            .{ .name = "b" },
+        },
+        .outputs = &[_]StackEffectParam{},
+    };
+    const effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "x" },
+            .{ .name = "y" },
+            .{ .name = "quot", .quotation_effect = &nested },
+        },
+        .outputs = &[_]StackEffectParam{},
+    };
+    const instrs = makeInstructions(.{"call"});
+    const result = try compileWord(&instrs, 3, 0, null, null, null, null, &effect);
+    defer result.jit_buf.deinit();
+}
+
+// ---------------------------------------------------------------------------
+// inferQuotationEffect tests
+// ---------------------------------------------------------------------------
+
+test "inferQuotationEffect: empty body" {
+    const instrs = makeInstructions(.{});
+    const eff = inferQuotationEffect(&instrs, null);
+    try testing.expect(eff != null);
+    try testing.expectEqual(@as(u8, 0), eff.?.input_count);
+    try testing.expectEqual(@as(u8, 0), eff.?.output_count);
+}
+
+test "inferQuotationEffect: push literal only" {
+    const instrs = makeInstructions(.{@as(i64, 42)});
+    const eff = inferQuotationEffect(&instrs, null);
+    try testing.expect(eff != null);
+    try testing.expectEqual(@as(u8, 0), eff.?.input_count);
+    try testing.expectEqual(@as(u8, 1), eff.?.output_count);
+}
+
+test "inferQuotationEffect: 2 * (double)" {
+    // [ 2 * ] expects one input (multiplied by 2) and produces one output.
+    const instrs = makeInstructions(.{ @as(i64, 2), "*" });
+    const eff = inferQuotationEffect(&instrs, null);
+    try testing.expect(eff != null);
+    try testing.expectEqual(@as(u8, 1), eff.?.input_count);
+    try testing.expectEqual(@as(u8, 1), eff.?.output_count);
+}
+
+test "inferQuotationEffect: dup *" {
+    // [ dup * ] squares the top value: (1 -- 1).
+    const instrs = makeInstructions(.{ "dup", "*" });
+    const eff = inferQuotationEffect(&instrs, null);
+    try testing.expect(eff != null);
+    try testing.expectEqual(@as(u8, 1), eff.?.input_count);
+    try testing.expectEqual(@as(u8, 1), eff.?.output_count);
+}
+
+test "inferQuotationEffect: +" {
+    // [ + ] takes two inputs and produces one: (2 -- 1).
+    const instrs = makeInstructions(.{"+"});
+    const eff = inferQuotationEffect(&instrs, null);
+    try testing.expect(eff != null);
+    try testing.expectEqual(@as(u8, 2), eff.?.input_count);
+    try testing.expectEqual(@as(u8, 1), eff.?.output_count);
+}
+
+test "inferQuotationEffect: drop" {
+    // [ drop ] consumes one: (1 -- 0).
+    const instrs = makeInstructions(.{"drop"});
+    const eff = inferQuotationEffect(&instrs, null);
+    try testing.expect(eff != null);
+    try testing.expectEqual(@as(u8, 1), eff.?.input_count);
+    try testing.expectEqual(@as(u8, 0), eff.?.output_count);
+}
+
+test "inferQuotationEffect: swap" {
+    // [ swap ] rearranges two: (2 -- 2).
+    const instrs = makeInstructions(.{"swap"});
+    const eff = inferQuotationEffect(&instrs, null);
+    try testing.expect(eff != null);
+    try testing.expectEqual(@as(u8, 2), eff.?.input_count);
+    try testing.expectEqual(@as(u8, 2), eff.?.output_count);
+}
+
+test "inferQuotationEffect: over" {
+    // [ over ] copies second: (2 -- 3).
+    const instrs = makeInstructions(.{"over"});
+    const eff = inferQuotationEffect(&instrs, null);
+    try testing.expect(eff != null);
+    try testing.expectEqual(@as(u8, 2), eff.?.input_count);
+    try testing.expectEqual(@as(u8, 3), eff.?.output_count);
+}
+
+test "inferQuotationEffect: t and f literals" {
+    const instrs_t = makeInstructions(.{"t"});
+    const eff_t = inferQuotationEffect(&instrs_t, null);
+    try testing.expect(eff_t != null);
+    try testing.expectEqual(@as(u8, 0), eff_t.?.input_count);
+    try testing.expectEqual(@as(u8, 1), eff_t.?.output_count);
+
+    const instrs_f = makeInstructions(.{"f"});
+    const eff_f = inferQuotationEffect(&instrs_f, null);
+    try testing.expect(eff_f != null);
+    try testing.expectEqual(@as(u8, 0), eff_f.?.input_count);
+    try testing.expectEqual(@as(u8, 1), eff_f.?.output_count);
+}
+
+test "inferQuotationEffect: abs" {
+    // [ abs ] is (1 -- 1).
+    const instrs = makeInstructions(.{"abs"});
+    const eff = inferQuotationEffect(&instrs, null);
+    try testing.expect(eff != null);
+    try testing.expectEqual(@as(u8, 1), eff.?.input_count);
+    try testing.expectEqual(@as(u8, 1), eff.?.output_count);
+}
+
+test "inferQuotationEffect: comparison ops" {
+    const instrs = makeInstructions(.{">"});
+    const eff = inferQuotationEffect(&instrs, null);
+    try testing.expect(eff != null);
+    try testing.expectEqual(@as(u8, 2), eff.?.input_count);
+    try testing.expectEqual(@as(u8, 1), eff.?.output_count);
+}
+
+test "inferQuotationEffect: call on literal quotation" {
+    // [ [ 1 ] call ] pushes 1 onto the stack: (0 -- 1).
+    // The inner quotation [ 1 ] has effect (0 -- 1).
+    const inner = makeInstructions(.{@as(i64, 1)});
+    const inner_val = Value{ .quotation = .{ .instructions = &inner } };
+    const outer = [_]Instruction{
+        .{ .op = .{ .push_literal = inner_val }, .line = 1 },
+        .{ .op = .{ .call_word = "call" }, .line = 2 },
+    };
+    const eff = inferQuotationEffect(&outer, null);
+    try testing.expect(eff != null);
+    try testing.expectEqual(@as(u8, 0), eff.?.input_count);
+    try testing.expectEqual(@as(u8, 1), eff.?.output_count);
+}
+
+test "inferQuotationEffect: call on unknown quotation returns null" {
+    // [ call ] alone: TOS is unknown, so we can't infer.
+    const instrs = makeInstructions(.{"call"});
+    const eff = inferQuotationEffect(&instrs, null);
+    try testing.expect(eff == null);
+}
+
+test "inferQuotationEffect: if with matching branches" {
+    // [ 0 > [ 1 ] [ 0 ] if ] is (1 -- 1):
+    //   consumes one value, pushes a comparison result, then if picks a branch.
+    //   Both branches produce one value from zero inputs.
+    const true_body = makeInstructions(.{@as(i64, 1)});
+    const false_body = makeInstructions(.{@as(i64, 0)});
+    const true_val = Value{ .quotation = .{ .instructions = &true_body } };
+    const false_val = Value{ .quotation = .{ .instructions = &false_body } };
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 0 } }, .line = 1 },
+        .{ .op = .{ .call_word = ">" }, .line = 2 },
+        .{ .op = .{ .push_literal = true_val }, .line = 3 },
+        .{ .op = .{ .push_literal = false_val }, .line = 4 },
+        .{ .op = .{ .call_word = "if" }, .line = 5 },
+    };
+    const eff = inferQuotationEffect(&instrs, null);
+    try testing.expect(eff != null);
+    try testing.expectEqual(@as(u8, 1), eff.?.input_count);
+    try testing.expectEqual(@as(u8, 1), eff.?.output_count);
+}
+
+test "inferQuotationEffect: if with mismatched branches returns null" {
+    // [ [ 1 ] [ 1 2 ] if ] -- branches have different deltas.
+    const true_body = makeInstructions(.{@as(i64, 1)});
+    const false_body = makeInstructions(.{ @as(i64, 1), @as(i64, 2) });
+    const true_val = Value{ .quotation = .{ .instructions = &true_body } };
+    const false_val = Value{ .quotation = .{ .instructions = &false_body } };
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = true_val }, .line = 1 },
+        .{ .op = .{ .push_literal = false_val }, .line = 2 },
+        .{ .op = .{ .call_word = "if" }, .line = 3 },
+    };
+    const eff = inferQuotationEffect(&instrs, null);
+    try testing.expect(eff == null);
+}
+
+test "inferQuotationEffect: unknown word without resolver returns null" {
+    const instrs = makeInstructions(.{"some-unknown-word"});
+    const eff = inferQuotationEffect(&instrs, null);
+    try testing.expect(eff == null);
+}
+
+test "inferQuotationEffect: resolved word via resolver" {
+    // Simulate a word "foo" with effect (1 -- 2) via a test resolver.
+    const TestResolver = struct {
+        fn resolve(name: []const u8, _: *anyopaque) ?ResolvedWord {
+            if (std.mem.eql(u8, name, "foo")) {
+                return .{ .word_id = 0, .input_count = 1, .output_count = 2 };
+            }
+            return null;
+        }
+    };
+    var dummy: u8 = 0;
+    const resolver = WordResolver{
+        .resolve = TestResolver.resolve,
+        .user_data = @ptrCast(&dummy),
+        .dispatch_table_ptr = @ptrFromInt(1),
+    };
+    const instrs = makeInstructions(.{"foo"});
+    const eff = inferQuotationEffect(&instrs, resolver);
+    try testing.expect(eff != null);
+    try testing.expectEqual(@as(u8, 1), eff.?.input_count);
+    try testing.expectEqual(@as(u8, 2), eff.?.output_count);
+}
+
+test "inferQuotationEffect: dup propagates quotation body" {
+    // [ [ 1 ] dup call swap call + ] should be (0 -- 1):
+    // Push quotation, dup it, call first copy (pushes 1), swap, call second (pushes 1), add.
+    const inner = makeInstructions(.{@as(i64, 1)});
+    const inner_val = Value{ .quotation = .{ .instructions = &inner } };
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = inner_val }, .line = 1 },
+        .{ .op = .{ .call_word = "dup" }, .line = 2 },
+        .{ .op = .{ .call_word = "call" }, .line = 3 },
+        .{ .op = .{ .call_word = "swap" }, .line = 4 },
+        .{ .op = .{ .call_word = "call" }, .line = 5 },
+        .{ .op = .{ .call_word = "+" }, .line = 6 },
+    };
+    const eff = inferQuotationEffect(&instrs, null);
+    try testing.expect(eff != null);
+    try testing.expectEqual(@as(u8, 0), eff.?.input_count);
+    try testing.expectEqual(@as(u8, 1), eff.?.output_count);
+}
+
+// ---------------------------------------------------------------------------
+// resolveRowVariableEffect tests
+// ---------------------------------------------------------------------------
+
+test "resolveRowVariableEffect: simple apply with [ 1 + ]" {
+    // my-apply: ( x quot: ( ..a -- ..b ) -- ..b )
+    // Quotation [ 1 + ] has inferred effect (1 -- 1).
+    // ..a = 1 - 0 = 1, ..b = 1 - 0 = 1
+    // Specialized: inputs = x(1) + quot(1) = 2, outputs = ..b(1) = 1
+    const quot_effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "..a", .is_row_variable = true },
+        },
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "..b", .is_row_variable = true },
+        },
+    };
+    const outer = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "x" },
+            .{ .name = "quot", .quotation_effect = &quot_effect },
+        },
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "..b", .is_row_variable = true },
+        },
+    };
+
+    const body = makeInstructions(.{ @as(i64, 1), "+" });
+    var stack: [64]StackEntry = undefined;
+    stack[0] = .{ .raw_at_slot = 0 }; // x
+    stack[1] = .{ .quotation_body = &body }; // quot
+
+    const result = resolveRowVariableEffect(&outer, &stack, 2, null);
+    try testing.expect(result != null);
+    try testing.expectEqual(@as(u8, 2), result.?.input_count);
+    try testing.expectEqual(@as(u8, 1), result.?.output_count);
+}
+
+test "resolveRowVariableEffect: keep with [ 2 * ]" {
+    // keep: ( ..a x quot: ( ..a x -- ..b ) -- ..b x )
+    // Quotation [ 2 * ] has inferred effect (1 -- 1).
+    // quot declared: ( ..a x -- ..b ), concrete_in=1(x), concrete_out=0
+    // ..a = 1 - 1 = 0, ..b = 1 - 0 = 1
+    // Specialized: inputs = ..a(0) + x(1) + quot(1) = 2, outputs = ..b(1) + x(1) = 2
+    const quot_effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "..a", .is_row_variable = true },
+            .{ .name = "x" },
+        },
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "..b", .is_row_variable = true },
+        },
+    };
+    const outer = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "..a", .is_row_variable = true },
+            .{ .name = "x" },
+            .{ .name = "quot", .quotation_effect = &quot_effect },
+        },
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "..b", .is_row_variable = true },
+            .{ .name = "x" },
+        },
+    };
+
+    const body = makeInstructions(.{ @as(i64, 2), "*" });
+    var stack: [64]StackEntry = undefined;
+    stack[0] = .{ .raw_at_slot = 0 }; // x
+    stack[1] = .{ .quotation_body = &body }; // quot
+
+    const result = resolveRowVariableEffect(&outer, &stack, 2, null);
+    try testing.expect(result != null);
+    try testing.expectEqual(@as(u8, 2), result.?.input_count);
+    try testing.expectEqual(@as(u8, 2), result.?.output_count);
+}
+
+test "resolveRowVariableEffect: keep with [ dup ]" {
+    // keep: ( ..a x quot: ( ..a x -- ..b ) -- ..b x )
+    // Quotation [ dup ] has inferred effect (1 -- 2).
+    // ..a = 1 - 1 = 0, ..b = 2 - 0 = 2
+    // Specialized: inputs = 0 + 1 + 1 = 2, outputs = 2 + 1 = 3
+    const quot_effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "..a", .is_row_variable = true },
+            .{ .name = "x" },
+        },
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "..b", .is_row_variable = true },
+        },
+    };
+    const outer = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "..a", .is_row_variable = true },
+            .{ .name = "x" },
+            .{ .name = "quot", .quotation_effect = &quot_effect },
+        },
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "..b", .is_row_variable = true },
+            .{ .name = "x" },
+        },
+    };
+
+    const body = makeInstructions(.{"dup"});
+    var stack: [64]StackEntry = undefined;
+    stack[0] = .{ .raw_at_slot = 0 };
+    stack[1] = .{ .quotation_body = &body };
+
+    const result = resolveRowVariableEffect(&outer, &stack, 2, null);
+    try testing.expect(result != null);
+    try testing.expectEqual(@as(u8, 2), result.?.input_count);
+    try testing.expectEqual(@as(u8, 3), result.?.output_count);
+}
+
+test "resolveRowVariableEffect: raw_at_slot quotation returns null" {
+    const quot_effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "..a", .is_row_variable = true },
+            .{ .name = "x" },
+        },
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "..b", .is_row_variable = true },
+        },
+    };
+    const outer = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "..a", .is_row_variable = true },
+            .{ .name = "x" },
+            .{ .name = "quot", .quotation_effect = &quot_effect },
+        },
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "..b", .is_row_variable = true },
+            .{ .name = "x" },
+        },
+    };
+
+    var stack: [64]StackEntry = undefined;
+    stack[0] = .{ .raw_at_slot = 0 };
+    stack[1] = .{ .raw_at_slot = 1 }; // runtime value, not quotation_body
+
+    const result = resolveRowVariableEffect(&outer, &stack, 2, null);
+    try testing.expect(result == null);
+}
+
+test "resolveRowVariableEffect: unresolvable quotation body returns null" {
+    const quot_effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "..a", .is_row_variable = true },
+        },
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "..b", .is_row_variable = true },
+        },
+    };
+    const outer = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "x" },
+            .{ .name = "quot", .quotation_effect = &quot_effect },
+        },
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "..b", .is_row_variable = true },
+        },
+    };
+
+    const body = makeInstructions(.{"unknown-word"});
+    var stack: [64]StackEntry = undefined;
+    stack[0] = .{ .raw_at_slot = 0 };
+    stack[1] = .{ .quotation_body = &body };
+
+    const result = resolveRowVariableEffect(&outer, &stack, 2, null);
+    try testing.expect(result == null);
+}
+
+test "resolveRowVariableEffect: empty quotation [ ]" {
+    // my-apply: ( x quot: ( ..a -- ..b ) -- ..b )
+    // [ ] inferred (0 -- 0). ..a = 0, ..b = 0
+    // Specialized: inputs = x(1) + quot(1) = 2, outputs = ..b(0) = 0
+    const quot_effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "..a", .is_row_variable = true },
+        },
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "..b", .is_row_variable = true },
+        },
+    };
+    const outer = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "x" },
+            .{ .name = "quot", .quotation_effect = &quot_effect },
+        },
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "..b", .is_row_variable = true },
+        },
+    };
+
+    const body = makeInstructions(.{});
+    var stack: [64]StackEntry = undefined;
+    stack[0] = .{ .raw_at_slot = 0 };
+    stack[1] = .{ .quotation_body = &body };
+
+    const result = resolveRowVariableEffect(&outer, &stack, 2, null);
+    try testing.expect(result != null);
+    try testing.expectEqual(@as(u8, 2), result.?.input_count);
+    try testing.expectEqual(@as(u8, 0), result.?.output_count);
+}
+
+test "resolveRowVariableEffect: concrete quotation effect skipped" {
+    // If the quotation param has a concrete (non-row-variable) effect,
+    // resolveRowVariableEffect skips it. No row vars in outer either.
+    const quot_effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "a" },
+        },
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "b" },
+        },
+    };
+    const outer = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "x" },
+            .{ .name = "quot", .quotation_effect = &quot_effect },
+        },
+        .outputs = &[_]StackEffectParam{
+            .{ .name = "b" },
+        },
+    };
+
+    var stack: [64]StackEntry = undefined;
+    stack[0] = .{ .raw_at_slot = 0 };
+    stack[1] = .{ .raw_at_slot = 1 };
+
+    const result = resolveRowVariableEffect(&outer, &stack, 2, null);
+    try testing.expect(result != null);
+    try testing.expectEqual(@as(u8, 2), result.?.input_count);
+    try testing.expectEqual(@as(u8, 1), result.?.output_count);
+}
+
+// ---------------------------------------------------------------------------
+// Quotation serialization/deserialization tests
+// ---------------------------------------------------------------------------
+
+test "serializeQuotationInstructions: roundtrip fixnum push + call" {
+    const instrs = makeInstructions(.{ @as(i64, 1), "+" });
+    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
+    defer testing.allocator.free(data);
+    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
+    defer {
+        for (decoded) |instr| {
+            switch (instr.op) {
+                .call_word => |n| testing.allocator.free(n),
+                else => {},
+            }
+        }
+        testing.allocator.free(decoded);
+    }
+    try testing.expectEqual(@as(usize, 2), decoded.len);
+    try testing.expect(decoded[0].op == .push_literal);
+    try testing.expectEqual(@as(i64, 1), decoded[0].op.push_literal.fixnum);
+    try testing.expect(decoded[1].op == .call_word);
+    try testing.expectEqualStrings("+", decoded[1].op.call_word);
+}
+
+test "serializeQuotationInstructions: roundtrip string literal" {
+    const str_val = Value{ .string = "hello" };
+    const instrs = [_]Instruction{.{ .op = .{ .push_literal = str_val }, .line = 1 }};
+    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
+    defer testing.allocator.free(data);
+    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
+    defer {
+        for (decoded) |instr| {
+            switch (instr.op) {
+                .push_literal => |v| {
+                    if (v == .string) testing.allocator.free(v.string);
+                },
+                .call_word => |n| testing.allocator.free(n),
+            }
+        }
+        testing.allocator.free(decoded);
+    }
+    try testing.expectEqual(@as(usize, 1), decoded.len);
+    try testing.expect(decoded[0].op.push_literal == .string);
+    try testing.expectEqualStrings("hello", decoded[0].op.push_literal.string);
+}
+
+test "serializeQuotationInstructions: roundtrip empty body" {
+    const instrs: [0]Instruction = .{};
+    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
+    defer testing.allocator.free(data);
+    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
+    defer testing.allocator.free(decoded);
+    try testing.expectEqual(@as(usize, 0), decoded.len);
+}
+
+test "serializeQuotationInstructions: roundtrip bool and float" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .boolean = true } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .float = 3.14 } }, .line = 2 },
+    };
+    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
+    defer testing.allocator.free(data);
+    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
+    defer testing.allocator.free(decoded);
+    try testing.expectEqual(@as(usize, 2), decoded.len);
+    try testing.expectEqual(true, decoded[0].op.push_literal.boolean);
+    try testing.expectEqual(@as(f64, 3.14), decoded[1].op.push_literal.float);
+}
+
+test "serializeQuotationInstructions: preserves line and column" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 42 } }, .line = 5, .column = 10 },
+    };
+    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
+    defer testing.allocator.free(data);
+    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
+    defer testing.allocator.free(decoded);
+    try testing.expectEqual(@as(usize, 5), decoded[0].line);
+    try testing.expectEqual(@as(usize, 10), decoded[0].column);
+}
+
+// ---------------------------------------------------------------------------
+// row_region tests
+// ---------------------------------------------------------------------------
+
+test "hasRowRegion: returns false when no row_region present" {
+    var stack: [64]StackEntry = undefined;
+    stack[0] = .{ .raw_at_slot = 0 };
+    stack[1] = .{ .raw_at_slot = 1 };
+    try testing.expect(!hasRowRegion(&stack, 2));
+    try testing.expect(!hasRowRegion(&stack, 0));
+}
+
+test "hasRowRegion: returns true when row_region present" {
+    var stack: [64]StackEntry = undefined;
+    stack[0] = .row_region;
+    stack[1] = .{ .raw_at_slot = 1 };
+    try testing.expect(hasRowRegion(&stack, 2));
+    try testing.expect(hasRowRegion(&stack, 1));
+}
+
+test "row_region is distinct from other StackEntry variants" {
+    const entry: StackEntry = .row_region;
+    try testing.expect(entry != .raw_at_slot);
+    try testing.expect(entry != .quotation_body);
+    try testing.expect(entry != .i64_ref);
+    try testing.expect(entry != .f64_ref);
+    try testing.expect(entry != .bool_ref);
+}
+
+test "call with no concrete effect inserts row_region and compiles" {
+    // ( x quot -- )  body: call
+    // No stack effect annotation, so quotation_slots is empty. The call
+    // inserts row_region instead of setting dynamic_call_emitted, and the
+    // word compiles successfully via the row_region finalization path.
+    const instrs = makeInstructions(.{"call"});
+    const result = try compileWord(&instrs, 2, 0, null, null, null, null, null);
+    defer result.jit_buf.deinit();
+}
+
+test "push after row_region compiles successfully" {
+    // ( x quot -- )  body: call 42
+    // After call inserts row_region, the push_literal for 42 succeeds
+    // because it operates above the opaque region.
+    const instrs = makeInstructions(.{ "call", @as(i64, 42) });
+    const result = try compileWord(&instrs, 2, 0, null, null, null, null, null);
+    defer result.jit_buf.deinit();
+}
+
+test "row_region with row-variable quotation effect compiles" {
+    // ( ..a quot: ( ..x -- ..y ) -- )  body: call
+    // Row-variable effect means buildQuotationSlotMap produces no entry;
+    // call inserts row_region and the word compiles.
+    const nested = StackEffect{
+        .inputs = &[_]StackEffectParam{.{ .name = "..x", .is_row_variable = true }},
+        .outputs = &[_]StackEffectParam{.{ .name = "..y", .is_row_variable = true }},
+    };
+    const effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "..a", .is_row_variable = true },
+            .{ .name = "quot", .quotation_effect = &nested },
+        },
+        .outputs = &[_]StackEffectParam{.{ .name = "..b", .is_row_variable = true }},
+    };
+    const instrs = makeInstructions(.{"call"});
+    const result = try compileWord(&instrs, 1, 0, null, null, null, null, &effect);
+    defer result.jit_buf.deinit();
 }
