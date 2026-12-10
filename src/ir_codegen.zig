@@ -8,6 +8,7 @@ const VirtualType = value_mod.VirtualType;
 const StructInstance = value_mod.StructInstance;
 const StructType = value_mod.StructType;
 const TypeValue = value_mod.TypeValue;
+const HashTable = value_mod.HashTable;
 
 const ir_mod = @import("ffi/ir.zig");
 const JitBuffer = ir_mod.JitBuffer;
@@ -18,6 +19,7 @@ const JitDispatchTable = jit_dispatch_mod.JitDispatchTable;
 const JitEntry = jit_dispatch_mod.JitEntry;
 
 const Context = @import("context.zig").Context;
+const bail_stats_mod = @import("bail_stats.zig");
 const stack_effect_mod = @import("stack_effect.zig");
 const StackEffect = stack_effect_mod.StackEffect;
 const signal = @import("signal.zig");
@@ -41,6 +43,7 @@ pub const IrCodegenError = error{
     StackShapeMismatch,
     UncompiledWords,
     UncompiledQuotations,
+    OutOfMemory,
 };
 
 /// Categorizes why a word returned NotCompilable.
@@ -57,6 +60,10 @@ pub const NotCompilableReason = enum {
     nested_loop_conflict,
     pre_scan_failure,
     post_compile_reject,
+    abstract_stack_underflow,
+    effect_inference_overflow,
+    row_binding_overflow,
+    quotation_slot_overflow,
 
     pub fn code(self: NotCompilableReason) []const u8 {
         return switch (self) {
@@ -72,6 +79,10 @@ pub const NotCompilableReason = enum {
             .nested_loop_conflict => "NC.10",
             .pre_scan_failure => "NC.11",
             .post_compile_reject => "NC.12",
+            .abstract_stack_underflow => "NC.13",
+            .effect_inference_overflow => "NC.14",
+            .row_binding_overflow => "NC.15",
+            .quotation_slot_overflow => "NC.16",
         };
     }
 
@@ -83,12 +94,16 @@ pub const NotCompilableReason = enum {
             .non_serializable_literal => "word pushes a value that cannot be embedded in an AOT binary",
             .post_dynamic_call => "calls a quotation whose stack effect is unknown",
             .unresolvable_word => "calls a word that is not available in the AOT compilation set",
-            .too_many_inputs => "takes more than 8 input parameters",
+            .too_many_inputs => std.fmt.comptimePrint("takes more than {d} input parameters", .{max_abstract_stack_depth}),
             .quotation_reification => "a quotation in abstract form must become a concrete runtime value",
             .merge_type_mismatch => "if/else branches produce different value types",
             .nested_loop_conflict => "contains two self-recursive tail calls",
             .pre_scan_failure => "instruction pre-scan rejected the word before compilation started",
             .post_compile_reject => "compilation produced unresolved dynamic calls or abstract stack entries",
+            .abstract_stack_underflow => "word body underflows the abstract stack (row-variable effects)",
+            .effect_inference_overflow => std.fmt.comptimePrint("quotation effect inference exceeded mini-stack capacity ({d})", .{max_mini_stack_depth}),
+            .row_binding_overflow => std.fmt.comptimePrint("row variable specialization exceeded binding capacity ({d})", .{max_row_var_bindings}),
+            .quotation_slot_overflow => std.fmt.comptimePrint("word has more quotation parameters with concrete effects than the compiler can track ({d})", .{max_quotation_slots}),
         };
     }
 
@@ -100,12 +115,16 @@ pub const NotCompilableReason = enum {
             .non_serializable_literal => "blocked until AOT literals can be serialized",
             .post_dynamic_call => "annotate the quotation parameter with a concrete stack effect",
             .unresolvable_word => "blocked until the AOT resolver includes this word",
-            .too_many_inputs => "reduce input parameters to 8 or fewer",
+            .too_many_inputs => std.fmt.comptimePrint("reduce input parameters to {d} or fewer", .{max_abstract_stack_depth}),
             .quotation_reification => "blocked until quotation bodies can be compiled",
             .merge_type_mismatch => "blocked until polymorphic branch merging is implemented",
             .nested_loop_conflict => "split into two words so each has one recursive call",
             .pre_scan_failure => null,
             .post_compile_reject => null,
+            .abstract_stack_underflow => "blocked until row-variable stack regions can be modeled",
+            .effect_inference_overflow => "simplify the quotation body to use fewer intermediate values",
+            .row_binding_overflow => "reduce the number of distinct row variable bindings at this call site",
+            .quotation_slot_overflow => "simplify the word to use fewer quotation parameters",
         };
     }
 };
@@ -180,6 +199,10 @@ pub const AotWordDesc = struct {
     /// Full stack effect declaration for this word. Used by the compiler
     /// to track stack shapes through quotation calls.
     stack_effect: ?StackEffect = null,
+    /// When true, the word never returns to its caller (has the
+    /// never-returns marker). The compiler emits terminal control flow
+    /// instead of continuing in the current block after the call.
+    never_returns: bool = false,
 };
 
 const supported_binary_ops = [_][]const u8{ "+", "-", "*", "/", "div", "rem", "%" };
@@ -201,6 +224,7 @@ fn isSupportedOp(name: []const u8) bool {
     //              as primitives instead of going through dynamic dispatch
     if (std.mem.eql(u8, name, "if")) return true;
     if (std.mem.eql(u8, name, "call")) return true;
+    if (std.mem.eql(u8, name, "choose")) return true;
     if (std.mem.eql(u8, name, "t") or std.mem.eql(u8, name, "f")) return true;
 
     if (isLoopOp(name)) return true;
@@ -213,8 +237,22 @@ fn isSupportedOp(name: []const u8) bool {
     if (std.mem.eql(u8, name, "native.virtual-unwrap")) return true;
     if (std.mem.eql(u8, name, "native.struct-field-get")) return true;
     if (std.mem.eql(u8, name, "native.typed-validate-and-promote")) return true;
+    if (std.mem.eql(u8, name, "native.make-struct-instance")) return true;
+    if (std.mem.eql(u8, name, "native.struct-instance-destructure")) return true;
+    if (std.mem.eql(u8, name, "native.struct-instance-to-hash")) return true;
+    if (std.mem.eql(u8, name, "native.struct-type-predicate")) return true;
+    if (std.mem.eql(u8, name, "native.hash-to-struct")) return true;
 
     return false;
+}
+
+/// Struct native ops that need jitInterpretedCall at runtime.
+fn isStructNativeOp(name: []const u8) bool {
+    return std.mem.eql(u8, name, "native.make-struct-instance") or
+        std.mem.eql(u8, name, "native.struct-instance-destructure") or
+        std.mem.eql(u8, name, "native.struct-instance-to-hash") or
+        std.mem.eql(u8, name, "native.struct-type-predicate") or
+        std.mem.eql(u8, name, "native.hash-to-struct");
 }
 
 fn isBinaryOp(name: []const u8) bool {
@@ -229,6 +267,17 @@ fn isComparisonOp(name: []const u8) bool {
         if (std.mem.eql(u8, name, op)) return true;
     }
     return false;
+}
+
+/// Map a binary op name to a PolyArithOp for polymorphic fixnum/float handling.
+/// Returns null for integer-only ops (div, rem) that have no float path.
+fn polyArithOpFromName(name: []const u8) ?PolyArithOp {
+    if (std.mem.eql(u8, name, "+")) return .add;
+    if (std.mem.eql(u8, name, "-")) return .sub;
+    if (std.mem.eql(u8, name, "*")) return .mul;
+    if (std.mem.eql(u8, name, "/")) return .div;
+    if (std.mem.eql(u8, name, "%")) return .mod;
+    return null;
 }
 
 const supported_stack_ops = [_][]const u8{ "dup", "drop", "swap", "over" };
@@ -478,6 +527,10 @@ pub const ResolvedWord = struct {
     /// The caller must specialize the effect at the call site using
     /// resolveRowVariableEffect() before using input_count/output_count.
     callee_effect: ?*const StackEffect = null,
+    /// When true, the word never returns to its caller (e.g., throw, rethrow).
+    /// The compiler emits a terminal return after the call instead of
+    /// continuing control flow in the current block.
+    never_returns: bool = false,
 };
 
 /// Callback interface for resolving word names to dispatch table IDs.
@@ -569,6 +622,42 @@ fn emitTagCheck(
     c._ir_IF_FALSE(ctx, if_mismatch);
 }
 
+/// Call an error-reporting callback and return error_propagate_status.
+/// Replaces the bail_status return pattern: instead of returning status 1
+/// (bail) and relying on the caller to retry, this sets jit_pending_error
+/// via the callback and returns status 2 (error_propagate).
+fn emitErrorReturn(state: *CompileState, error_fn: c.ir_ref) void {
+    const ctx = state.ctx;
+    const ctx_val = if (state.preloaded_ctx_val != c.IR_UNUSED)
+        state.preloaded_ctx_val
+    else blk: {
+        JitContextLayout.ensureInit();
+        const ctx_off = c.ir_const_addr(ctx, JitContextLayout.ctx_offset);
+        const ctx_addr2 = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
+        break :blk c._ir_LOAD(ctx, c.IR_ADDR, ctx_addr2);
+    };
+    const call_result = c._ir_CALL_1(ctx, c.IR_I32, error_fn, ctx_val);
+    c._ir_RETURN(ctx, call_result);
+}
+
+/// Check the tag of a Value at elem_addr; on mismatch, call an error
+/// callback and return error_propagate_status instead of bailing.
+fn emitTagCheckOrError(
+    state: *CompileState,
+    elem_addr: c.ir_ref,
+    expected_tag: c.ir_ref,
+    error_fn: c.ir_ref,
+) void {
+    const ctx = state.ctx;
+    const tag_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, state.tag_offset_const);
+    const tag_val = c._ir_LOAD(ctx, ValueLayout.ir_tag_type, tag_addr);
+    const tag_mismatch = c.ir_fold2(ctx, c.IR_OPT(c.IR_NE, c.IR_BOOL), tag_val, expected_tag);
+    const if_mismatch = c._ir_IF(ctx, tag_mismatch);
+    c._ir_IF_TRUE_cold(ctx, if_mismatch);
+    emitErrorReturn(state, error_fn);
+    c._ir_IF_FALSE(ctx, if_mismatch);
+}
+
 /// Load an i64 payload from a Value at elem_addr.
 fn emitUnboxI64(ctx: *c.ir_ctx, elem_addr: c.ir_ref, payload_offset_const: c.ir_ref) c.ir_ref {
     const payload_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, payload_offset_const);
@@ -629,6 +718,366 @@ fn emitBoxPayload(
     emitBoxTag(ctx, dest_addr, tag_offset_const, tag_const);
     const payload_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), dest_addr, payload_offset_const);
     c._ir_STORE(ctx, payload_addr, val);
+}
+
+/// Result of numeric tag validation: the loaded tag and per-type booleans.
+const NumericValidation = struct {
+    is_fixnum: c.ir_ref,
+    elem_addr: c.ir_ref,
+};
+
+/// Result of non-bailing numeric tag check: includes is_numeric for branching.
+const NumericTagCheck = struct {
+    is_fixnum: c.ir_ref,
+    is_numeric: c.ir_ref,
+    elem_addr: c.ir_ref,
+};
+
+/// Load a value's tag and check whether it is fixnum or float. Does NOT bail;
+/// the caller is responsible for branching on is_numeric.
+fn emitNumericTagCheckNoBail(
+    ctx: *c.ir_ctx,
+    slot: usize,
+    base_addr: c.ir_ref,
+    tag_offset_const: c.ir_ref,
+    fixnum_tag_const: c.ir_ref,
+    float_tag_const: c.ir_ref,
+) NumericTagCheck {
+    const slot_byte_offset = c.ir_const_addr(ctx, slot * ValueLayout.value_size);
+    const elem_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+    const tag_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, tag_offset_const);
+    const tag_val = c._ir_LOAD(ctx, ValueLayout.ir_tag_type, tag_addr);
+
+    const is_fixnum = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), tag_val, fixnum_tag_const);
+    const is_float = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), tag_val, float_tag_const);
+    const is_numeric = c.ir_fold2(ctx, c.IR_OPT(c.IR_OR, c.IR_BOOL), is_fixnum, is_float);
+
+    return .{ .is_fixnum = is_fixnum, .is_numeric = is_numeric, .elem_addr = elem_addr };
+}
+
+/// Load a value's tag and validate it is fixnum or float. Bail if neither.
+/// Returns the is_fixnum boolean (true = fixnum, false = float after validation).
+fn emitNumericTagValidation(
+    ctx: *c.ir_ctx,
+    slot: usize,
+    base_addr: c.ir_ref,
+    tag_offset_const: c.ir_ref,
+    fixnum_tag_const: c.ir_ref,
+    float_tag_const: c.ir_ref,
+    bail_status: c.ir_ref,
+) NumericValidation {
+    const check = emitNumericTagCheckNoBail(ctx, slot, base_addr, tag_offset_const, fixnum_tag_const, float_tag_const);
+
+    const if_not_numeric = c._ir_IF(ctx, check.is_numeric);
+    c._ir_IF_FALSE_cold(ctx, if_not_numeric);
+    c._ir_RETURN(ctx, bail_status);
+    c._ir_IF_TRUE(ctx, if_not_numeric);
+
+    return .{ .is_fixnum = check.is_fixnum, .elem_addr = check.elem_addr };
+}
+
+/// Given an operand address and its is_fixnum boolean, emit a conditional
+/// f64 load: if fixnum, load i64 and convert via INT2FP; if float, load f64
+/// directly. Returns the f64 IR ref via IF/MERGE/PHI.
+fn emitConditionalF64Load(
+    ctx: *c.ir_ctx,
+    elem_addr: c.ir_ref,
+    is_fixnum: c.ir_ref,
+    payload_offset_const: c.ir_ref,
+) c.ir_ref {
+    const payload_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, payload_offset_const);
+
+    const if_fixnum = c._ir_IF(ctx, is_fixnum);
+
+    // Fixnum path: load i64, convert to f64
+    c._ir_IF_TRUE(ctx, if_fixnum);
+    const raw_i64 = c._ir_LOAD(ctx, c.IR_I64, payload_addr);
+    const conv_f64 = c.ir_fold1(ctx, c.IR_OPT(c.IR_INT2FP, c.IR_DOUBLE), raw_i64);
+    const end_conv = c._ir_END(ctx);
+
+    // Float path: load f64 directly
+    c._ir_IF_FALSE(ctx, if_fixnum);
+    const raw_f64 = c._ir_LOAD(ctx, c.IR_DOUBLE, payload_addr);
+    const end_raw = c._ir_END(ctx);
+
+    c._ir_MERGE_2(ctx, end_conv, end_raw);
+    return c._ir_PHI_2(ctx, c.IR_DOUBLE, conv_f64, raw_f64);
+}
+
+/// Polymorphic arithmetic operation identifier.
+const PolyArithOp = enum {
+    add,
+    sub,
+    mul,
+    div,
+    mod,
+};
+
+/// Emit a per-operation fallback that calls the polymorphic native for a single arithmetic operation.
+/// The operands are already in physical memory at slot_a and slot_b.
+/// The native pops both and pushes one result, leaving it at slot_a (dest_slot).
+///
+/// If the resolver is unavailable or cannot resolve the operation, emits a bail return instead..
+fn emitPerOperationFallback(
+    state: *CompileState,
+    op_name: []const u8,
+    slot_a: usize,
+    slot_b: usize,
+    line: usize,
+) void {
+    const ctx = state.ctx;
+
+    // Without a resolver, report a type error.
+    const res = state.resolver orelse {
+        if (state.type_mismatch_error_fn != c.IR_UNUSED) {
+            emitErrorReturn(state, state.type_mismatch_error_fn);
+        } else {
+            c._ir_RETURN(ctx, state.bail_status);
+        }
+        return;
+    };
+    const resolved = res.resolve(op_name, res.user_data) orelse {
+        if (state.type_mismatch_error_fn != c.IR_UNUSED) {
+            emitErrorReturn(state, state.type_mismatch_error_fn);
+        } else {
+            c._ir_RETURN(ctx, state.bail_status);
+        }
+        return;
+    };
+
+    // Store physical SP so the native sees both operands.
+    // SP must point past slot_b (= slot_a + 1), i.e., slot_b + 1 elements.
+    const sp_for_call = c.ir_const_addr(ctx, slot_b + 1);
+    const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, sp_for_call);
+    c._ir_STORE(ctx, state.sp_ptr, new_sp);
+
+    // Load the interpreter Context pointer.
+    const ctx_val = if (state.preloaded_ctx_val != c.IR_UNUSED)
+        state.preloaded_ctx_val
+    else blk: {
+        JitContextLayout.ensureInit();
+        const ctx_off = c.ir_const_addr(ctx, JitContextLayout.ctx_offset);
+        const ctx_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
+        break :blk c._ir_LOAD(ctx, c.IR_ADDR, ctx_addr);
+    };
+
+    // Call the polymorphic native: use jitNativeCall when a function pointer
+    // is available (JIT mode), jitInterpretedCall with word_id otherwise (AOT).
+    if (resolved.native_fn_ptr) |fn_ptr| {
+        const fn_ptr_const = c.ir_const_addr(ctx, fn_ptr);
+        const call_result = c._ir_CALL_2(ctx, c.IR_I32, state.native_call_fn, ctx_val, fn_ptr_const);
+        emitCallbackPostCheck(state, call_result, call_result, null, .{ .named = .{ .name = op_name, .line = line } });
+    } else {
+        const word_id_const = c.ir_const_addr(ctx, resolved.word_id);
+        const line_const = c.ir_const_addr(ctx, line);
+        const call_result = c._ir_CALL_3(ctx, c.IR_I32, state.interpreted_call_fn, ctx_val, word_id_const, line_const);
+        emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
+    }
+
+    // After the native returns, SP = base_idx + slot_a + 1 and the result
+    // is at physical slot slot_a. The caller sets the abstract stack entry
+    // to raw_at_slot(dest_slot).
+    _ = slot_a;
+}
+
+/// Emit polymorphic binary arithmetic that handles both fixnum and float
+/// operands at runtime via tag-check branching. Non-numeric operands fall
+/// back to the polymorphic native via jitInterpretedCall for just that
+/// operation, then continue compiled execution. The result is written as a
+/// boxed Value at dest_slot.
+fn emitPolymorphicBinaryArith(
+    state: *CompileState,
+    slot_a: usize,
+    slot_b: usize,
+    dest_slot: usize,
+    op: PolyArithOp,
+    line: usize,
+) void {
+    const ctx = state.ctx;
+
+    // Check both operands for numeric tags (no bail on mismatch).
+    const va = emitNumericTagCheckNoBail(
+        ctx,
+        slot_a,
+        state.base_addr,
+        state.tag_offset_const,
+        state.fixnum_tag_const,
+        state.float_tag_const,
+    );
+    const vb = emitNumericTagCheckNoBail(
+        ctx,
+        slot_b,
+        state.base_addr,
+        state.tag_offset_const,
+        state.fixnum_tag_const,
+        state.float_tag_const,
+    );
+
+    // Branch: both operands numeric (fixnum or float)?
+    const both_numeric = c.ir_fold2(ctx, c.IR_OPT(c.IR_AND, c.IR_BOOL), va.is_numeric, vb.is_numeric);
+    const if_numeric = c._ir_IF(ctx, both_numeric);
+
+    // Collect fixnum error-path ends (overflow, div-by-zero, minInt/-1).
+    // These merge with the non-numeric fallback instead of bailing.
+    var fixnum_error_ends: [2]c.ir_ref = .{ c.IR_UNUSED, c.IR_UNUSED };
+    var fixnum_error_count: usize = 0;
+
+    // === Numeric path (hottt) ===
+    c._ir_IF_TRUE(ctx, if_numeric);
+    {
+        // Destination address
+        const dest_byte_offset = c.ir_const_addr(ctx, dest_slot * ValueLayout.value_size);
+        const dest_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_addr, dest_byte_offset);
+
+        // Branch: both fixnum?
+        const both_fixnum = c.ir_fold2(ctx, c.IR_OPT(c.IR_AND, c.IR_BOOL), va.is_fixnum, vb.is_fixnum);
+        const if_both_fixnum = c._ir_IF(ctx, both_fixnum);
+
+        // === Fixnum path ===
+        c._ir_IF_TRUE(ctx, if_both_fixnum);
+        {
+            const a_i64 = emitUnboxI64(ctx, va.elem_addr, state.payload_offset_const);
+            const b_i64 = emitUnboxI64(ctx, vb.elem_addr, state.payload_offset_const);
+
+            switch (op) {
+                .add, .sub, .mul => {
+                    const ir_op = switch (op) {
+                        .add => c.IR_ADD_OV,
+                        .sub => c.IR_SUB_OV,
+                        .mul => c.IR_MUL_OV,
+                        else => unreachable,
+                    };
+                    const result_i64 = c.ir_fold2(ctx, c.IR_OPT(ir_op, c.IR_I64), a_i64, b_i64);
+                    const ovf = c.ir_fold1(ctx, c.IR_OPT(c.IR_OVERFLOW, c.IR_BOOL), result_i64);
+                    const if_ovf = c._ir_IF(ctx, ovf);
+                    c._ir_IF_TRUE_cold(ctx, if_ovf);
+                    fixnum_error_ends[fixnum_error_count] = c._ir_END(ctx);
+                    fixnum_error_count += 1;
+                    c._ir_IF_FALSE(ctx, if_ovf);
+                    emitBoxPayload(ctx, dest_addr, state.tag_offset_const, state.payload_offset_const, state.fixnum_tag_const, result_i64);
+                },
+                .div => {
+                    const zero = c.ir_const_i64(ctx, 0);
+                    const is_zero = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), b_i64, zero);
+                    const if_zero = c._ir_IF(ctx, is_zero);
+                    c._ir_IF_TRUE_cold(ctx, if_zero);
+                    fixnum_error_ends[fixnum_error_count] = c._ir_END(ctx);
+                    fixnum_error_count += 1;
+                    c._ir_IF_FALSE(ctx, if_zero);
+
+                    const min_val = c.ir_const_i64(ctx, std.math.minInt(i64));
+                    const neg_one = c.ir_const_i64(ctx, -1);
+                    const is_min = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), a_i64, min_val);
+                    const is_neg_one = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), b_i64, neg_one);
+                    const is_overflow = c.ir_fold2(ctx, c.IR_OPT(c.IR_AND, c.IR_BOOL), is_min, is_neg_one);
+                    const if_ov = c._ir_IF(ctx, is_overflow);
+                    c._ir_IF_TRUE_cold(ctx, if_ov);
+                    fixnum_error_ends[fixnum_error_count] = c._ir_END(ctx);
+                    fixnum_error_count += 1;
+                    c._ir_IF_FALSE(ctx, if_ov);
+
+                    const result_i64 = c.ir_fold2(ctx, c.IR_OPT(c.IR_DIV, c.IR_I64), a_i64, b_i64);
+                    emitBoxPayload(ctx, dest_addr, state.tag_offset_const, state.payload_offset_const, state.fixnum_tag_const, result_i64);
+                },
+                .mod => {
+                    const zero = c.ir_const_i64(ctx, 0);
+                    const is_zero = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), b_i64, zero);
+                    const if_zero = c._ir_IF(ctx, is_zero);
+                    c._ir_IF_TRUE_cold(ctx, if_zero);
+                    fixnum_error_ends[fixnum_error_count] = c._ir_END(ctx);
+                    fixnum_error_count += 1;
+                    c._ir_IF_FALSE(ctx, if_zero);
+
+                    // Euclidean modulo
+                    const rem_val = c.ir_fold2(ctx, c.IR_OPT(c.IR_MOD, c.IR_I64), a_i64, b_i64);
+                    const rem_xor_b = c.ir_fold2(ctx, c.IR_OPT(c.IR_XOR, c.IR_I64), rem_val, b_i64);
+                    const signs_differ = c.ir_fold2(ctx, c.IR_OPT(c.IR_LT, c.IR_BOOL), rem_xor_b, zero);
+                    const rem_nonzero = c.ir_fold2(ctx, c.IR_OPT(c.IR_NE, c.IR_BOOL), rem_val, zero);
+                    const needs_adjust = c.ir_fold2(ctx, c.IR_OPT(c.IR_AND, c.IR_BOOL), rem_nonzero, signs_differ);
+                    const adjusted = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_I64), rem_val, b_i64);
+                    const result_i64 = c.ir_fold3(ctx, c.IR_OPT(c.IR_COND, c.IR_I64), needs_adjust, adjusted, rem_val);
+                    emitBoxPayload(ctx, dest_addr, state.tag_offset_const, state.payload_offset_const, state.fixnum_tag_const, result_i64);
+                },
+            }
+        }
+        const end_fixnum = c._ir_END(ctx);
+
+        // === Float path (at least one operand is float) ===
+        c._ir_IF_FALSE(ctx, if_both_fixnum);
+        {
+            const a_f64 = emitConditionalF64Load(ctx, va.elem_addr, va.is_fixnum, state.payload_offset_const);
+            const b_f64 = emitConditionalF64Load(ctx, vb.elem_addr, vb.is_fixnum, state.payload_offset_const);
+
+            const result_f64 = switch (op) {
+                .add => c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_DOUBLE), a_f64, b_f64),
+                .sub => c.ir_fold2(ctx, c.IR_OPT(c.IR_SUB, c.IR_DOUBLE), a_f64, b_f64),
+                .mul => c.ir_fold2(ctx, c.IR_OPT(c.IR_MUL, c.IR_DOUBLE), a_f64, b_f64),
+                .div => c.ir_fold2(ctx, c.IR_OPT(c.IR_DIV, c.IR_DOUBLE), a_f64, b_f64),
+                .mod => emitFloatRemainder(ctx, a_f64, b_f64),
+            };
+
+            emitBoxPayload(ctx, dest_addr, state.tag_offset_const, state.payload_offset_const, state.float_tag_const, result_f64);
+        }
+        const end_float = c._ir_END(ctx);
+
+        c._ir_MERGE_2(ctx, end_fixnum, end_float);
+    }
+    const end_numeric = c._ir_END(ctx);
+
+    // === Native fallback (cold): call the polymorphic native ===
+    // Reached from non-numeric types AND fixnum overflow/division errors.
+    c._ir_IF_FALSE_cold(ctx, if_numeric);
+
+    // Merge fixnum error paths into the fallback entry.
+    if (fixnum_error_count > 0) {
+        const end_non_numeric = c._ir_END(ctx);
+        if (fixnum_error_count == 1) {
+            c._ir_MERGE_2(ctx, end_non_numeric, fixnum_error_ends[0]);
+        } else {
+            var inputs: [3]c.ir_ref = undefined;
+            inputs[0] = end_non_numeric;
+            inputs[1] = fixnum_error_ends[0];
+            inputs[2] = fixnum_error_ends[1];
+            c._ir_MERGE_N(ctx, @as(c.ir_ref, @intCast(fixnum_error_count + 1)), &inputs);
+        }
+    }
+
+    {
+        const op_name: []const u8 = switch (op) {
+            .add => "+",
+            .sub => "-",
+            .mul => "*",
+            .div => "/",
+            .mod => "%",
+        };
+        // Save state refs before the callback (it may refresh them).
+        const saved_items_ptr = state.items_ptr;
+        const saved_base_addr = state.base_addr;
+        emitPerOperationFallback(state, op_name, slot_a, slot_b, line);
+        // Restore so the MERGE sees consistent refs from both paths.
+        state.items_ptr = saved_items_ptr;
+        state.base_addr = saved_base_addr;
+    }
+    const end_fallback = c._ir_END(ctx);
+
+    c._ir_MERGE_2(ctx, end_numeric, end_fallback);
+
+    // After the merge, the stack backing may have been reallocated by the
+    // fallback path's native call. Refresh so subsequent code uses live refs.
+    refreshCachedStackPointer(state);
+}
+
+/// Emit truncating float remainder: a - trunc(a/b) * b.
+/// Matches the interpreter's @rem semantics for float operands of %.
+fn emitFloatRemainder(ctx: *c.ir_ctx, a: c.ir_ref, b: c.ir_ref) c.ir_ref {
+    // quotient = a / b
+    const quotient = c.ir_fold2(ctx, c.IR_OPT(c.IR_DIV, c.IR_DOUBLE), a, b);
+    // trunc_q = (double)(int64_t)quotient -- truncate toward zero
+    const trunc_i64 = c.ir_fold1(ctx, c.IR_OPT(c.IR_FP2INT, c.IR_I64), quotient);
+    const trunc_f64 = c.ir_fold1(ctx, c.IR_OPT(c.IR_INT2FP, c.IR_DOUBLE), trunc_i64);
+    // result = a - trunc_f64 * b
+    const product = c.ir_fold2(ctx, c.IR_OPT(c.IR_MUL, c.IR_DOUBLE), trunc_f64, b);
+    return c.ir_fold2(ctx, c.IR_OPT(c.IR_SUB, c.IR_DOUBLE), a, product);
 }
 
 /// Copy an entire Value's raw bytes into the stack slot at dest_addr.
@@ -749,8 +1198,43 @@ fn emitCopyFromPtr(ctx: *c.ir_ctx, base_addr: c.ir_ref, src_ptr: c.ir_ref, dest_
     }
 }
 
-/// Symbolic stack entry: tracks the IR representation of each value on the
-/// abstract compilation stack.
+/// Maximum depth of the abstract compilation stack used during word compilation. Each entry tracks
+/// the type and form of a value at that stack position. Bounded by the largest word arity in prelude,
+/// which is currently 9 for `make-word-info`, 64 should provides plenty headroom.
+const max_abstract_stack_depth = 64;
+
+/// Compute a conservative upper bound on the abstract stack depth needed to
+/// compile a word during the discovery pass (pass 1). The exact depth is not
+/// known until after pass 1 discovers `peak_sp`, so this bound must be generous
+/// enough to cover any word without over-counting by too much.
+///
+/// A single `call_word` instruction can change the abstract stack depth by the
+/// called word's stack effect (which may be much larger than 1), making a tight
+/// instruction-count-based bound impractical. Instead, we use the total
+/// instruction count across all nested quotation bodies, scaled to account for
+/// multi-push effects, as the bound. This is still bounded by a minimum of 64
+/// to handle pathological cases.
+fn estimateStackDepth(instructions: []const Instruction, input_count: usize) usize {
+    const total = countTotalInstructions(instructions) + input_count;
+    return @max(total, 64);
+}
+
+fn countTotalInstructions(instructions: []const Instruction) usize {
+    var total: usize = instructions.len;
+    for (instructions) |instr| {
+        switch (instr.op) {
+            .push_literal => |val| {
+                if (val == .quotation) {
+                    total += countTotalInstructions(val.quotation.instructions);
+                }
+            },
+            else => {},
+        }
+    }
+    return total;
+}
+
+/// Symbolic stack entry: tracks the IR representation of each value on the abstract compilation stack.
 const StackEntry = union(enum) {
     /// Unboxed fixnum payload, usable directly in arithmetic and comparisons.
     i64_ref: c.ir_ref,
@@ -771,10 +1255,44 @@ const StackEntry = union(enum) {
     /// region work normally; operations that need exact positions within
     /// the region return NotCompilable.
     row_region,
+
+    /// Returns the slot index if this is a raw_at_slot.
+    fn slotIndex(self: StackEntry) ?usize {
+        return switch (self) {
+            .raw_at_slot => |s| s,
+            else => null,
+        };
+    }
+
+    /// Returns true if this is an opaque slot.
+    fn isAtSlot(self: StackEntry) bool {
+        return self == .raw_at_slot;
+    }
 };
+
+const ExitKind = enum {
+    falls_through,
+    terminal_return,
+    loop_diverged,
+};
+
+fn exitFallsThrough(kind: ExitKind) bool {
+    return kind == .falls_through;
+}
+
+fn mergeNonFallthroughExitKinds(a: ExitKind, b: ExitKind) ExitKind {
+    std.debug.assert(!exitFallsThrough(a));
+    std.debug.assert(!exitFallsThrough(b));
+    if (a == .terminal_return or b == .terminal_return) return .terminal_return;
+    return .loop_diverged;
+}
 
 /// Shared compilation state threaded through instruction compilation.
 const CompileState = struct {
+    /// Allocator for temporary heap allocations during compilation (branch
+    /// stack copies, etc.). The JIT path uses page_allocator; the AOT path
+    /// uses the caller-provided allocator.
+    allocator: Allocator = std.heap.page_allocator,
     ctx: *c.ir_ctx,
     base_addr: c.ir_ref,
     tag_offset_const: c.ir_ref,
@@ -817,7 +1335,7 @@ const CompileState = struct {
     self_name: ?[]const u8 = null,
     loop_begin_ref: c.ir_ref = c.IR_UNUSED,
     input_count: u8 = 0,
-    diverged: bool = false,
+    exit_kind: ExitKind = .falls_through,
     loop_end_set: bool = false,
     mutual_group: ?[]const []const u8 = null,
     trampoline_status: c.ir_ref = c.IR_UNUSED,
@@ -835,6 +1353,19 @@ const CompileState = struct {
     aot_proto_2arg: c.ir_ref = c.IR_UNUSED,
     /// jitCallQuotation callback ref (used inline, not stored in CompileState for JIT).
     call_quotation_fn: c.ir_ref = c.IR_UNUSED,
+    /// jitCallCodePtr callback ref: dispatches a compiled quotation via its
+    /// code_ptr in AOT mode. The IR C backend emits loaded addresses as
+    /// uintptr_t which cannot be called directly; this callback casts and
+    /// dispatches.
+    call_code_ptr_fn: c.ir_ref = c.IR_UNUSED,
+    /// Error-reporting callbacks that set jit_pending_error and return 2.
+    /// Used to replace bail_status returns with proper error propagation.
+    type_mismatch_error_fn: c.ir_ref = c.IR_UNUSED,
+    overflow_error_fn: c.ir_ref = c.IR_UNUSED,
+    div_zero_error_fn: c.ir_ref = c.IR_UNUSED,
+    underflow_error_fn: c.ir_ref = c.IR_UNUSED,
+    append_word_trace_frame_fn: c.ir_ref = c.IR_UNUSED,
+    append_builtin_trace_frame_fn: c.ir_ref = c.IR_UNUSED,
     /// Pre-loaded interpreter Context pointer from JitContext. In AOT mode,
     /// this is loaded once in the prologue to avoid the ir_emit_c d_0 bug
     /// where unused LOADs get assigned vreg 0 without a declaration.
@@ -845,6 +1376,9 @@ const CompileState = struct {
     /// Accumulator for quotation literals encountered during AOT compilation.
     /// Each entry gets emitted as a `static const unsigned char[]` in the C preamble.
     aot_quotation_literals: ?*std.ArrayListUnmanaged(AotQuotationLiteral) = null,
+    /// Accumulator for array/hash literals encountered during AOT compilation.
+    /// Each entry gets emitted as a `static const unsigned char[]` in the C preamble.
+    aot_array_literals: ?*std.ArrayListUnmanaged(AotArrayLiteral) = null,
     /// Mapping from quotation instruction body pointers to global quotation IDs.
     /// Used by materializeQuotations to pass the quotation_id to jitPushQuotation
     /// so it can attach compiled code_ptrs.
@@ -860,7 +1394,27 @@ const CompileState = struct {
     /// Populated when stack_effect is available and quotation parameters
     /// have fixed (non-row-variable) arities.
     quotation_slots: QuotationSlotMap = .{},
+    inline_trace_frames: [max_inline_trace_frames]InlineTraceFrame = undefined,
+    inline_trace_frame_count: usize = 0,
 };
+
+const BuiltinTraceFrameKind = enum(usize) {
+    if_op = 0,
+    call = 1,
+    recover = 2,
+    cleanup = 3,
+};
+
+const InlineTraceFrame = struct {
+    kind: BuiltinTraceFrameKind,
+    line: usize,
+};
+
+const max_inline_trace_frames = 8;
+
+fn traceFramesEnabled(state: *const CompileState) bool {
+    return state.append_word_trace_frame_fn != c.IR_UNUSED or state.append_builtin_trace_frame_fn != c.IR_UNUSED;
+}
 
 /// Concrete quotation effect for an input slot: the fixed number of values
 /// consumed and produced by calling the quotation at that slot.
@@ -870,16 +1424,21 @@ const QuotationSlotInfo = struct {
     output_count: u8,
 };
 
+/// Maximum number of quotation parameters whose effects can be tracked simultaneously during word compilation.
+/// No prelude word has more than three quotation parameters, so sixteen is generous. Overflow produces an
+/// explicit NotCompilable error rather than silently truncating.
+const max_quotation_slots = 16;
+
 /// Fixed-capacity mapping from input slot indices to concrete quotation effects.
 const QuotationSlotMap = struct {
-    items: [8]QuotationSlotInfo = undefined,
+    items: [max_quotation_slots]QuotationSlotInfo = undefined,
     len: usize = 0,
 
-    fn add(self: *QuotationSlotMap, info: QuotationSlotInfo) void {
-        if (self.len < 8) {
-            self.items[self.len] = info;
-            self.len += 1;
-        }
+    fn add(self: *QuotationSlotMap, info: QuotationSlotInfo) bool {
+        if (self.len >= max_quotation_slots) return false;
+        self.items[self.len] = info;
+        self.len += 1;
+        return true;
     }
 
     fn findSlot(self: *const QuotationSlotMap, slot: usize) ?QuotationSlotInfo {
@@ -892,7 +1451,7 @@ const QuotationSlotMap = struct {
 
 /// Build quotation slot mapping from a stack effect's input parameters.
 /// Records slots whose quotation_effect has concrete (non-row-variable) arities.
-fn buildQuotationSlotMap(effect: ?*const StackEffect) QuotationSlotMap {
+fn buildQuotationSlotMap(effect: ?*const StackEffect) ?QuotationSlotMap {
     var map = QuotationSlotMap{};
     const eff = effect orelse return map;
     var concrete_idx: usize = 0;
@@ -900,11 +1459,11 @@ fn buildQuotationSlotMap(effect: ?*const StackEffect) QuotationSlotMap {
         if (param.is_row_variable) continue;
         if (param.quotation_effect) |qe| {
             if (!stack_effect_mod.hasAnyRowVariable(qe.*)) {
-                map.add(.{
+                if (!map.add(.{
                     .slot = concrete_idx,
                     .input_count = @intCast(qe.concreteInputCount()),
                     .output_count = @intCast(qe.concreteOutputCount()),
-                });
+                })) return null;
             }
         }
         concrete_idx += 1;
@@ -947,6 +1506,9 @@ pub const InferredEffect = struct {
     output_count: u8,
 };
 
+/// Maximum depth of the mini-stack used during quotation effect inference. Quotation bodies are typically short.
+const max_mini_stack_depth = 64;
+
 /// Entry in the lightweight mini-stack used during quotation effect inference.
 /// Tracks whether a position holds a known quotation body (for resolving
 /// `call` and `if` within the body) or an opaque value.
@@ -965,28 +1527,27 @@ const MiniStackEntry = union(enum) {
 pub fn inferQuotationEffect(
     instructions: []const Instruction,
     resolver: ?WordResolver,
-) ?InferredEffect {
+) error{EffectInferenceOverflow}!?InferredEffect {
     var delta: i32 = 0;
     var min_delta: i32 = 0;
 
     // Mini-stack tracks known quotation bodies above the initial level.
-    var mini_stack: [64]MiniStackEntry = undefined;
+    var mini_stack: [max_mini_stack_depth]MiniStackEntry = undefined;
     var sp: usize = 0;
 
     for (instructions) |instr| {
         switch (instr.op) {
             .push_literal => |val| {
-                if (sp < 64) {
-                    mini_stack[sp] = if (val == .quotation)
-                        .{ .quotation = val.quotation.instructions }
-                    else
-                        .other;
-                    sp += 1;
-                }
+                if (sp >= max_mini_stack_depth) return error.EffectInferenceOverflow;
+                mini_stack[sp] = if (val == .quotation)
+                    .{ .quotation = val.quotation.instructions }
+                else
+                    .other;
+                sp += 1;
                 delta += 1;
             },
             .call_word => |name| {
-                if (inferBuiltinEffect(name, &mini_stack, &sp, &delta, &min_delta, resolver)) |ok| {
+                if (try inferBuiltinEffect(name, &mini_stack, &sp, &delta, &min_delta, resolver)) |ok| {
                     if (!ok) return null;
                 } else {
                     // Not a built-in word: resolve via WordResolver.
@@ -1012,7 +1573,8 @@ pub fn inferQuotationEffect(
                         pops -= 1;
                     }
                     var pushes: usize = resolved.output_count;
-                    while (pushes > 0 and sp < 64) {
+                    while (pushes > 0) {
+                        if (sp >= max_mini_stack_depth) return error.EffectInferenceOverflow;
                         mini_stack[sp] = .other;
                         sp += 1;
                         pushes -= 1;
@@ -1037,12 +1599,12 @@ pub fn inferQuotationEffect(
 /// try the WordResolver).
 fn inferBuiltinEffect(
     name: []const u8,
-    mini_stack: *[64]MiniStackEntry,
+    mini_stack: *[max_mini_stack_depth]MiniStackEntry,
     sp: *usize,
     delta: *i32,
     min_delta: *i32,
     resolver: ?WordResolver,
-) ?bool {
+) error{EffectInferenceOverflow}!?bool {
     // Stack shufflers need special mini-stack handling to propagate
     // quotation-body knowledge through shuffles.
     if (std.mem.eql(u8, name, "dup")) {
@@ -1053,20 +1615,17 @@ fn inferBuiltinEffect(
         if (sp.* >= 1) {
             // Duplicate top entry (preserving quotation body if present).
             const top = mini_stack[sp.* - 1];
-            if (sp.* < 64) {
-                mini_stack[sp.*] = top;
-                sp.* += 1;
-            }
+            if (sp.* >= max_mini_stack_depth) return error.EffectInferenceOverflow;
+            mini_stack[sp.*] = top;
+            sp.* += 1;
         } else {
             // Duping from below initial level: push two unknowns.
-            if (sp.* < 64) {
-                mini_stack[sp.*] = .other;
-                sp.* += 1;
-            }
-            if (sp.* < 64) {
-                mini_stack[sp.*] = .other;
-                sp.* += 1;
-            }
+            if (sp.* >= max_mini_stack_depth) return error.EffectInferenceOverflow;
+            mini_stack[sp.*] = .other;
+            sp.* += 1;
+            if (sp.* >= max_mini_stack_depth) return error.EffectInferenceOverflow;
+            mini_stack[sp.*] = .other;
+            sp.* += 1;
         }
         return true;
     }
@@ -1094,39 +1653,39 @@ fn inferBuiltinEffect(
         delta.* -= 2;
         min_delta.* = @min(min_delta.*, delta.*);
         delta.* += 3;
-        if (sp.* >= 2 and sp.* < 64) {
+        if (sp.* >= max_mini_stack_depth) return error.EffectInferenceOverflow;
+        if (sp.* >= 2) {
             // Copy second element to top.
             mini_stack[sp.*] = mini_stack[sp.* - 2];
-            sp.* += 1;
-        } else if (sp.* < 64) {
+        } else {
             // Some entries below initial level; push unknown.
             mini_stack[sp.*] = .other;
-            sp.* += 1;
         }
+        sp.* += 1;
         return true;
     }
 
     // Boolean literals.
     if (std.mem.eql(u8, name, "t") or std.mem.eql(u8, name, "f")) {
-        applyFixedEffect(mini_stack, sp, delta, min_delta, 0, 1);
+        try applyFixedEffect(mini_stack, sp, delta, min_delta, 0, 1);
         return true;
     }
 
     // abs: ( n -- n )
     if (std.mem.eql(u8, name, "abs")) {
-        applyFixedEffect(mini_stack, sp, delta, min_delta, 1, 1);
+        try applyFixedEffect(mini_stack, sp, delta, min_delta, 1, 1);
         return true;
     }
 
     // Binary ops: ( a b -- result )
     if (isBinaryOp(name)) {
-        applyFixedEffect(mini_stack, sp, delta, min_delta, 2, 1);
+        try applyFixedEffect(mini_stack, sp, delta, min_delta, 2, 1);
         return true;
     }
 
     // Comparison ops: ( a b -- bool )
     if (isComparisonOp(name)) {
-        applyFixedEffect(mini_stack, sp, delta, min_delta, 2, 1);
+        try applyFixedEffect(mini_stack, sp, delta, min_delta, 2, 1);
         return true;
     }
 
@@ -1142,7 +1701,7 @@ fn inferBuiltinEffect(
             switch (mini_stack[sp.*]) {
                 .quotation => |body| {
                     // Recursively infer the quotation's effect.
-                    const effect = inferQuotationEffect(body, resolver) orelse return false;
+                    const effect = try inferQuotationEffect(body, resolver) orelse return false;
                     const in: i32 = @intCast(effect.input_count);
                     const out: i32 = @intCast(effect.output_count);
                     delta.* -= in;
@@ -1151,7 +1710,8 @@ fn inferBuiltinEffect(
 
                     // Push opaque outputs onto mini-stack.
                     var pushes: usize = effect.output_count;
-                    while (pushes > 0 and sp.* < 64) {
+                    while (pushes > 0) {
+                        if (sp.* >= max_mini_stack_depth) return error.EffectInferenceOverflow;
                         mini_stack[sp.*] = .other;
                         sp.* += 1;
                         pushes -= 1;
@@ -1187,8 +1747,8 @@ fn inferBuiltinEffect(
                 .other => return false,
             };
 
-            const true_eff = inferQuotationEffect(true_body, resolver) orelse return false;
-            const false_eff = inferQuotationEffect(false_body, resolver) orelse return false;
+            const true_eff = try inferQuotationEffect(true_body, resolver) orelse return false;
+            const false_eff = try inferQuotationEffect(false_body, resolver) orelse return false;
 
             // Both branches must have the same net delta.
             const true_delta = @as(i32, @intCast(true_eff.output_count)) - @as(i32, @intCast(true_eff.input_count));
@@ -1207,7 +1767,8 @@ fn inferBuiltinEffect(
 
             // Push opaque outputs.
             var pushes: usize = true_eff.output_count;
-            while (pushes > 0 and sp.* < 64) {
+            while (pushes > 0) {
+                if (sp.* >= max_mini_stack_depth) return error.EffectInferenceOverflow;
                 mini_stack[sp.*] = .other;
                 sp.* += 1;
                 pushes -= 1;
@@ -1217,6 +1778,12 @@ fn inferBuiltinEffect(
         return false;
     }
 
+    // choose: ( a1 a2 quot -- a )
+    if (std.mem.eql(u8, name, "choose")) {
+        try applyFixedEffect(mini_stack, sp, delta, min_delta, 3, 1);
+        return true;
+    }
+
     // Not a recognized built-in.
     return null;
 }
@@ -1224,13 +1791,13 @@ fn inferBuiltinEffect(
 /// Apply a fixed (input_count, output_count) effect to delta, min_delta,
 /// and the mini-stack.
 fn applyFixedEffect(
-    mini_stack: *[64]MiniStackEntry,
+    mini_stack: *[max_mini_stack_depth]MiniStackEntry,
     sp: *usize,
     delta: *i32,
     min_delta: *i32,
     input_count: u8,
     output_count: u8,
-) void {
+) error{EffectInferenceOverflow}!void {
     const in: i32 = @intCast(input_count);
     const out: i32 = @intCast(output_count);
     delta.* -= in;
@@ -1244,12 +1811,17 @@ fn applyFixedEffect(
         pops -= 1;
     }
     var pushes: usize = output_count;
-    while (pushes > 0 and sp.* < 64) {
+    while (pushes > 0) {
+        if (sp.* >= max_mini_stack_depth) return error.EffectInferenceOverflow;
         mini_stack[sp.*] = .other;
         sp.* += 1;
         pushes -= 1;
     }
 }
+
+/// Maximum number of distinct row variable bindings that can be resolved during a single callsite specialization.
+/// Row variable effects typically bind 1-2 variables per quotation parameter.
+const max_row_var_bindings = 16;
 
 /// Row variable binding: maps a row variable name to its resolved size.
 const RowVarBinding = struct {
@@ -1266,10 +1838,10 @@ const RowVarBinding = struct {
 /// a literal body, inference fails, or row variable bindings conflict).
 fn resolveRowVariableEffect(
     effect: *const StackEffect,
-    stack: *const [64]StackEntry,
+    stack: []const StackEntry,
     sp: usize,
     resolver: ?WordResolver,
-) ?InferredEffect {
+) error{ RowBindingOverflow, EffectInferenceOverflow }!?InferredEffect {
     const concrete_in = effect.concreteInputCount();
 
     // Map each concrete input parameter to its stack position.
@@ -1281,7 +1853,7 @@ fn resolveRowVariableEffect(
     const base_pos = sp - concrete_in;
 
     // Collect row variable bindings from quotation parameters.
-    var bindings: [16]RowVarBinding = undefined;
+    var bindings: [max_row_var_bindings]RowVarBinding = undefined;
     var num_bindings: usize = 0;
 
     var concrete_idx: usize = 0;
@@ -1302,7 +1874,7 @@ fn resolveRowVariableEffect(
         };
 
         // Infer the concrete effect of the quotation body.
-        const inferred = inferQuotationEffect(body, resolver) orelse return null;
+        const inferred = try inferQuotationEffect(body, resolver) orelse return null;
 
         // Compute row variable sizes from the difference between
         // inferred concrete counts and the quotation's declared
@@ -1319,13 +1891,13 @@ fn resolveRowVariableEffect(
         // Bind row variables from the quotation's input side.
         for (qe.inputs) |qp| {
             if (!qp.is_row_variable) continue;
-            if (!addOrCheckBinding(&bindings, &num_bindings, qp.name, row_in_size)) return null;
+            if (!(try addOrCheckBinding(&bindings, &num_bindings, qp.name, row_in_size))) return null;
         }
 
         // Bind row variables from the quotation's output side.
         for (qe.outputs) |qp| {
             if (!qp.is_row_variable) continue;
-            if (!addOrCheckBinding(&bindings, &num_bindings, qp.name, row_out_size)) return null;
+            if (!(try addOrCheckBinding(&bindings, &num_bindings, qp.name, row_out_size))) return null;
         }
     }
 
@@ -1353,20 +1925,19 @@ fn resolveRowVariableEffect(
 /// Add a row variable binding or verify consistency with an existing one.
 /// Returns false if the binding conflicts with a previously recorded size.
 fn addOrCheckBinding(
-    bindings: *[16]RowVarBinding,
+    bindings: *[max_row_var_bindings]RowVarBinding,
     num_bindings: *usize,
     name: []const u8,
     size: u8,
-) bool {
+) error{RowBindingOverflow}!bool {
     for (bindings[0..num_bindings.*]) |b| {
         if (std.mem.eql(u8, b.name, name)) {
             return b.size == size;
         }
     }
-    if (num_bindings.* < 16) {
-        bindings[num_bindings.*] = .{ .name = name, .size = size };
-        num_bindings.* += 1;
-    }
+    if (num_bindings.* >= max_row_var_bindings) return error.RowBindingOverflow;
+    bindings[num_bindings.*] = .{ .name = name, .size = size };
+    num_bindings.* += 1;
     return true;
 }
 
@@ -1455,6 +2026,10 @@ const AotQuotationLiteral = struct {
     data: []const u8,
 };
 
+const AotArrayLiteral = struct {
+    data: []const u8,
+};
+
 /// Serialize a quotation's instruction slice into a portable byte array
 /// suitable for embedding as a C constant. The format is:
 ///   [u32 instruction_count]
@@ -1464,6 +2039,8 @@ const AotQuotationLiteral = struct {
 ///       0=fixnum: [i64]  1=float: [f64]  2=bool: [u8]
 ///       3=string: [u32 len][bytes]  4=symbol: [u32 len][bytes]
 ///       5=quotation: [recursive]
+///       6=array: [u32 elem_count][recursive values...]
+///       7=hash: [u32 entry_count][per entry: u32 key_len, key_bytes, recursive value]
 ///     call_word: [u32 name_len][bytes]
 fn serializeQuotationInstructions(instructions: []const Instruction, allocator: Allocator) ![]u8 {
     var buf = std.ArrayListUnmanaged(u8){};
@@ -1472,7 +2049,9 @@ fn serializeQuotationInstructions(instructions: []const Instruction, allocator: 
     return buf.toOwnedSlice(allocator);
 }
 
-fn serializeInstructionsInto(buf: *std.ArrayListUnmanaged(u8), instructions: []const Instruction, allocator: Allocator) !void {
+const SerializeError = Allocator.Error || error{NotCompilable};
+
+fn serializeInstructionsInto(buf: *std.ArrayListUnmanaged(u8), instructions: []const Instruction, allocator: Allocator) SerializeError!void {
     const count: u32 = @intCast(instructions.len);
     try buf.appendSlice(allocator, std.mem.asBytes(&count));
     for (instructions) |instr| {
@@ -1482,37 +2061,36 @@ fn serializeInstructionsInto(buf: *std.ArrayListUnmanaged(u8), instructions: []c
         try buf.appendSlice(allocator, std.mem.asBytes(&col));
         switch (instr.op) {
             .push_literal => |val| {
-                try buf.append(allocator, 0); // op tag: push_literal
-                switch (val) {
-                    .fixnum => |v| {
-                        try buf.append(allocator, 0);
-                        try buf.appendSlice(allocator, std.mem.asBytes(&v));
-                    },
-                    .float => |v| {
-                        try buf.append(allocator, 1);
-                        try buf.appendSlice(allocator, std.mem.asBytes(&v));
-                    },
-                    .boolean => |v| {
-                        try buf.append(allocator, 2);
-                        try buf.append(allocator, @intFromBool(v));
-                    },
-                    .string => |v| {
-                        try buf.append(allocator, 3);
-                        const len: u32 = @intCast(v.len);
-                        try buf.appendSlice(allocator, std.mem.asBytes(&len));
-                        try buf.appendSlice(allocator, v);
-                    },
-                    .symbol => |v| {
-                        try buf.append(allocator, 4);
-                        const len: u32 = @intCast(v.len);
-                        try buf.appendSlice(allocator, std.mem.asBytes(&len));
-                        try buf.appendSlice(allocator, v);
-                    },
-                    .quotation => |q| {
-                        try buf.append(allocator, 5);
-                        try serializeInstructionsInto(buf, q.instructions, allocator);
-                    },
-                    else => return IrCodegenError.NotCompilable, // D.4: non-simple AOT literal
+                // Non-simple literals (type values, enum variants, parameter
+                // definitions) are rewritten as call_word instructions so the
+                // quotation body dispatches to the named word at runtime.
+                if (val == .type_val) {
+                    const name = val.type_val.name;
+                    try buf.append(allocator, 1); // op tag: call_word
+                    const len: u32 = @intCast(name.len);
+                    try buf.appendSlice(allocator, std.mem.asBytes(&len));
+                    try buf.appendSlice(allocator, name);
+                } else if (val == .tagged) {
+                    const name = val.tagged.tag.name;
+                    try buf.append(allocator, 1); // op tag: call_word
+                    const len: u32 = @intCast(name.len);
+                    try buf.appendSlice(allocator, std.mem.asBytes(&len));
+                    try buf.appendSlice(allocator, name);
+                } else if (val == .parameter) {
+                    const name = val.parameter.name;
+                    try buf.append(allocator, 1); // op tag: call_word
+                    const len: u32 = @intCast(name.len);
+                    try buf.appendSlice(allocator, std.mem.asBytes(&len));
+                    try buf.appendSlice(allocator, name);
+                } else if (val == .marker) {
+                    const name = val.marker.name;
+                    try buf.append(allocator, 1); // op tag: call_word
+                    const len: u32 = @intCast(name.len);
+                    try buf.appendSlice(allocator, std.mem.asBytes(&len));
+                    try buf.appendSlice(allocator, name);
+                } else {
+                    try buf.append(allocator, 0); // op tag: push_literal
+                    try serializeValueInto(buf, val, allocator);
                 }
             },
             .call_word => |name| {
@@ -1525,12 +2103,67 @@ fn serializeInstructionsInto(buf: *std.ArrayListUnmanaged(u8), instructions: []c
     }
 }
 
+fn serializeValueInto(buf: *std.ArrayListUnmanaged(u8), val: Value, allocator: Allocator) SerializeError!void {
+    switch (val) {
+        .fixnum => |v| {
+            try buf.append(allocator, 0);
+            try buf.appendSlice(allocator, std.mem.asBytes(&v));
+        },
+        .float => |v| {
+            try buf.append(allocator, 1);
+            try buf.appendSlice(allocator, std.mem.asBytes(&v));
+        },
+        .boolean => |v| {
+            try buf.append(allocator, 2);
+            try buf.append(allocator, @intFromBool(v));
+        },
+        .string => |v| {
+            try buf.append(allocator, 3);
+            const len: u32 = @intCast(v.len);
+            try buf.appendSlice(allocator, std.mem.asBytes(&len));
+            try buf.appendSlice(allocator, v);
+        },
+        .symbol => |v| {
+            try buf.append(allocator, 4);
+            const len: u32 = @intCast(v.len);
+            try buf.appendSlice(allocator, std.mem.asBytes(&len));
+            try buf.appendSlice(allocator, v);
+        },
+        .quotation => |q| {
+            try buf.append(allocator, 5);
+            try serializeInstructionsInto(buf, q.instructions, allocator);
+        },
+        .array => |elems| {
+            try buf.append(allocator, 6);
+            const elem_count: u32 = @intCast(elems.len);
+            try buf.appendSlice(allocator, std.mem.asBytes(&elem_count));
+            for (elems) |elem| {
+                try serializeValueInto(buf, elem, allocator);
+            }
+        },
+        .hash => |h| {
+            try buf.append(allocator, 7);
+            const entry_count: u32 = @intCast(h.count());
+            try buf.appendSlice(allocator, std.mem.asBytes(&entry_count));
+            var iter = h.iterator();
+            while (iter.next()) |entry| {
+                const key = entry.key_ptr.*;
+                const key_len: u32 = @intCast(key.len);
+                try buf.appendSlice(allocator, std.mem.asBytes(&key_len));
+                try buf.appendSlice(allocator, key);
+                try serializeValueInto(buf, entry.value_ptr.*, allocator);
+            }
+        },
+        else => return IrCodegenError.NotCompilable, // D.4: non-simple AOT literal
+    }
+}
+
 fn deserializeQuotationInstructions(data: []const u8, allocator: Allocator) ![]Instruction {
     var offset: usize = 0;
     return deserializeInstructionsAt(data, &offset, allocator);
 }
 
-fn deserializeInstructionsAt(data: []const u8, offset: *usize, allocator: Allocator) ![]Instruction {
+fn deserializeInstructionsAt(data: []const u8, offset: *usize, allocator: Allocator) Allocator.Error![]Instruction {
     if (offset.* + 4 > data.len) return error.OutOfMemory;
     const count = std.mem.readInt(u32, data[offset.*..][0..4], .little);
     offset.* += 4;
@@ -1545,52 +2178,7 @@ fn deserializeInstructionsAt(data: []const u8, offset: *usize, allocator: Alloca
         offset.* += 1;
         if (op_tag == 0) {
             // push_literal
-            if (offset.* >= data.len) return error.OutOfMemory;
-            const val_tag = data[offset.*];
-            offset.* += 1;
-            const val: Value = switch (val_tag) {
-                0 => blk: { // fixnum
-                    if (offset.* + 8 > data.len) return error.OutOfMemory;
-                    const v = std.mem.readInt(i64, data[offset.*..][0..8], .little);
-                    offset.* += 8;
-                    break :blk .{ .fixnum = v };
-                },
-                1 => blk: { // float
-                    if (offset.* + 8 > data.len) return error.OutOfMemory;
-                    const v = @as(f64, @bitCast(std.mem.readInt(u64, data[offset.*..][0..8], .little)));
-                    offset.* += 8;
-                    break :blk .{ .float = v };
-                },
-                2 => blk: { // bool
-                    if (offset.* >= data.len) return error.OutOfMemory;
-                    const v = data[offset.*] != 0;
-                    offset.* += 1;
-                    break :blk .{ .boolean = v };
-                },
-                3 => blk: { // string
-                    if (offset.* + 4 > data.len) return error.OutOfMemory;
-                    const slen = std.mem.readInt(u32, data[offset.*..][0..4], .little);
-                    offset.* += 4;
-                    if (offset.* + slen > data.len) return error.OutOfMemory;
-                    const copy = try allocator.dupe(u8, data[offset.*..][0..slen]);
-                    offset.* += slen;
-                    break :blk .{ .string = copy };
-                },
-                4 => blk: { // symbol
-                    if (offset.* + 4 > data.len) return error.OutOfMemory;
-                    const slen = std.mem.readInt(u32, data[offset.*..][0..4], .little);
-                    offset.* += 4;
-                    if (offset.* + slen > data.len) return error.OutOfMemory;
-                    const copy = try allocator.dupe(u8, data[offset.*..][0..slen]);
-                    offset.* += slen;
-                    break :blk .{ .symbol = copy };
-                },
-                5 => blk: { // quotation
-                    const nested = try deserializeInstructionsAt(data, offset, allocator);
-                    break :blk .{ .quotation = .{ .instructions = nested } };
-                },
-                else => return error.OutOfMemory,
-            };
+            const val = try deserializeValueAt(data, offset, allocator);
             instr.* = .{ .op = .{ .push_literal = val }, .line = line, .column = col };
         } else if (op_tag == 1) {
             // call_word
@@ -1608,6 +2196,85 @@ fn deserializeInstructionsAt(data: []const u8, offset: *usize, allocator: Alloca
     return instructions;
 }
 
+fn deserializeValueAt(data: []const u8, offset: *usize, allocator: Allocator) Allocator.Error!Value {
+    if (offset.* >= data.len) return error.OutOfMemory;
+    const val_tag = data[offset.*];
+    offset.* += 1;
+    return switch (val_tag) {
+        0 => blk: { // fixnum
+            if (offset.* + 8 > data.len) return error.OutOfMemory;
+            const v = std.mem.readInt(i64, data[offset.*..][0..8], .little);
+            offset.* += 8;
+            break :blk .{ .fixnum = v };
+        },
+        1 => blk: { // float
+            if (offset.* + 8 > data.len) return error.OutOfMemory;
+            const v = @as(f64, @bitCast(std.mem.readInt(u64, data[offset.*..][0..8], .little)));
+            offset.* += 8;
+            break :blk .{ .float = v };
+        },
+        2 => blk: { // bool
+            if (offset.* >= data.len) return error.OutOfMemory;
+            const v = data[offset.*] != 0;
+            offset.* += 1;
+            break :blk .{ .boolean = v };
+        },
+        3 => blk: { // string
+            if (offset.* + 4 > data.len) return error.OutOfMemory;
+            const slen = std.mem.readInt(u32, data[offset.*..][0..4], .little);
+            offset.* += 4;
+            if (offset.* + slen > data.len) return error.OutOfMemory;
+            const copy = try allocator.dupe(u8, data[offset.*..][0..slen]);
+            offset.* += slen;
+            break :blk .{ .string = copy };
+        },
+        4 => blk: { // symbol
+            if (offset.* + 4 > data.len) return error.OutOfMemory;
+            const slen = std.mem.readInt(u32, data[offset.*..][0..4], .little);
+            offset.* += 4;
+            if (offset.* + slen > data.len) return error.OutOfMemory;
+            const copy = try allocator.dupe(u8, data[offset.*..][0..slen]);
+            offset.* += slen;
+            break :blk .{ .symbol = copy };
+        },
+        5 => blk: { // quotation
+            const nested = try deserializeInstructionsAt(data, offset, allocator);
+            break :blk .{ .quotation = .{ .instructions = nested } };
+        },
+        6 => blk: { // array
+            if (offset.* + 4 > data.len) return error.OutOfMemory;
+            const elem_count = std.mem.readInt(u32, data[offset.*..][0..4], .little);
+            offset.* += 4;
+            const elems = try allocator.alloc(Value, elem_count);
+            for (elems) |*elem| {
+                elem.* = try deserializeValueAt(data, offset, allocator);
+            }
+            break :blk .{ .array = elems };
+        },
+        7 => blk: { // hash
+            if (offset.* + 4 > data.len) return error.OutOfMemory;
+            const entry_count = std.mem.readInt(u32, data[offset.*..][0..4], .little);
+            offset.* += 4;
+            var h = HashTable{};
+            try h.ensureTotalCapacity(allocator, entry_count);
+            for (0..entry_count) |_| {
+                if (offset.* + 4 > data.len) return error.OutOfMemory;
+                const klen = std.mem.readInt(u32, data[offset.*..][0..4], .little);
+                offset.* += 4;
+                if (offset.* + klen > data.len) return error.OutOfMemory;
+                const key = try allocator.dupe(u8, data[offset.*..][0..klen]);
+                offset.* += klen;
+                const value = try deserializeValueAt(data, offset, allocator);
+                h.putAssumeCapacity(key, value);
+            }
+            const h_ptr = try allocator.create(HashTable);
+            h_ptr.* = h;
+            break :blk .{ .hash = h_ptr };
+        },
+        else => return error.OutOfMemory,
+    };
+}
+
 /// Materialize any quotation_body entries as raw Values on the physical stack.
 /// flushToPhysicalStack skips quotation_body since it's normally consumed by
 /// `if`/`call`, but callback-based ops need them as proper Values for the
@@ -1615,7 +2282,7 @@ fn deserializeInstructionsAt(data: []const u8, offset: *usize, allocator: Alloca
 ///
 /// In AOT mode, quotation bodies are serialized to byte arrays and pushed
 /// via the jitPushQuotation callback, avoiding dangling instruction pointers.
-fn materializeQuotations(state: *CompileState, stack: *[64]StackEntry, sp: usize) IrCodegenError!void {
+fn materializeQuotations(state: *CompileState, stack: []StackEntry, sp: usize) IrCodegenError!void {
     const ctx = state.ctx;
     const base_addr = state.base_addr;
     for (0..sp) |qi| {
@@ -1671,7 +2338,7 @@ fn materializeQuotations(state: *CompileState, stack: *[64]StackEntry, sp: usize
                     const q_id_const = c.ir_const_addr(ctx, q_id);
 
                     const call_result = c._ir_CALL_5(ctx, c.IR_I32, push_fn, ctx_val, sym_ref, data_len_const, dest_addr, q_id_const);
-                    emitCallbackPostCheck(state, call_result, state.error_propagate_status);
+                    emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
 
                     stack[qi] = .{ .raw_at_slot = qi };
                 } else {
@@ -1705,7 +2372,7 @@ fn reloadBaseAfterDynamicCall(state: *CompileState) void {
 }
 
 /// Check whether any stack entry in 0..sp is a row_region.
-fn hasRowRegion(stack: *const [64]StackEntry, sp: usize) bool {
+fn hasRowRegion(stack: []const StackEntry, sp: usize) bool {
     for (0..sp) |i| {
         if (stack[i] == .row_region) return true;
     }
@@ -1715,7 +2382,7 @@ fn hasRowRegion(stack: *const [64]StackEntry, sp: usize) bool {
 /// Reset all stack entries from 0..sp to raw_at_slot identity (slot i = i).
 /// Used after operations that flush to physical memory, ensuring the abstract
 /// stack mirrors the physical layout.
-fn resetStackToPhysical(stack: *[64]StackEntry, sp: usize) void {
+fn resetStackToPhysical(stack: []StackEntry, sp: usize) void {
     for (0..sp) |i| {
         stack[i] = .{ .raw_at_slot = i };
     }
@@ -1723,7 +2390,7 @@ fn resetStackToPhysical(stack: *[64]StackEntry, sp: usize) void {
 
 /// Write all pending symbolic stack entries to their physical memory slots.
 /// After this, every entry is materialized in the Value array at base_addr.
-fn flushToPhysicalStack(state: *CompileState, stack: *[64]StackEntry, sp: usize) void {
+fn flushToPhysicalStack(state: *CompileState, stack: []StackEntry, sp: usize) void {
     const ctx = state.ctx;
     const base_addr = state.base_addr;
 
@@ -1778,7 +2445,7 @@ fn flushToPhysicalStack(state: *CompileState, stack: *[64]StackEntry, sp: usize)
             .raw_at_slot => |s| {
                 if (s != i) {
                     // Check for swap pattern: stack[i] -> s and stack[s] -> i
-                    if (s < sp and stack[s] == .raw_at_slot and stack[s].raw_at_slot == i) {
+                    if (s < sp and stack[s].isAtSlot() and stack[s].slotIndex().? == i) {
                         emitSwapSlots(ctx, base_addr, i, s);
                         stack[i] = .{ .raw_at_slot = i };
                         stack[s] = .{ .raw_at_slot = s };
@@ -1808,6 +2475,24 @@ fn emitEpilogue(
 
     if (sp != output_count) return IrCodegenError.StackShapeMismatch;
 
+    // Two-pass epilogue: relocate `raw_at_slot` entries first so copies read original physical
+    // slot values before unboxing overwrites them.
+    for (0..sp) |i| {
+        switch (stack[i]) {
+            .raw_at_slot => |s| {
+                if (s != i) {
+                    if (s < sp and stack[s].isAtSlot() and stack[s].slotIndex().? == i) {
+                        emitSwapSlots(ctx, base_addr, i, s);
+                        stack[s] = .{ .raw_at_slot = s };
+                    } else {
+                        emitCopySlot(ctx, base_addr, s, i);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
     for (0..sp) |i| {
         switch (stack[i]) {
             .i64_ref => |ref| {
@@ -1829,16 +2514,7 @@ fn emitEpilogue(
                 state.not_compilable_reason = .quotation_truthiness;
                 return IrCodegenError.NotCompilable;
             },
-            .raw_at_slot => |s| {
-                if (s != i) {
-                    if (s < sp and stack[s] == .raw_at_slot and stack[s].raw_at_slot == i) {
-                        emitSwapSlots(ctx, base_addr, i, s);
-                        stack[s] = .{ .raw_at_slot = s };
-                    } else {
-                        emitCopySlot(ctx, base_addr, s, i);
-                    }
-                }
-            },
+            .raw_at_slot => {},
         }
     }
 
@@ -1885,7 +2561,7 @@ fn cloneStackEntry(
 fn emitResolvedNativeCallback(
     state: *CompileState,
     name: []const u8,
-    stack: *[64]StackEntry,
+    stack: []StackEntry,
     sp: *usize,
     line: usize,
 ) IrCodegenError!void {
@@ -1909,10 +2585,12 @@ fn emitResolvedNativeCallback(
             emitParamValidation(state, eff_ptr);
         }
 
-        emitNativeWordCall(state, ctx_val, resolved, line);
+        emitNativeWordCall(state, ctx_val, name, resolved, line);
 
-        sp.* = sp.* - resolved.input_count + resolved.output_count;
-        resetStackToPhysical(stack, sp.*);
+        if (exitFallsThrough(state.exit_kind)) {
+            sp.* = sp.* - resolved.input_count + resolved.output_count;
+            resetStackToPhysical(stack, sp.*);
+        }
     } else if (state.aot_mode) {
         // AOT mode: native_fn_ptr is unavailable; fall back to
         // jitInterpretedCall via the AOT word call path.
@@ -1928,12 +2606,92 @@ fn emitResolvedNativeCallback(
 
         emitAotWordCall(state, ctx_val, name, resolved, line);
 
-        sp.* = sp.* - resolved.input_count + resolved.output_count;
-        resetStackToPhysical(stack, sp.*);
+        if (exitFallsThrough(state.exit_kind)) {
+            sp.* = sp.* - resolved.input_count + resolved.output_count;
+            resetStackToPhysical(stack, sp.*);
+        }
     } else {
         state.not_compilable_reason = .unresolvable_word;
         return IrCodegenError.NotCompilable;
     }
+}
+
+/// Emit a polymorphic struct native call (make-struct-instance or
+/// struct-instance-destructure). Derives input/output counts from the
+/// struct_type in the preceding push_literal instruction.
+fn emitStructNativeCall(
+    state: *CompileState,
+    instructions: []const Instruction,
+    idx: usize,
+    name: []const u8,
+    stack: []StackEntry,
+    sp: *usize,
+    line: usize,
+) IrCodegenError!void {
+    // Extract struct_type from the preceding push_literal(.struct_type)
+    if (idx < 1) {
+        state.not_compilable_reason = .pre_scan_failure;
+        return IrCodegenError.NotCompilable;
+    }
+    const struct_type_ptr: *const StructType = switch (instructions[idx - 1].op) {
+        .push_literal => |v| if (v == .struct_type) v.struct_type else {
+            state.not_compilable_reason = .pre_scan_failure;
+            return IrCodegenError.NotCompilable;
+        },
+        else => {
+            state.not_compilable_reason = .pre_scan_failure;
+            return IrCodegenError.NotCompilable;
+        },
+    };
+
+    const num_fields: u8 = @intCast(struct_type_ptr.fields.len);
+    const is_constructor = std.mem.eql(u8, name, "native.make-struct-instance");
+
+    // make-struct-instance: ( field1..fieldN struct_type -- instance )
+    // struct-instance-destructure: ( instance struct_type -- field1..fieldN )
+    const effective_in: u8 = if (is_constructor) num_fields + 1 else 2;
+    const effective_out: u8 = if (is_constructor) 1 else num_fields;
+
+    if (sp.* < effective_in) return IrCodegenError.StackUnderflow;
+
+    try materializeQuotations(state, stack, sp.*);
+    flushToPhysicalStack(state, stack, sp.*);
+    const ctx_val = emitCallbackPreamble(state, sp.*);
+
+    const res = state.resolver orelse {
+        state.not_compilable_reason = .unresolvable_word;
+        return IrCodegenError.NotCompilable;
+    };
+    const resolved = res.resolve(name, res.user_data) orelse {
+        state.not_compilable_reason = .unresolvable_word;
+        return IrCodegenError.NotCompilable;
+    };
+
+    emitAotWordCall(state, ctx_val, name, resolved, line);
+
+    if (exitFallsThrough(state.exit_kind)) {
+        sp.* = sp.* - effective_in + effective_out;
+        resetStackToPhysical(stack, sp.*);
+    }
+}
+
+/// Emit a runtime truthiness check for a Value at a physical stack slot.
+/// Loads the tag and payload, computing:
+///   is_falsy = (tag == boolean) AND (payload == false)
+/// Returns the negated result (is_truthy).
+fn emitSlotTruthiness(ctx: *c.ir_ctx, base_addr: c.ir_ref, s: usize, state: *CompileState) c.ir_ref {
+    const slot_byte_offset = c.ir_const_addr(ctx, s * ValueLayout.value_size);
+    const slot_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+    const tag_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), slot_addr, state.tag_offset_const);
+    const tag_val = c._ir_LOAD(ctx, ValueLayout.ir_tag_type, tag_addr);
+    const is_bool_tag = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), tag_val, state.boolean_tag_const);
+
+    const payload_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), slot_addr, state.payload_offset_const);
+    const payload_val = c._ir_LOAD(ctx, c.IR_BOOL, payload_addr);
+    const false_const = c.ir_const_bool(ctx, false);
+    const is_false_payload = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), payload_val, false_const);
+    const is_falsy = c.ir_fold2(ctx, c.IR_OPT(c.IR_AND, c.IR_BOOL), is_bool_tag, is_false_payload);
+    return c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), is_falsy, false_const);
 }
 
 /// Compute the IR truthiness boolean for a stack entry.
@@ -1943,21 +2701,10 @@ fn emitTruthiness(state: *CompileState, entry: StackEntry, base_addr: c.ir_ref) 
     return switch (entry) {
         .bool_ref => |ref| ref,
         .i64_ref, .f64_ref => c.ir_const_bool(ctx, true),
-        .raw_at_slot => |s| blk: {
-            const slot_byte_offset = c.ir_const_addr(ctx, s * ValueLayout.value_size);
-            const slot_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
-            const tag_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), slot_addr, state.tag_offset_const);
-            const tag_val = c._ir_LOAD(ctx, ValueLayout.ir_tag_type, tag_addr);
-            const is_bool_tag = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), tag_val, state.boolean_tag_const);
-
-            const payload_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), slot_addr, state.payload_offset_const);
-            const payload_val = c._ir_LOAD(ctx, c.IR_BOOL, payload_addr);
-            const false_const = c.ir_const_bool(ctx, false);
-            const is_false_payload = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), payload_val, false_const);
-            const is_falsy = c.ir_fold2(ctx, c.IR_OPT(c.IR_AND, c.IR_BOOL), is_bool_tag, is_false_payload);
-            break :blk c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), is_falsy, false_const);
-        },
-        .quotation_body, .row_region => {
+        .raw_at_slot => |s| emitSlotTruthiness(ctx, base_addr, s, state),
+        // Quotations are always truthy
+        .quotation_body => c.ir_const_bool(ctx, true),
+        .row_region => {
             state.not_compilable_reason = .quotation_truthiness;
             return IrCodegenError.NotCompilable;
         },
@@ -1965,12 +2712,14 @@ fn emitTruthiness(state: *CompileState, entry: StackEntry, base_addr: c.ir_ref) 
 }
 
 /// Emit an indirect call to a quotation Value stored at physical stack slot.
-/// Performs tag check, code_ptr null check, flushes stack, and calls.
+/// Both AOT and JIT modes: tag check, code_ptr null check, direct call with
+/// interpreter fallback for uncompiled quotations.
 fn emitIndirectQuotCall(
     state: *CompileState,
-    stack: *[64]StackEntry,
+    stack: []StackEntry,
     sp: *usize,
     slot: usize,
+    line: usize,
 ) IrCodegenError!void {
     const ctx = state.ctx;
     const base_addr = state.base_addr;
@@ -1980,7 +2729,11 @@ fn emitIndirectQuotCall(
 
     // Check tag is quotation
     const quotation_tag_const = emitTagConst(ctx, .quotation);
-    emitTagCheck(ctx, elem_addr, quotation_tag_const, state.tag_offset_const, state.bail_status);
+    if (state.type_mismatch_error_fn != c.IR_UNUSED) {
+        emitTagCheckOrError(state, elem_addr, quotation_tag_const, state.type_mismatch_error_fn);
+    } else {
+        emitTagCheck(ctx, elem_addr, quotation_tag_const, state.tag_offset_const, state.bail_status);
+    }
 
     // Load code_ptr
     const code_ptr_off = c.ir_const_addr(ctx, ValueLayout.quotation_code_ptr_offset);
@@ -1991,34 +2744,123 @@ fn emitIndirectQuotCall(
     const null_addr = c.ir_const_addr(ctx, 0);
     const is_null = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), code_ptr_val, null_addr);
     const if_null = c._ir_IF(ctx, is_null);
+
+    // Cold path: interpreter fallback for quotations without a code_ptr
     c._ir_IF_TRUE_cold(ctx, if_null);
-    c._ir_RETURN(ctx, state.bail_status);
+    {
+        sp.* += 1;
+        flushToPhysicalStack(state, stack, sp.*);
+        const ctx_val = emitCallbackPreamble(state, sp.*);
+        sp.* -= 1;
+        const call_quot_fn = if (state.aot_mode)
+            state.call_quotation_fn
+        else
+            c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
+        const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
+        emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, .{ .builtin = .{ .kind = .call, .line = line } });
+    }
+    const end_fallback = c._ir_END(ctx);
+
+    // Hot path: quotation is compiled, call directly
     c._ir_IF_FALSE(ctx, if_null);
+    {
+        flushToPhysicalStack(state, stack, sp.*);
 
-    // Flush and update sp
-    flushToPhysicalStack(state, stack, sp.*);
-    const sp_const = c.ir_const_addr(ctx, sp.*);
-    const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, sp_const);
-    c._ir_STORE(ctx, state.sp_ptr, new_sp);
+        const sp_const = c.ir_const_addr(ctx, sp.*);
+        const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, sp_const);
+        c._ir_STORE(ctx, state.sp_ptr, new_sp);
 
-    // Indirect call via jit_ctx_ptr
-    const call_result = c._ir_CALL_1(ctx, c.IR_I32, code_ptr_val, state.jit_ctx_ptr);
+        const call_result = if (state.aot_mode)
+            // AOT: dispatch via callback because ir_emit_c types loaded
+            // addresses as uintptr_t which cannot be called directly.
+            c._ir_CALL_2(ctx, c.IR_I32, state.call_code_ptr_fn, state.jit_ctx_ptr, code_ptr_val)
+        else
+            c._ir_CALL_1(ctx, c.IR_I32, code_ptr_val, state.jit_ctx_ptr);
+        emitCallbackPostCheck(state, call_result, call_result, null, .{ .builtin = .{ .kind = .call, .line = line } });
+    }
+    const end_compiled = c._ir_END(ctx);
 
-    const zero_status = c.ir_const_i32(ctx, 0);
-    const call_failed = c.ir_fold2(ctx, c.IR_OPT(c.IR_NE, c.IR_BOOL), call_result, zero_status);
-    const if_bail = c._ir_IF(ctx, call_failed);
-    c._ir_IF_TRUE_cold(ctx, if_bail);
-    c._ir_RETURN(ctx, state.bail_status);
-    c._ir_IF_FALSE(ctx, if_bail);
+    c._ir_MERGE_2(ctx, end_fallback, end_compiled);
 
-    state.dynamic_call_emitted = true;
+    if (state.refresh_stack_fn != c.IR_UNUSED) {
+        refreshCachedStackPointer(state);
+    }
+}
+
+/// Emit a runtime quotation dispatch for an `if` branch where the quotation
+/// is a `raw_at_slot` entry rather than a statically-known `quotation_body`.
+/// Loads code_ptr from the quotation and calls it directly when compiled,
+/// falling back to jitCallQuotation for uncompiled quotations.
+///
+/// Unlike `emitIndirectQuotCall`, this does NOT set `dynamic_call_emitted`
+/// because the branch effect is known from the other (quotation_body) branch.
+fn emitIfBranchDispatch(
+    state: *CompileState,
+    stack: []StackEntry,
+    sp: *usize,
+    slot: usize,
+) void {
+    const ctx = state.ctx;
+    const base_addr = state.base_addr;
+
+    const slot_byte_offset = c.ir_const_addr(ctx, slot * ValueLayout.value_size);
+    const elem_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+
+    // Load code_ptr from the quotation's payload
+    const code_ptr_off = c.ir_const_addr(ctx, ValueLayout.quotation_code_ptr_offset);
+    const code_ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, code_ptr_off);
+    const code_ptr_val = c._ir_LOAD(ctx, c.IR_ADDR, code_ptr_addr);
+
+    // Null-check code_ptr
+    const null_addr = c.ir_const_addr(ctx, 0);
+    const is_null = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), code_ptr_val, null_addr);
+    const if_null = c._ir_IF(ctx, is_null);
+
+    // Cold path: interpreter fallback for uncompiled quotations
+    c._ir_IF_TRUE_cold(ctx, if_null);
+    {
+        sp.* += 1;
+        flushToPhysicalStack(state, stack, sp.*);
+        const ctx_val = emitCallbackPreamble(state, sp.*);
+        sp.* -= 1;
+        const call_quot_fn = if (state.aot_mode)
+            state.call_quotation_fn
+        else
+            c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
+        const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
+        emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, .none);
+    }
+    const end_fallback = c._ir_END(ctx);
+
+    // Hot path: quotation is compiled, call directly
+    c._ir_IF_FALSE(ctx, if_null);
+    {
+        flushToPhysicalStack(state, stack, sp.*);
+
+        const sp_const = c.ir_const_addr(ctx, sp.*);
+        const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, sp_const);
+        c._ir_STORE(ctx, state.sp_ptr, new_sp);
+
+        const call_result = if (state.aot_mode)
+            c._ir_CALL_2(ctx, c.IR_I32, state.call_code_ptr_fn, state.jit_ctx_ptr, code_ptr_val)
+        else
+            c._ir_CALL_1(ctx, c.IR_I32, code_ptr_val, state.jit_ctx_ptr);
+        emitCallbackPostCheck(state, call_result, call_result, null, .none);
+    }
+    const end_compiled = c._ir_END(ctx);
+
+    c._ir_MERGE_2(ctx, end_fallback, end_compiled);
+
+    if (state.refresh_stack_fn != c.IR_UNUSED) {
+        refreshCachedStackPointer(state);
+    }
 }
 
 /// Compile a while/until loop: pred and body quotations with an optional
 /// condition negation for `until` semantics.
 fn compilePredBodyLoop(
     state: *CompileState,
-    stack: *[64]StackEntry,
+    stack: []StackEntry,
     sp: *usize,
     pred_entry: StackEntry,
     body_entry: StackEntry,
@@ -2044,7 +2886,8 @@ fn compilePredBodyLoop(
             try compileInstructions(state, body, stack, sp);
         },
         .raw_at_slot => |s| {
-            try emitIndirectQuotCall(state, stack, sp, s);
+            try emitIndirectQuotCall(state, stack, sp, s, 0);
+            sp.* += 1; // predicate pushes one value (bool)
             resetStackToPhysical(stack, sp.*);
         },
         else => {
@@ -2081,7 +2924,7 @@ fn compilePredBodyLoop(
             flushToPhysicalStack(state, stack, sp.*);
         },
         .raw_at_slot => |s| {
-            try emitIndirectQuotCall(state, stack, sp, s);
+            try emitIndirectQuotCall(state, stack, sp, s, 0);
         },
         else => {
             state.not_compilable_reason = .quotation_reification;
@@ -2114,7 +2957,7 @@ fn tryEmitInlineVirtualUnwrap(
     state: *CompileState,
     instructions: []const Instruction,
     idx: usize,
-    stack: *[64]StackEntry,
+    stack: []StackEntry,
     sp: *usize,
 ) bool {
     if (sp.* < 2) return false;
@@ -2138,7 +2981,11 @@ fn tryEmitInlineVirtualUnwrap(
     const base_addr = state.base_addr;
 
     const elem_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, c.ir_const_addr(ctx, value_slot * ValueLayout.value_size));
-    emitTagCheck(ctx, elem_addr, state.tagged_tag_const, state.tag_offset_const, state.bail_status);
+    if (state.type_mismatch_error_fn != c.IR_UNUSED) {
+        emitTagCheckOrError(state, elem_addr, state.tagged_tag_const, state.type_mismatch_error_fn);
+    } else {
+        emitTagCheck(ctx, elem_addr, state.tagged_tag_const, state.tag_offset_const, state.bail_status);
+    }
 
     const tag_ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, c.ir_const_addr(ctx, ValueLayout.tagged_tag_ptr_offset));
     const actual_vtype = c._ir_LOAD(ctx, c.IR_ADDR, tag_ptr_addr);
@@ -2146,7 +2993,11 @@ fn tryEmitInlineVirtualUnwrap(
     const vtype_mismatch = c.ir_fold2(ctx, c.IR_OPT(c.IR_NE, c.IR_BOOL), actual_vtype, expected_vtype);
     const if_mismatch = c._ir_IF(ctx, vtype_mismatch);
     c._ir_IF_TRUE_cold(ctx, if_mismatch);
-    c._ir_RETURN(ctx, state.bail_status);
+    if (state.type_mismatch_error_fn != c.IR_UNUSED) {
+        emitErrorReturn(state, state.type_mismatch_error_fn);
+    } else {
+        c._ir_RETURN(ctx, state.bail_status);
+    }
     c._ir_IF_FALSE(ctx, if_mismatch);
 
     const inner_ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, c.ir_const_addr(ctx, ValueLayout.tagged_inner_ptr_offset));
@@ -2165,7 +3016,7 @@ fn tryEmitInlineTypedValidateAndPromote(
     state: *CompileState,
     instructions: []const Instruction,
     idx: usize,
-    stack: *[64]StackEntry,
+    stack: []StackEntry,
     sp: *usize,
 ) bool {
     if (sp.* < 2) return false;
@@ -2223,7 +3074,7 @@ fn tryEmitInlineTypedValidateAndPromote(
 
     const expected_tag_const = mapTypeNameToTagConst(state, expected_name) orelse return false;
 
-    const value_slot: usize = value_entry.raw_at_slot;
+    const value_slot: usize = value_entry.slotIndex().?;
 
     sp.* -= 2;
 
@@ -2231,7 +3082,11 @@ fn tryEmitInlineTypedValidateAndPromote(
     const base_addr = state.base_addr;
 
     const elem_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, c.ir_const_addr(ctx, value_slot * ValueLayout.value_size));
-    emitTagCheck(ctx, elem_addr, expected_tag_const, state.tag_offset_const, state.bail_status);
+    if (state.type_mismatch_error_fn != c.IR_UNUSED) {
+        emitTagCheckOrError(state, elem_addr, expected_tag_const, state.type_mismatch_error_fn);
+    } else {
+        emitTagCheck(ctx, elem_addr, expected_tag_const, state.tag_offset_const, state.bail_status);
+    }
 
     stack[sp.*] = .{ .raw_at_slot = value_slot };
     sp.* += 1;
@@ -2251,7 +3106,7 @@ fn tryEmitInlineStructFieldGet(
     state: *CompileState,
     instructions: []const Instruction,
     idx: usize,
-    stack: *[64]StackEntry,
+    stack: []StackEntry,
     sp: *usize,
 ) bool {
     if (sp.* < 3) return false;
@@ -2284,19 +3139,27 @@ fn tryEmitInlineStructFieldGet(
 
     // check Value at instance_slot must be .struct_instance
     const elem_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, c.ir_const_addr(ctx, instance_slot * ValueLayout.value_size));
-    emitTagCheck(ctx, elem_addr, state.struct_instance_tag_const, state.tag_offset_const, state.bail_status);
+    if (state.type_mismatch_error_fn != c.IR_UNUSED) {
+        emitTagCheckOrError(state, elem_addr, state.struct_instance_tag_const, state.type_mismatch_error_fn);
+    } else {
+        emitTagCheck(ctx, elem_addr, state.struct_instance_tag_const, state.tag_offset_const, state.bail_status);
+    }
 
     // load *StructInstance from Value
     const si_ptr = emitUnboxPtr(ctx, elem_addr, state.payload_offset_const);
 
-    // check si_ptr.struct_type must match expected tpye
+    // check si_ptr.struct_type must match expected type
     const type_field_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), si_ptr, c.ir_const_addr(ctx, StructInstanceLayout.struct_type_offset));
     const actual_type = c._ir_LOAD(ctx, c.IR_ADDR, type_field_addr);
     const expected_type = c.ir_const_addr(ctx, @intFromPtr(struct_type_ptr));
     const type_mismatch = c.ir_fold2(ctx, c.IR_OPT(c.IR_NE, c.IR_BOOL), actual_type, expected_type);
     const if_mismatch = c._ir_IF(ctx, type_mismatch);
     c._ir_IF_TRUE_cold(ctx, if_mismatch);
-    c._ir_RETURN(ctx, state.bail_status);
+    if (state.type_mismatch_error_fn != c.IR_UNUSED) {
+        emitErrorReturn(state, state.type_mismatch_error_fn);
+    } else {
+        c._ir_RETURN(ctx, state.bail_status);
+    }
     c._ir_IF_FALSE(ctx, if_mismatch);
 
     const fields_ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), si_ptr, c.ir_const_addr(ctx, StructInstanceLayout.fields_ptr_offset));
@@ -2312,12 +3175,122 @@ fn tryEmitInlineStructFieldGet(
     return true;
 }
 
+/// Emit the body of the `choose` built-in when compiled as a standalone word.
+/// All three parameters (a1, a2, quot) are raw_at_slot entries.
+/// choose: ( a1 a2 quot -- a )
+fn emitChooseBuiltin(
+    state: *CompileState,
+    stack: []StackEntry,
+    sp: *usize,
+) IrCodegenError!void {
+    const ctx = state.ctx;
+    const base_addr = state.base_addr;
+
+    // a1 @ slot 0, a2 @ slot 1, quot @ slot 2
+    const a1_slot: usize = 0;
+    const a2_slot: usize = 1;
+    const quot_slot: usize = 2;
+    const output_slot: usize = 0;
+
+    // Load code_ptr from quotation before rearranging.
+    const quot_byte_offset = c.ir_const_addr(ctx, quot_slot * ValueLayout.value_size);
+    const quot_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, quot_byte_offset);
+    const quotation_tag_const = emitTagConst(ctx, .quotation);
+    emitTagCheck(ctx, quot_addr, quotation_tag_const, state.tag_offset_const, state.bail_status);
+    const code_ptr_off = c.ir_const_addr(ctx, ValueLayout.quotation_code_ptr_offset);
+    const code_ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), quot_addr, code_ptr_off);
+    const code_ptr_val = c._ir_LOAD(ctx, c.IR_ADDR, code_ptr_addr);
+
+    // Copy a1 to slot 2, a2 to slot 3 (quotation consumption copies).
+    emitCopySlot(ctx, base_addr, a1_slot, 2);
+    emitCopySlot(ctx, base_addr, a2_slot, 3);
+    // Copy quotation to slot 4 (for interpreter fallback).
+    emitCopySlot(ctx, base_addr, quot_slot, 4);
+
+    sp.* = 4;
+    if (sp.* + 1 > state.peak_sp) state.peak_sp = @intCast(sp.* + 1);
+
+    // Null-check code_ptr for compiled vs interpreter dispatch.
+    const null_addr = c.ir_const_addr(ctx, 0);
+    const is_null = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), code_ptr_val, null_addr);
+    const if_null = c._ir_IF(ctx, is_null);
+
+    // Cold path: interpreter fallback expects quotation on top.
+    c._ir_IF_TRUE_cold(ctx, if_null);
+    {
+        const fb_sp: usize = 5;
+        const fb_sp_const = c.ir_const_addr(ctx, fb_sp);
+        const fb_sp_val = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, fb_sp_const);
+        c._ir_STORE(ctx, state.sp_ptr, fb_sp_val);
+
+        const ctx_val = if (state.preloaded_ctx_val != c.IR_UNUSED)
+            state.preloaded_ctx_val
+        else blk: {
+            JitContextLayout.ensureInit();
+            const ctx_off = c.ir_const_addr(ctx, JitContextLayout.ctx_offset);
+            const ctx_addr2 = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
+            break :blk c._ir_LOAD(ctx, c.IR_ADDR, ctx_addr2);
+        };
+        const call_quot_fn = if (state.aot_mode)
+            state.call_quotation_fn
+        else
+            c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
+        const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
+        emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, .none);
+    }
+    const end_fallback = c._ir_END(ctx);
+
+    // Hot path: compiled quotation via code_ptr.
+    c._ir_IF_FALSE(ctx, if_null);
+    {
+        const hot_sp_const = c.ir_const_addr(ctx, sp.*);
+        const hot_sp_val = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, hot_sp_const);
+        c._ir_STORE(ctx, state.sp_ptr, hot_sp_val);
+
+        const call_result = if (state.aot_mode)
+            c._ir_CALL_2(ctx, c.IR_I32, state.call_code_ptr_fn, state.jit_ctx_ptr, code_ptr_val)
+        else
+            c._ir_CALL_1(ctx, c.IR_I32, code_ptr_val, state.jit_ctx_ptr);
+        emitCallbackPostCheck(state, call_result, call_result, null, .none);
+    }
+    const end_compiled = c._ir_END(ctx);
+
+    c._ir_MERGE_2(ctx, end_fallback, end_compiled);
+
+    if (state.refresh_stack_fn != c.IR_UNUSED) {
+        refreshCachedStackPointer(state);
+    }
+
+    // Quotation consumed 2 copies, pushed 1 result at slot 2.
+    const cond_ref = emitSlotTruthiness(ctx, state.base_addr, output_slot + 2, state);
+
+    const if_ref = c._ir_IF(ctx, cond_ref);
+
+    c._ir_IF_TRUE(ctx, if_ref);
+    // a1 already at output_slot — no copy needed.
+    const true_end = c._ir_END(ctx);
+
+    c._ir_IF_FALSE(ctx, if_ref);
+    emitCopySlot(ctx, state.base_addr, output_slot + 1, output_slot);
+    const false_end = c._ir_END(ctx);
+
+    c._ir_MERGE_2(ctx, true_end, false_end);
+
+    // Final sp: output_slot + 1
+    const final_sp_const = c.ir_const_addr(ctx, output_slot + 1);
+    const final_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, final_sp_const);
+    c._ir_STORE(ctx, state.sp_ptr, final_sp);
+
+    sp.* = output_slot + 1;
+    stack[output_slot] = .{ .raw_at_slot = output_slot };
+}
+
 /// Compile a sequence of instructions, updating the abstract stack.
 /// Used both for top-level word bodies and for inlined quotation bodies.
 fn compileInstructions(
     state: *CompileState,
     instructions: []const Instruction,
-    stack: *[64]StackEntry,
+    stack: []StackEntry,
     sp: *usize,
 ) IrCodegenError!void {
     const ctx = state.ctx;
@@ -2382,7 +3355,7 @@ fn compileInstructions(
                     const str_len_const = c.ir_const_addr(ctx, str_data.len);
 
                     const call_result = c._ir_CALL_3(ctx, c.IR_I32, push_fn, ctx_val, sym_ref, str_len_const);
-                    emitCallbackPostCheck(state, call_result, state.error_propagate_status);
+                    emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
 
                     // Record the literal for emission in the C preamble.
                     if (state.aot_string_literals) |lits| {
@@ -2396,10 +3369,145 @@ fn compileInstructions(
                     _ = c._ir_LOAD(ctx, c.IR_ADDR, state.sp_ptr);
                     stack[sp.*] = .{ .raw_at_slot = sp.* };
                     sp.* += 1;
+                } else if (state.aot_mode and (val == .type_val or val == .tagged or val == .parameter or val == .marker)) {
+                    // Non-simple literals from named words (type values, enum
+                    // variants, parameter definitions, markers). Emit a callback
+                    // that looks up the word at runtime and pushes its literal value.
+                    const lit_name = switch (val) {
+                        .type_val => |tv| tv.name,
+                        .tagged => |t| t.tag.name,
+                        .parameter => |p| p.name,
+                        .marker => |mk| mk.name,
+                        else => unreachable,
+                    };
+
+                    const proto_3arg = c.ir_proto_3(ctx, 0, c.IR_I32, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR);
+                    const push_fn = c.ir_const_func(ctx, c.ir_str(ctx, "onez_push_word_literal"), proto_3arg);
+
+                    // Store sp before callback.
+                    const sp_const = c.ir_const_addr(ctx, sp.*);
+                    const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, sp_const);
+                    c._ir_STORE(ctx, state.sp_ptr, new_sp);
+
+                    const ctx_val = if (state.preloaded_ctx_val != c.IR_UNUSED)
+                        state.preloaded_ctx_val
+                    else blk: {
+                        JitContextLayout.ensureInit();
+                        const ctx_off = c.ir_const_addr(ctx, JitContextLayout.ctx_offset);
+                        const ctx_addr2 = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
+                        break :blk c._ir_LOAD(ctx, c.IR_ADDR, ctx_addr2);
+                    };
+
+                    const lit_id = if (state.aot_string_literals) |lits| lits.items.len else 0;
+                    var sym_buf: [32]u8 = undefined;
+                    const sym_name = std.fmt.bufPrint(&sym_buf, "onez_lit_{d}", .{lit_id}) catch unreachable;
+                    const sym_ref = c.ir_const_func(ctx, c.ir_strl(ctx, &sym_buf, sym_name.len), 0);
+                    const name_len_const = c.ir_const_addr(ctx, lit_name.len);
+
+                    const call_result = c._ir_CALL_3(ctx, c.IR_I32, push_fn, ctx_val, sym_ref, name_len_const);
+                    emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
+
+                    if (state.aot_string_literals) |lits| {
+                        lits.append(std.heap.page_allocator, .{
+                            .data = lit_name,
+                            .is_symbol = false,
+                        }) catch {};
+                    }
+
+                    // Re-read sp after callback (it pushed one value).
+                    _ = c._ir_LOAD(ctx, c.IR_ADDR, state.sp_ptr);
+                    stack[sp.*] = .{ .raw_at_slot = sp.* };
+                    sp.* += 1;
+                } else if (state.aot_mode and val == .struct_type) {
+                    // struct_type literals: look up the constructor word at
+                    // runtime to recover the runtime struct_type pointer.
+                    const struct_name = val.struct_type.name;
+
+                    const proto_3arg = c.ir_proto_3(ctx, 0, c.IR_I32, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR);
+                    const push_fn = c.ir_const_func(ctx, c.ir_str(ctx, "onez_push_struct_type"), proto_3arg);
+
+                    // Store sp before callback.
+                    const sp_const = c.ir_const_addr(ctx, sp.*);
+                    const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, sp_const);
+                    c._ir_STORE(ctx, state.sp_ptr, new_sp);
+
+                    const ctx_val = if (state.preloaded_ctx_val != c.IR_UNUSED)
+                        state.preloaded_ctx_val
+                    else blk: {
+                        JitContextLayout.ensureInit();
+                        const ctx_off = c.ir_const_addr(ctx, JitContextLayout.ctx_offset);
+                        const ctx_addr2 = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
+                        break :blk c._ir_LOAD(ctx, c.IR_ADDR, ctx_addr2);
+                    };
+
+                    const lit_id = if (state.aot_string_literals) |lits| lits.items.len else 0;
+                    var sym_buf: [32]u8 = undefined;
+                    const sym_name = std.fmt.bufPrint(&sym_buf, "onez_lit_{d}", .{lit_id}) catch unreachable;
+                    const sym_ref = c.ir_const_func(ctx, c.ir_strl(ctx, &sym_buf, sym_name.len), 0);
+                    const name_len_const = c.ir_const_addr(ctx, struct_name.len);
+
+                    const call_result = c._ir_CALL_3(ctx, c.IR_I32, push_fn, ctx_val, sym_ref, name_len_const);
+                    emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
+
+                    if (state.aot_string_literals) |lits| {
+                        lits.append(std.heap.page_allocator, .{
+                            .data = struct_name,
+                            .is_symbol = false,
+                        }) catch {};
+                    }
+
+                    // Re-read sp after callback (it pushed one value).
+                    _ = c._ir_LOAD(ctx, c.IR_ADDR, state.sp_ptr);
+                    stack[sp.*] = .{ .raw_at_slot = sp.* };
+                    sp.* += 1;
+                } else if (state.aot_mode and (val == .array or val == .hash)) {
+                    // Array/hash literals: serialize to bytes, store in C
+                    // preamble, and emit a callback to deserialize at runtime.
+                    var ser_buf: std.ArrayListUnmanaged(u8) = .{};
+                    serializeValueInto(&ser_buf, val, std.heap.page_allocator) catch {
+                        state.not_compilable_reason = .non_serializable_literal;
+                        return IrCodegenError.NotCompilable;
+                    };
+                    const serialized = ser_buf.items;
+
+                    const lit_id = if (state.aot_array_literals) |lits| lits.items.len else 0;
+
+                    if (state.aot_array_literals) |lits| {
+                        lits.append(std.heap.page_allocator, .{ .data = serialized }) catch {};
+                    }
+
+                    const proto_3arg = c.ir_proto_3(ctx, 0, c.IR_I32, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR);
+                    const push_fn = c.ir_const_func(ctx, c.ir_str(ctx, "onez_push_array"), proto_3arg);
+
+                    // Store sp before callback.
+                    const sp_const = c.ir_const_addr(ctx, sp.*);
+                    const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, sp_const);
+                    c._ir_STORE(ctx, state.sp_ptr, new_sp);
+
+                    const ctx_val = if (state.preloaded_ctx_val != c.IR_UNUSED)
+                        state.preloaded_ctx_val
+                    else blk: {
+                        JitContextLayout.ensureInit();
+                        const ctx_off = c.ir_const_addr(ctx, JitContextLayout.ctx_offset);
+                        const ctx_addr2 = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
+                        break :blk c._ir_LOAD(ctx, c.IR_ADDR, ctx_addr2);
+                    };
+
+                    var sym_buf: [32]u8 = undefined;
+                    const sym_name = std.fmt.bufPrint(&sym_buf, "onez_arr_{d}", .{lit_id}) catch unreachable;
+                    const sym_ref = c.ir_const_func(ctx, c.ir_strl(ctx, &sym_buf, sym_name.len), 0);
+                    const data_len_const = c.ir_const_addr(ctx, serialized.len);
+
+                    const call_result = c._ir_CALL_3(ctx, c.IR_I32, push_fn, ctx_val, sym_ref, data_len_const);
+                    emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
+
+                    // Re-read sp after callback (it pushed one value).
+                    _ = c._ir_LOAD(ctx, c.IR_ADDR, state.sp_ptr);
+                    stack[sp.*] = .{ .raw_at_slot = sp.* };
+                    sp.* += 1;
                 } else if (state.aot_mode) {
-                    // In AOT mode, non-simple literals (parameters, tagged
-                    // values, etc.) contain process-local pointers that are
-                    // invalid in the AOT binary. Bail to interpreter fallback.
+                    // Remaining non-simple literals that cannot be
+                    // reconstructed from a named word lookup.
                     state.not_compilable_reason = .non_serializable_literal;
                     return IrCodegenError.NotCompilable;
                 } else {
@@ -2461,7 +3569,11 @@ fn compileInstructions(
                         const is_min = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), a, min_val);
                         const if_min = c._ir_IF(ctx, is_min);
                         c._ir_IF_TRUE_cold(ctx, if_min);
-                        c._ir_RETURN(ctx, bail_status);
+                        if (state.overflow_error_fn != c.IR_UNUSED) {
+                            emitErrorReturn(state, state.overflow_error_fn);
+                        } else {
+                            c._ir_RETURN(ctx, bail_status);
+                        }
                         c._ir_IF_FALSE(ctx, if_min);
 
                         const zero = c.ir_const_i64(ctx, 0);
@@ -2480,7 +3592,28 @@ fn compileInstructions(
                 } else if (isComparisonOp(name)) {
                     if (sp.* < 2) return IrCodegenError.StackUnderflow;
                     sp.* -= 2;
-                    const resolved = try resolveOperandPair(stack[sp.*], stack[sp.* + 1], state);
+
+                    // When both operands are runtime unknowns and a resolver
+                    // is available, delegate to the polymorphic native
+                    // directly. resolveOperandPair would optimistically assume
+                    // i64 and emit a fixnum tag check that bails for
+                    // non-numeric types (type values, strings, etc.).
+                    if (stack[sp.*] == .raw_at_slot and stack[sp.* + 1] == .raw_at_slot and state.resolver != null) {
+                        sp.* += 2;
+                        try emitResolvedNativeCallback(state, name, stack, sp, instr.line);
+                        continue;
+                    }
+
+                    const resolved = resolveOperandPair(stack[sp.*], stack[sp.* + 1], state) catch |err| switch (err) {
+                        IrCodegenError.NotCompilable => {
+                            // Operands are not numeric (e.g., bool_ref vs raw_at_slot).
+                            // Fall back to the polymorphic native comparison.
+                            sp.* += 2;
+                            try emitResolvedNativeCallback(state, name, stack, sp, instr.line);
+                            continue;
+                        },
+                        else => return err,
+                    };
 
                     const ir_op: c_uint = if (std.mem.eql(u8, name, "="))
                         c.IR_EQ
@@ -2496,13 +3629,12 @@ fn compileInstructions(
                     stack[sp.*] = .{ .bool_ref = result };
                     sp.* += 1;
                 } else if (std.mem.eql(u8, name, "if")) {
-                    // 1z truthiness: only `f` (boolean false) is falsy; every
-                    // other value is truthy. The three condition entry types
-                    // each need a different IR emission strategy:
+                    // 1z truthiness: only `f` (boolean false) is falsy; every other value is truthy.
+                    // The condition entry types each need a different IR emission strategy:
                     //
-                    //   bool_ref    -- use the IR bool directly as the branch condition
-                    //   i64_ref     -- always truthy, so emit only the true branch
-                    //   raw_at_slot -- load tag+payload from memory to compute is_truthy at runtime
+                    //   bool_ref       -- use the IR bool directly as the branch condition
+                    //   i64/f64/quot   -- always truthy, so emit only the true branch
+                    //   raw_at_slot    -- load tag+payload from memory to compute is_truthy at runtime
                     //
                     // Both branches must produce the same stack depth; results
                     // are merged with PHI nodes after the MERGE point.
@@ -2510,60 +3642,87 @@ fn compileInstructions(
                     sp.* -= 3;
 
                     const cond_entry = stack[sp.*];
-                    const true_body = switch (stack[sp.* + 1]) {
+                    const true_entry = stack[sp.* + 1];
+                    const false_entry = stack[sp.* + 2];
+
+                    // Extract quotation bodies where available; raw_at_slot
+                    // branches will be dispatched at runtime.
+                    const true_body: ?[]const Instruction = switch (true_entry) {
                         .quotation_body => |body| body,
+                        .raw_at_slot => null,
                         else => {
                             state.not_compilable_reason = .quotation_reification;
                             return IrCodegenError.NotCompilable;
                         },
                     };
-                    const false_body = switch (stack[sp.* + 2]) {
+                    const false_body: ?[]const Instruction = switch (false_entry) {
                         .quotation_body => |body| body,
+                        .raw_at_slot => null,
                         else => {
                             state.not_compilable_reason = .quotation_reification;
                             return IrCodegenError.NotCompilable;
                         },
                     };
+
+                    // At least one branch must be a quotation_body so the
+                    // branch effect can be inferred. Both raw_at_slot is
+                    // unsupported (no effect information available).
+                    if (true_body == null and false_body == null) {
+                        state.not_compilable_reason = .quotation_reification;
+                        return IrCodegenError.NotCompilable;
+                    }
 
                     // Determine the IR bool for the condition
                     const cond_ref = switch (cond_entry) {
                         .bool_ref => |ref| ref,
-                        .i64_ref, .f64_ref => {
-                            // Non-boolean values are always truthy in 1z.
-                            // Compile both branches to validate stack effects
-                            // match, but only emit the true branch.
-                            var false_stack = stack.*;
-                            var false_sp = sp.*;
-                            try compileInstructions(state, false_body, &false_stack, &false_sp);
-                            try compileInstructions(state, true_body, stack, sp);
-                            if (false_sp != sp.*) return IrCodegenError.StackShapeMismatch;
+                        .i64_ref, .f64_ref, .quotation_body => {
+                            // Non-boolean values and quotations are always truthy
+                            // Only the true branch executes; compile both to validate stack effects match
+                            if (true_body) |tb| {
+                                if (false_body) |fb| {
+                                    const false_stack = state.allocator.dupe(StackEntry, stack) catch return IrCodegenError.OutOfMemory;
+                                    defer state.allocator.free(false_stack);
+                                    var false_sp = sp.*;
+                                    const saved_exit_kind = state.exit_kind;
+                                    const saved_loop_end_set = state.loop_end_set;
+                                    state.exit_kind = .falls_through;
+                                    try compileInstructions(state, fb, false_stack, &false_sp);
+                                    const false_exit_kind = state.exit_kind;
+                                    state.exit_kind = .falls_through;
+                                    state.loop_end_set = saved_loop_end_set;
+                                    try compileInstructions(state, tb, stack, sp);
+                                    if (exitFallsThrough(false_exit_kind) and false_sp != sp.*) return IrCodegenError.StackShapeMismatch;
+                                    if (!exitFallsThrough(false_exit_kind) and exitFallsThrough(state.exit_kind)) {
+                                        state.loop_end_set = saved_loop_end_set;
+                                    } else if (exitFallsThrough(false_exit_kind) and !exitFallsThrough(state.exit_kind)) {
+                                        state.loop_end_set = saved_loop_end_set;
+                                    }
+                                    if (!exitFallsThrough(false_exit_kind) and !exitFallsThrough(state.exit_kind)) {
+                                        state.exit_kind = mergeNonFallthroughExitKinds(false_exit_kind, state.exit_kind);
+                                    } else if (exitFallsThrough(state.exit_kind)) {
+                                        state.exit_kind = saved_exit_kind;
+                                    }
+                                } else {
+                                    try compileInstructions(state, tb, stack, sp);
+                                }
+                            } else {
+                                // True branch is raw_at_slot: dispatch at runtime.
+                                emitIfBranchDispatch(state, stack, sp, true_entry.raw_at_slot);
+                                // Infer effect from the false (quotation_body) branch.
+                                const eff = inferQuotationEffect(false_body.?, if (state.resolver) |r| r else null) catch {
+                                    state.not_compilable_reason = .effect_inference_overflow;
+                                    return IrCodegenError.NotCompilable;
+                                } orelse {
+                                    state.not_compilable_reason = .quotation_reification;
+                                    return IrCodegenError.NotCompilable;
+                                };
+                                sp.* = sp.* - eff.input_count + eff.output_count;
+                                resetStackToPhysical(stack, sp.*);
+                            }
                             continue;
                         },
-                        .raw_at_slot => |s| blk: {
-                            // Trufiness check for an opaque Value in memory.
-                            // Steps: load the tag word, check if it equals the
-                            // boolean tag, load the payload byte, then compute:
-                            //
-                            //   is_falsy = (tag == boolean) AND (payload == false)
-                            //
-                            // Negate using EQ(is_falsy, false) because the IR
-                            // library has no dedicated boolean NOT operation.
-                            const slot_byte_offset = c.ir_const_addr(ctx, s * ValueLayout.value_size);
-                            const slot_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
-                            const tag_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), slot_addr, state.tag_offset_const);
-                            const tag_val = c._ir_LOAD(ctx, ValueLayout.ir_tag_type, tag_addr);
-                            const is_bool_tag = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), tag_val, state.boolean_tag_const);
-
-                            const payload_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), slot_addr, state.payload_offset_const);
-                            const payload_val = c._ir_LOAD(ctx, c.IR_BOOL, payload_addr);
-                            // is_falsy = tag is boolean AND payload is false (i.e., payload == 0)
-                            const false_const = c.ir_const_bool(ctx, false);
-                            const is_false_payload = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), payload_val, false_const);
-                            const is_falsy = c.ir_fold2(ctx, c.IR_OPT(c.IR_AND, c.IR_BOOL), is_bool_tag, is_false_payload);
-                            // is_truthy = not is_falsy (negate by comparing with false)
-                            break :blk c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), is_falsy, false_const);
-                        },
-                        .quotation_body, .row_region => {
+                        .raw_at_slot => |s| emitSlotTruthiness(ctx, base_addr, s, state),
+                        .row_region => {
                             state.not_compilable_reason = .quotation_truthiness;
                             return IrCodegenError.NotCompilable;
                         },
@@ -2571,8 +3730,9 @@ fn compileInstructions(
 
                     // Save stack state for the false branch
                     const saved_sp = sp.*;
-                    var saved_stack = stack.*;
-                    const saved_diverged = state.diverged;
+                    const saved_stack = state.allocator.dupe(StackEntry, stack) catch return IrCodegenError.OutOfMemory;
+                    defer state.allocator.free(saved_stack);
+                    const saved_exit_kind = state.exit_kind;
                     const saved_loop_end_set = state.loop_end_set;
 
                     // Save items_ptr/base_addr before the true branch so the
@@ -2582,14 +3742,49 @@ fn compileInstructions(
                     const saved_items_ptr = state.items_ptr;
                     const saved_base_addr = state.base_addr;
 
+                    // Infer the branch effect when one branch is raw_at_slot.
+                    // The raw_at_slot branch is assumed to have the same effect
+                    // as the quotation_body branch.
+                    const branch_effect: ?InferredEffect = if (true_body == null or false_body == null) blk: {
+                        const known_body = true_body orelse false_body orelse unreachable;
+                        break :blk inferQuotationEffect(known_body, if (state.resolver) |r| r else null) catch {
+                            state.not_compilable_reason = .effect_inference_overflow;
+                            return IrCodegenError.NotCompilable;
+                        } orelse {
+                            state.not_compilable_reason = .quotation_reification;
+                            return IrCodegenError.NotCompilable;
+                        };
+                    } else null;
+
                     // Emit true branch
                     const if_ref = c._ir_IF(ctx, cond_ref);
                     c._ir_IF_TRUE(ctx, if_ref);
-                    state.diverged = false;
-                    try compileInstructions(state, true_body, stack, sp);
-                    const true_diverged = state.diverged;
+                    state.exit_kind = .falls_through;
+                    const saved_inline_trace_frame_count = state.inline_trace_frame_count;
+                    if (traceFramesEnabled(state) and state.inline_trace_frame_count < max_inline_trace_frames) {
+                        state.inline_trace_frames[state.inline_trace_frame_count] = .{
+                            .kind = .if_op,
+                            .line = instr.line,
+                        };
+                        state.inline_trace_frame_count += 1;
+                    }
+                    if (true_body) |tb| {
+                        try compileInstructions(state, tb, stack, sp);
+                    } else {
+                        // Runtime dispatch for raw_at_slot quotation
+                        emitIfBranchDispatch(state, stack, sp, true_entry.raw_at_slot);
+                        const eff = branch_effect.?;
+                        sp.* = sp.* - eff.input_count + eff.output_count;
+                        resetStackToPhysical(stack, sp.*);
+                    }
+                    if (traceFramesEnabled(state)) state.inline_trace_frame_count = saved_inline_trace_frame_count;
+                    const true_exit_kind = state.exit_kind;
                     var end_true: c.ir_ref = c.IR_UNUSED;
-                    if (!true_diverged) {
+                    // In AOT mode (ir_emit_c), skip END after terminal_return
+                    // because ir_emit_c hangs on dead code after RETURN.
+                    // In JIT mode (ir_emit), terminal_return branches still
+                    // get END for well-formed END/MERGE structure.
+                    if (if (state.aot_mode) exitFallsThrough(true_exit_kind) else true_exit_kind != .loop_diverged) {
                         flushToPhysicalStack(state, stack, sp.*);
                         end_true = c._ir_END(ctx);
                     }
@@ -2602,47 +3797,64 @@ fn compileInstructions(
                     // Emit false branch
                     c._ir_IF_FALSE(ctx, if_ref);
                     var false_sp = saved_sp;
-                    state.diverged = false;
-                    try compileInstructions(state, false_body, &saved_stack, &false_sp);
-                    const false_diverged = state.diverged;
+                    state.exit_kind = .falls_through;
+                    if (traceFramesEnabled(state)) state.inline_trace_frame_count = saved_inline_trace_frame_count;
+                    if (traceFramesEnabled(state) and state.inline_trace_frame_count < max_inline_trace_frames) {
+                        state.inline_trace_frames[state.inline_trace_frame_count] = .{
+                            .kind = .if_op,
+                            .line = instr.line,
+                        };
+                        state.inline_trace_frame_count += 1;
+                    }
+                    if (false_body) |fb| {
+                        try compileInstructions(state, fb, saved_stack, &false_sp);
+                    } else {
+                        emitIfBranchDispatch(state, saved_stack, &false_sp, false_entry.raw_at_slot);
+                        const eff = branch_effect.?;
+                        false_sp = false_sp - eff.input_count + eff.output_count;
+                        resetStackToPhysical(saved_stack, false_sp);
+                    }
+                    if (traceFramesEnabled(state)) state.inline_trace_frame_count = saved_inline_trace_frame_count;
+                    const false_exit_kind = state.exit_kind;
+
+                    // In AOT mode, treat terminal_return the same as
+                    // loop_diverged (both are non-falls-through) because
+                    // ir_emit_c cannot handle dead END/MERGE after RETURN.
+                    // In JIT mode, only loop_diverged is truly diverged;
+                    // terminal_return branches participate in MERGE.
+                    const true_diverged = if (state.aot_mode) !exitFallsThrough(true_exit_kind) else true_exit_kind == .loop_diverged;
+                    const false_diverged = if (state.aot_mode) !exitFallsThrough(false_exit_kind) else false_exit_kind == .loop_diverged;
 
                     if (true_diverged and false_diverged) {
-                        // Both branches diverged via LOOP_END
-                        state.diverged = true;
+                        state.exit_kind = mergeNonFallthroughExitKinds(true_exit_kind, false_exit_kind);
                     } else if (true_diverged) {
                         // Only false path continues. No END or MERGE needed:
                         // the false branch code just falls through after IF_FALSE.
                         // The same pattern as the exit path of a compiled loop.
-                        flushToPhysicalStack(state, &saved_stack, false_sp);
+                        flushToPhysicalStack(state, saved_stack, false_sp);
                         sp.* = false_sp;
-                        stack.* = saved_stack;
+                        @memcpy(stack, saved_stack);
                         resetStackToPhysical(stack, sp.*);
-                        state.diverged = saved_diverged;
+                        state.exit_kind = saved_exit_kind;
                     } else if (false_diverged) {
                         // Only true path continues. Resume from true branch's END.
                         c._ir_BEGIN(ctx, end_true);
-                        // The false branch compilation may have updated
-                        // state.items_ptr/base_addr; re-LOAD so we use refs
-                        // that are live on the true path we're resuming.
                         if (state.refresh_stack_fn != c.IR_UNUSED) {
                             refreshCachedStackPointer(state);
                         }
                         resetStackToPhysical(stack, sp.*);
-                        state.diverged = saved_diverged;
+                        state.exit_kind = saved_exit_kind;
                     } else {
-                        // Neither diverged: normal merge
-                        flushToPhysicalStack(state, &saved_stack, false_sp);
+                        // Neither branch terminated: normal merge.
+                        flushToPhysicalStack(state, saved_stack, false_sp);
                         const end_false = c._ir_END(ctx);
                         c._ir_MERGE_2(ctx, end_true, end_false);
                         if (sp.* != false_sp) return IrCodegenError.StackShapeMismatch;
-                        // Both branches may have updated state.items_ptr/
-                        // base_addr to branch-local refs. Re-LOAD after
-                        // the merge so subsequent code uses dominating refs.
                         if (state.refresh_stack_fn != c.IR_UNUSED) {
                             refreshCachedStackPointer(state);
                         }
                         resetStackToPhysical(stack, sp.*);
-                        state.diverged = saved_diverged;
+                        state.exit_kind = saved_exit_kind;
                         state.loop_end_set = saved_loop_end_set;
                     }
                 } else if (std.mem.eql(u8, name, "call")) {
@@ -2651,72 +3863,75 @@ fn compileInstructions(
                     const entry = stack[sp.*];
                     switch (entry) {
                         .quotation_body => |body| {
+                            const saved_inline_trace_frame_count = state.inline_trace_frame_count;
+                            if (traceFramesEnabled(state) and state.inline_trace_frame_count < max_inline_trace_frames) {
+                                state.inline_trace_frames[state.inline_trace_frame_count] = .{
+                                    .kind = .call,
+                                    .line = instr.line,
+                                };
+                                state.inline_trace_frame_count += 1;
+                            }
                             try compileInstructions(state, body, stack, sp);
+                            if (traceFramesEnabled(state)) state.inline_trace_frame_count = saved_inline_trace_frame_count;
                         },
                         .raw_at_slot => |s| {
-                            const slot_byte_offset = c.ir_const_addr(ctx, s * ValueLayout.value_size);
-                            const elem_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
-
-                            // Check tag is quotation
-                            const quotation_tag_const = emitTagConst(ctx, .quotation);
-                            emitTagCheck(ctx, elem_addr, quotation_tag_const, state.tag_offset_const, bail_status);
-
-                            // Load code_ptr from the quotation's payload
-                            const code_ptr_off = c.ir_const_addr(ctx, ValueLayout.quotation_code_ptr_offset);
-                            const code_ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, code_ptr_off);
-                            const code_ptr_val = c._ir_LOAD(ctx, c.IR_ADDR, code_ptr_addr);
-
-                            // Null-check code_ptr: statically-discovered quotations always have code_ptrs.
-                            // That's enforced at build time.
-                            const null_addr = c.ir_const_addr(ctx, 0);
-                            const is_null = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), code_ptr_val, null_addr);
-                            const if_null = c._ir_IF(ctx, is_null);
-
-                            // Cold path: only `>quotation`-constructed quotation (i.e., no code_ptr) should ever hit this.
-                            //
-                            // XXX(ripta): If we ever add user-level ways to construct quotations, we'll need to revisit this.
-                            //             We could add a new tag to mark uncompiled quotations, and to distinguish them from
-                            //             the compiled-but-not-yet-called quotations. That would still be non-ideal but at
-                            //             least wouldn't require a runtime check on every call.
-                            c._ir_IF_TRUE_cold(ctx, if_null);
                             {
-                                // Flush stack with the quotation included at TOS for
-                                // the interpreter's native call handler.
-                                sp.* += 1;
-                                flushToPhysicalStack(state, stack, sp.*);
-                                const ctx_val = emitCallbackPreamble(state, sp.*);
-                                sp.* -= 1;
-                                const call_quot_fn = if (state.aot_mode)
-                                    state.call_quotation_fn
-                                else
-                                    c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
-                                const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
-                                emitCallbackPostCheck(state, fb_result, state.error_propagate_status);
-                            }
-                            const end_fallback = c._ir_END(ctx);
+                                const slot_byte_offset = c.ir_const_addr(ctx, s * ValueLayout.value_size);
+                                const elem_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
 
-                            // Hot path: quotation is compiled, call directly
-                            c._ir_IF_FALSE(ctx, if_null);
-                            {
-                                flushToPhysicalStack(state, stack, sp.*);
+                                // Check tag is quotation
+                                const quotation_tag_const = emitTagConst(ctx, .quotation);
+                                emitTagCheck(ctx, elem_addr, quotation_tag_const, state.tag_offset_const, bail_status);
 
-                                const new_sp_const = c.ir_const_addr(ctx, sp.*);
-                                const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, new_sp_const);
-                                c._ir_STORE(ctx, state.sp_ptr, new_sp);
+                                // Load code_ptr from the quotation's payload
+                                const code_ptr_off = c.ir_const_addr(ctx, ValueLayout.quotation_code_ptr_offset);
+                                const code_ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, code_ptr_off);
+                                const code_ptr_val = c._ir_LOAD(ctx, c.IR_ADDR, code_ptr_addr);
 
-                                const call_result = c._ir_CALL_1(ctx, c.IR_I32, code_ptr_val, state.jit_ctx_ptr);
-                                emitCallbackPostCheck(state, call_result, call_result);
-                            }
-                            const end_compiled = c._ir_END(ctx);
+                                // Null-check code_ptr
+                                const null_addr = c.ir_const_addr(ctx, 0);
+                                const is_null = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), code_ptr_val, null_addr);
+                                const if_null = c._ir_IF(ctx, is_null);
 
-                            c._ir_MERGE_2(ctx, end_fallback, end_compiled);
+                                // Cold path: interpreter fallback for quotations
+                                // without a code_ptr (e.g., >quotation-constructed).
+                                c._ir_IF_TRUE_cold(ctx, if_null);
+                                {
+                                    sp.* += 1;
+                                    flushToPhysicalStack(state, stack, sp.*);
+                                    const ctx_val = emitCallbackPreamble(state, sp.*);
+                                    sp.* -= 1;
+                                    const call_quot_fn = if (state.aot_mode)
+                                        state.call_quotation_fn
+                                    else
+                                        c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
+                                    const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
+                                    emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, .{ .builtin = .{ .kind = .call, .line = instr.line } });
+                                }
+                                const end_fallback = c._ir_END(ctx);
 
-                            // Both branches called emitCallbackPostCheck which
-                            // updated state.items_ptr/base_addr to branch-local
-                            // IR refs. Re-LOAD after the merge so subsequent
-                            // code uses refs that dominate this point.
-                            if (state.refresh_stack_fn != c.IR_UNUSED) {
-                                refreshCachedStackPointer(state);
+                                // Hot path: quotation is compiled, call directly
+                                c._ir_IF_FALSE(ctx, if_null);
+                                {
+                                    flushToPhysicalStack(state, stack, sp.*);
+
+                                    const new_sp_const = c.ir_const_addr(ctx, sp.*);
+                                    const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, new_sp_const);
+                                    c._ir_STORE(ctx, state.sp_ptr, new_sp);
+
+                                    const call_result = if (state.aot_mode)
+                                        c._ir_CALL_2(ctx, c.IR_I32, state.call_code_ptr_fn, state.jit_ctx_ptr, code_ptr_val)
+                                    else
+                                        c._ir_CALL_1(ctx, c.IR_I32, code_ptr_val, state.jit_ctx_ptr);
+                                    emitCallbackPostCheck(state, call_result, call_result, null, .{ .builtin = .{ .kind = .call, .line = instr.line } });
+                                }
+                                const end_compiled = c._ir_END(ctx);
+
+                                c._ir_MERGE_2(ctx, end_fallback, end_compiled);
+
+                                if (state.refresh_stack_fn != c.IR_UNUSED) {
+                                    refreshCachedStackPointer(state);
+                                }
                             }
 
                             if (state.quotation_slots.findSlot(s)) |info| {
@@ -2781,7 +3996,7 @@ fn compileInstructions(
                             flushToPhysicalStack(state, stack, sp.*);
                         },
                         .raw_at_slot => |s| {
-                            try emitIndirectQuotCall(state, stack, sp, s);
+                            try emitIndirectQuotCall(state, stack, sp, s, instr.line);
                         },
                         else => {
                             state.not_compilable_reason = .quotation_reification;
@@ -2816,12 +4031,6 @@ fn compileInstructions(
                     if (state.refresh_stack_fn != c.IR_UNUSED) {
                         refreshCachedStackPointer(state);
                     }
-
-                    // After loop, reload sp from memory if dynamic calls were made
-                    if (state.dynamic_call_emitted) {
-                        // sp may have been modified by indirect calls; leave it
-                        // for the dynamic_call_emitted finalization path
-                    }
                 } else if (std.mem.eql(u8, name, "loop")) {
                     if (sp.* < 1) return IrCodegenError.StackUnderflow;
                     sp.* -= 1;
@@ -2845,7 +4054,8 @@ fn compileInstructions(
                             try compileInstructions(state, body, stack, sp);
                         },
                         .raw_at_slot => |s| {
-                            try emitIndirectQuotCall(state, stack, sp, s);
+                            try emitIndirectQuotCall(state, stack, sp, s, instr.line);
+                            sp.* += 1; // predicate pushes one value (bool)
                             resetStackToPhysical(stack, sp.*);
                         },
                         else => {
@@ -2885,29 +4095,219 @@ fn compileInstructions(
                     const pred_entry = stack[sp.*];
                     const body_entry = stack[sp.* + 1];
                     try compilePredBodyLoop(state, stack, sp, pred_entry, body_entry, std.mem.eql(u8, name, "until"));
+                } else if (std.mem.eql(u8, name, "choose")) {
+                    // choose: ( a1 a2 quot -- a )
+                    // Duplicate a1 and a2, call quot on the copies,
+                    // then branch: truthy keeps a1, falsy keeps a2.
+                    if (sp.* < 3) return IrCodegenError.StackUnderflow;
+                    sp.* -= 3;
+                    const output_slot = sp.*;
+                    const entry_a1 = stack[output_slot];
+                    const entry_a2 = stack[output_slot + 1];
+                    const entry_quot = stack[output_slot + 2];
+
+                    switch (entry_quot) {
+                        .quotation_body => |body| {
+                            // Flush a1/a2 to physical slots so they survive
+                            // the quotation body compilation.
+                            stack[output_slot] = entry_a1;
+                            stack[output_slot + 1] = entry_a2;
+                            sp.* = output_slot + 2;
+                            flushToPhysicalStack(state, stack, sp.*);
+
+                            // Copy a1/a2 for quotation consumption.
+                            emitCopySlot(ctx, base_addr, output_slot, output_slot + 2);
+                            emitCopySlot(ctx, base_addr, output_slot + 1, output_slot + 3);
+                            stack[output_slot + 2] = .{ .raw_at_slot = output_slot + 2 };
+                            stack[output_slot + 3] = .{ .raw_at_slot = output_slot + 3 };
+                            sp.* = output_slot + 4;
+                            if (sp.* > state.peak_sp) state.peak_sp = @intCast(sp.*);
+
+                            // Compile the quotation body: consumes 2, pushes 1.
+                            try compileInstructions(state, body, stack, sp);
+                            if (sp.* != output_slot + 3) return IrCodegenError.StackShapeMismatch;
+
+                            // Pop the result and compute truthiness.
+                            sp.* -= 1;
+                            const result_entry = stack[sp.*];
+                            const cond_ref = try emitTruthiness(state, result_entry, base_addr);
+
+                            // Branch: truthy keeps a1, falsy keeps a2.
+                            const if_ref = c._ir_IF(ctx, cond_ref);
+
+                            c._ir_IF_TRUE(ctx, if_ref);
+                            // a1 already at output_slot — nothing to copy.
+                            const true_end = c._ir_END(ctx);
+
+                            c._ir_IF_FALSE(ctx, if_ref);
+                            emitCopySlot(ctx, base_addr, output_slot + 1, output_slot);
+                            const false_end = c._ir_END(ctx);
+
+                            c._ir_MERGE_2(ctx, true_end, false_end);
+
+                            sp.* = output_slot + 1;
+                            stack[output_slot] = .{ .raw_at_slot = output_slot };
+                        },
+                        .raw_at_slot => |quot_slot| {
+                            // Dynamic quotation: load code_ptr before rearranging.
+                            const quot_byte_offset = c.ir_const_addr(ctx, quot_slot * ValueLayout.value_size);
+                            const quot_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, quot_byte_offset);
+
+                            // Tag-check: must be a quotation.
+                            const quotation_tag_const = emitTagConst(ctx, .quotation);
+                            emitTagCheck(ctx, quot_addr, quotation_tag_const, state.tag_offset_const, bail_status);
+
+                            // Load code_ptr from the quotation payload.
+                            const code_ptr_off = c.ir_const_addr(ctx, ValueLayout.quotation_code_ptr_offset);
+                            const code_ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), quot_addr, code_ptr_off);
+                            const code_ptr_val = c._ir_LOAD(ctx, c.IR_ADDR, code_ptr_addr);
+
+                            // Flush a1/a2 to their physical slots.
+                            stack[output_slot] = entry_a1;
+                            stack[output_slot + 1] = entry_a2;
+                            sp.* = output_slot + 2;
+                            flushToPhysicalStack(state, stack, sp.*);
+
+                            // Copy a1/a2 for quotation consumption.
+                            emitCopySlot(ctx, base_addr, output_slot, output_slot + 2);
+                            emitCopySlot(ctx, base_addr, output_slot + 1, output_slot + 3);
+                            // Copy quotation to slot after the copies.
+                            emitCopySlot(ctx, base_addr, quot_slot, output_slot + 4);
+
+                            sp.* = output_slot + 4;
+                            if (sp.* + 1 > state.peak_sp) state.peak_sp = @intCast(sp.* + 1);
+
+                            // Null-check code_ptr for compiled vs interpreter dispatch.
+                            const null_addr = c.ir_const_addr(ctx, 0);
+                            const is_null = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), code_ptr_val, null_addr);
+                            const if_null = c._ir_IF(ctx, is_null);
+
+                            // Cold path: interpreter fallback.
+                            c._ir_IF_TRUE_cold(ctx, if_null);
+                            {
+                                // Interpreter expects quotation on top of stack.
+                                const fb_sp = output_slot + 5;
+                                const fb_sp_const = c.ir_const_addr(ctx, fb_sp);
+                                const fb_sp_val = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, fb_sp_const);
+                                c._ir_STORE(ctx, state.sp_ptr, fb_sp_val);
+
+                                const ctx_val = if (state.preloaded_ctx_val != c.IR_UNUSED)
+                                    state.preloaded_ctx_val
+                                else blk: {
+                                    JitContextLayout.ensureInit();
+                                    const ctx_off = c.ir_const_addr(ctx, JitContextLayout.ctx_offset);
+                                    const ctx_addr2 = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
+                                    break :blk c._ir_LOAD(ctx, c.IR_ADDR, ctx_addr2);
+                                };
+                                const call_quot_fn = if (state.aot_mode)
+                                    state.call_quotation_fn
+                                else
+                                    c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
+                                const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
+                                emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, .none);
+                            }
+                            const end_fallback = c._ir_END(ctx);
+
+                            // Hot path: compiled quotation via code_ptr.
+                            c._ir_IF_FALSE(ctx, if_null);
+                            {
+                                // sp points past the copies (no quotation on stack).
+                                const hot_sp_const = c.ir_const_addr(ctx, sp.*);
+                                const hot_sp_val = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, hot_sp_const);
+                                c._ir_STORE(ctx, state.sp_ptr, hot_sp_val);
+
+                                const call_result = if (state.aot_mode)
+                                    c._ir_CALL_2(ctx, c.IR_I32, state.call_code_ptr_fn, state.jit_ctx_ptr, code_ptr_val)
+                                else
+                                    c._ir_CALL_1(ctx, c.IR_I32, code_ptr_val, state.jit_ctx_ptr);
+                                emitCallbackPostCheck(state, call_result, call_result, null, .none);
+                            }
+                            const end_compiled = c._ir_END(ctx);
+
+                            c._ir_MERGE_2(ctx, end_fallback, end_compiled);
+
+                            if (state.refresh_stack_fn != c.IR_UNUSED) {
+                                refreshCachedStackPointer(state);
+                            }
+
+                            // Quotation consumed 2 copies and pushed 1 result.
+                            // Result is at physical slot output_slot + 2.
+                            const cond_ref = emitSlotTruthiness(ctx, state.base_addr, output_slot + 2, state);
+
+                            const if_ref = c._ir_IF(ctx, cond_ref);
+
+                            c._ir_IF_TRUE(ctx, if_ref);
+                            const true_end = c._ir_END(ctx);
+
+                            c._ir_IF_FALSE(ctx, if_ref);
+                            emitCopySlot(ctx, state.base_addr, output_slot + 1, output_slot);
+                            const false_end = c._ir_END(ctx);
+
+                            c._ir_MERGE_2(ctx, true_end, false_end);
+
+                            // Write final sp.
+                            const final_sp_const = c.ir_const_addr(ctx, output_slot + 1);
+                            const final_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, final_sp_const);
+                            c._ir_STORE(ctx, state.sp_ptr, final_sp);
+
+                            sp.* = output_slot + 1;
+                            stack[output_slot] = .{ .raw_at_slot = output_slot };
+                        },
+                        else => {
+                            state.not_compilable_reason = .quotation_reification;
+                            return IrCodegenError.NotCompilable;
+                        },
+                    }
                 } else if (isBinaryOp(name)) {
                     if (sp.* < 2) return IrCodegenError.StackUnderflow;
                     sp.* -= 2;
 
-                    // div, rem, and % are integer-only; resolve both operands as i64.
-                    if (std.mem.eql(u8, name, "div")) {
-                        const a = try requireI64(stack[sp.*], state);
-                        const b = try requireI64(stack[sp.* + 1], state);
+                    const entry_a = stack[sp.*];
+                    const entry_b = stack[sp.* + 1];
+
+                    // When both operands are raw_at_slot (runtime unknowns) and the
+                    // operation supports float, emit polymorphic code that branches
+                    // on fixnum vs float at runtime instead of bailing on type mismatch.
+                    const poly_op: ?PolyArithOp = if (entry_a == .raw_at_slot and entry_b == .raw_at_slot)
+                        polyArithOpFromName(name)
+                    else
+                        null;
+
+                    if (poly_op) |op| {
+                        // Polymorphic arith writes directly to a physical slot. If any entry below the operands
+                        // aliases `dest_slot`, save dest_slot to a scratch slot first so the write doesn't
+                        // clobber the aliased value.
+                        const dest_slot = sp.*;
+                        const scratch = @max(dest_slot, @max(entry_a.raw_at_slot, entry_b.raw_at_slot)) + 1;
+                        for (0..sp.*) |j| {
+                            if (stack[j] == .raw_at_slot and stack[j].raw_at_slot == dest_slot) {
+                                emitCopySlot(ctx, base_addr, dest_slot, scratch);
+                                stack[j] = .{ .raw_at_slot = scratch };
+                                break;
+                            }
+                        }
+                        emitPolymorphicBinaryArith(state, entry_a.raw_at_slot, entry_b.raw_at_slot, dest_slot, op, instr.line);
+                        stack[sp.*] = .{ .raw_at_slot = sp.* };
+                        sp.* += 1;
+                    } else if (std.mem.eql(u8, name, "div")) {
+                        // div and rem are integer-only; resolve both operands as i64.
+                        const a = try requireI64(entry_a, state);
+                        const b = try requireI64(entry_b, state);
                         stack[sp.*] = .{ .i64_ref = emitDivision(ctx, a, b, bail_status) };
                         sp.* += 1;
                     } else if (std.mem.eql(u8, name, "rem")) {
-                        const a = try requireI64(stack[sp.*], state);
-                        const b = try requireI64(stack[sp.* + 1], state);
+                        const a = try requireI64(entry_a, state);
+                        const b = try requireI64(entry_b, state);
                         stack[sp.*] = .{ .i64_ref = emitRemainder(ctx, a, b, bail_status) };
                         sp.* += 1;
                     } else if (std.mem.eql(u8, name, "%")) {
-                        const a = try requireI64(stack[sp.*], state);
-                        const b = try requireI64(stack[sp.* + 1], state);
+                        const a = try requireI64(entry_a, state);
+                        const b = try requireI64(entry_b, state);
                         stack[sp.*] = .{ .i64_ref = emitEuclideanMod(ctx, a, b, bail_status) };
                         sp.* += 1;
                     } else {
                         // +, -, *, / support both i64 and f64 operands.
-                        const resolved = try resolveOperandPair(stack[sp.*], stack[sp.* + 1], state);
+                        const resolved = try resolveOperandPair(entry_a, entry_b, state);
                         switch (resolved) {
                             .i64_pair => |p| {
                                 if (std.mem.eql(u8, name, "+")) {
@@ -2948,7 +4348,8 @@ fn compileInstructions(
                         state.cleanup_fn;
 
                     const call_result = c._ir_CALL_1(ctx, c.IR_I32, callback_fn, ctx_val);
-                    emitCallbackPostCheck(state, call_result, call_result);
+                    const frame_kind: BuiltinTraceFrameKind = if (std.mem.eql(u8, name, "recover")) .recover else .cleanup;
+                    emitCallbackPostCheck(state, call_result, call_result, null, .{ .builtin = .{ .kind = frame_kind, .line = instr.line } });
 
                     sp.* -= 2;
                     state.dynamic_call_emitted = true;
@@ -2964,7 +4365,7 @@ fn compileInstructions(
 
                     const callback_fn = if (is_get) state.get_fn else state.with_parameter_fn;
                     const call_result = c._ir_CALL_1(ctx, c.IR_I32, callback_fn, ctx_val);
-                    emitCallbackPostCheck(state, call_result, call_result);
+                    emitCallbackPostCheck(state, call_result, call_result, null, .none);
 
                     if (is_get) {
                         // get: pops 1 param, pushes 1 value (net 0)
@@ -2993,7 +4394,7 @@ fn compileInstructions(
 
                     const opcode_const = c.ir_const_addr(ctx, @intFromEnum(opcode));
                     const call_result = c._ir_CALL_2(ctx, c.IR_I32, state.iterator_fn, ctx_val, opcode_const);
-                    emitCallbackPostCheck(state, call_result, call_result);
+                    emitCallbackPostCheck(state, call_result, call_result, null, .none);
 
                     sp.* = sp.* - effects.inputs + effects.outputs;
                     resetStackToPhysical(stack, sp.*);
@@ -3036,7 +4437,7 @@ fn compileInstructions(
                     const loop_end = c._ir_LOOP_END(ctx);
                     c.ir_set_op2(ctx, state.loop_begin_ref, loop_end);
                     state.loop_end_set = true;
-                    state.diverged = true;
+                    state.exit_kind = .loop_diverged;
 
                     // Reset abstract stack for code after this point
                     // (unreachable, but keeps state consistent)
@@ -3081,7 +4482,7 @@ fn compileInstructions(
                     c._ir_STORE(ctx, tramp_addr, target_const);
 
                     c._ir_RETURN(ctx, state.trampoline_status);
-                    state.diverged = true;
+                    state.exit_kind = .terminal_return;
 
                     sp.* = ic;
                     resetStackToPhysical(stack, sp.*);
@@ -3097,6 +4498,17 @@ fn compileInstructions(
                     if (!tryEmitInlineTypedValidateAndPromote(state, instructions, idx, stack, sp)) {
                         try emitResolvedNativeCallback(state, name, stack, sp, instr.line);
                     }
+                } else if (std.mem.eql(u8, name, "native.make-struct-instance") or
+                    std.mem.eql(u8, name, "native.struct-instance-destructure"))
+                {
+                    // Polymorphic struct operations: derive input/output counts
+                    // from the struct_type in the preceding push_literal.
+                    try emitStructNativeCall(state, instructions, idx, name, stack, sp, instr.line);
+                } else if (std.mem.eql(u8, name, "native.struct-instance-to-hash") or
+                    std.mem.eql(u8, name, "native.struct-type-predicate") or
+                    std.mem.eql(u8, name, "native.hash-to-struct"))
+                {
+                    try emitResolvedNativeCallback(state, name, stack, sp, instr.line);
                 } else {
                     // Unrecognized word: try dispatch table call if a resolver is available
                     const res = state.resolver orelse {
@@ -3114,7 +4526,14 @@ fn compileInstructions(
                     var effective_in = resolved.input_count;
                     var effective_out = resolved.output_count;
                     if (resolved.callee_effect) |callee_eff| {
-                        if (resolveRowVariableEffect(callee_eff, stack, sp.*, state.resolver)) |specialized| {
+                        const row_result = resolveRowVariableEffect(callee_eff, stack, sp.*, state.resolver) catch |err| {
+                            state.not_compilable_reason = switch (err) {
+                                error.EffectInferenceOverflow => .effect_inference_overflow,
+                                error.RowBindingOverflow => .row_binding_overflow,
+                            };
+                            return IrCodegenError.NotCompilable;
+                        };
+                        if (row_result) |specialized| {
                             effective_in = specialized.input_count;
                             effective_out = specialized.output_count;
                         } else if (state.aot_mode) {
@@ -3128,7 +4547,10 @@ fn compileInstructions(
                             const ctx_val = emitCallbackPreamble(state, sp.*);
                             emitAotWordCall(state, ctx_val, name, resolved, instr.line);
                             state.dynamic_call_emitted = true;
-                            continue;
+                            if (exitFallsThrough(state.exit_kind)) {
+                                continue;
+                            }
+                            break;
                         } else {
                             state.not_compilable_reason = .unresolvable_word;
                             return IrCodegenError.NotCompilable;
@@ -3147,11 +4569,13 @@ fn compileInstructions(
                             emitParamValidation(state, eff_ptr);
                         }
 
-                        emitNativeWordCall(state, ctx_val, resolved, instr.line);
+                        emitNativeWordCall(state, ctx_val, name, resolved, instr.line);
 
-                        // Adjust abstract stack by specialized effect
-                        sp.* = sp.* - effective_in + effective_out;
-                        resetStackToPhysical(stack, sp.*);
+                        if (exitFallsThrough(state.exit_kind)) {
+                            // Adjust abstract stack by specialized effect
+                            sp.* = sp.* - effective_in + effective_out;
+                            resetStackToPhysical(stack, sp.*);
+                        }
                     } else if (state.aot_mode) {
                         // AOT mode: direct call by name or interpreter fallback
                         if (sp.* < effective_in) return IrCodegenError.StackUnderflow;
@@ -3166,8 +4590,10 @@ fn compileInstructions(
 
                         emitAotWordCall(state, ctx_val, name, resolved, instr.line);
 
-                        sp.* = sp.* - effective_in + effective_out;
-                        resetStackToPhysical(stack, sp.*);
+                        if (exitFallsThrough(state.exit_kind)) {
+                            sp.* = sp.* - effective_in + effective_out;
+                            resetStackToPhysical(stack, sp.*);
+                        }
                     } else {
                         // Compound word: dispatch table indirect call
                         DispatchLayout.ensureInit();
@@ -3208,37 +4634,41 @@ fn compileInstructions(
                             const word_id_const = c.ir_const_addr(ctx, resolved.word_id);
                             const line_const = c.ir_const_addr(ctx, instr.line);
                             const fb_result = c._ir_CALL_3(ctx, c.IR_I32, state.interpreted_call_fn, ctx_val2, word_id_const, line_const);
-                            emitCallbackPostCheck(state, fb_result, state.error_propagate_status);
+                            emitCallbackPostCheck(state, fb_result, state.error_propagate_status, if (resolved.never_returns) state.error_propagate_status else null, .none);
                         }
-                        const end_fallback = c._ir_END(ctx);
+                        const end_fallback = if (resolved.never_returns) c.IR_UNUSED else c._ir_END(ctx);
 
                         // Hot path: callee is compiled, call directly
                         c._ir_IF_FALSE(ctx, if_null);
                         {
                             const call_result = c._ir_CALL_1(ctx, c.IR_I32, callee_code_ptr, state.jit_ctx_ptr);
-                            emitCallbackPostCheck(state, call_result, call_result);
+                            emitCallbackPostCheck(state, call_result, call_result, if (resolved.never_returns) state.error_propagate_status else null, .{ .named = .{ .name = name, .line = instr.line } });
                         }
-                        const end_compiled = c._ir_END(ctx);
+                        if (resolved.never_returns) {
+                            state.exit_kind = .terminal_return;
+                        } else {
+                            const end_compiled = c._ir_END(ctx);
+                            c._ir_MERGE_2(ctx, end_fallback, end_compiled);
 
-                        c._ir_MERGE_2(ctx, end_fallback, end_compiled);
+                            // Both branches called emitCallbackPostCheck which
+                            // updated state.items_ptr/base_addr to branch-local
+                            // IR refs. Re-LOAD after the merge so subsequent
+                            // code uses refs that dominate this point.
+                            if (state.refresh_stack_fn != c.IR_UNUSED) {
+                                refreshCachedStackPointer(state);
+                            }
 
-                        // Both branches called emitCallbackPostCheck which
-                        // updated state.items_ptr/base_addr to branch-local
-                        // IR refs. Re-LOAD after the merge so subsequent
-                        // code uses refs that dominate this point.
-                        if (state.refresh_stack_fn != c.IR_UNUSED) {
-                            refreshCachedStackPointer(state);
+                            // Adjust abstract stack based on specialized effect
+                            sp.* = sp.* - effective_in + effective_out;
+                            resetStackToPhysical(stack, sp.*);
                         }
-
-                        // Adjust abstract stack based on specialized effect
-                        sp.* = sp.* - effective_in + effective_out;
-                        resetStackToPhysical(stack, sp.*);
                     }
                 }
             },
         }
 
         if (sp.* > state.peak_sp) state.peak_sp = @intCast(sp.*);
+        if (!exitFallsThrough(state.exit_kind)) break;
     }
 }
 
@@ -3366,12 +4796,13 @@ const PreScanFlags = struct {
     needs_iterators: bool = false,
     needs_native_call: bool = false,
     needs_param_validation: bool = false,
+    needs_poly_fallback: bool = false,
 
     fn needsErrorPropagation(self: PreScanFlags) bool {
         return self.needs_error_handling or self.needs_safepoint or
             self.needs_dynamic_vars or self.needs_iterators or
             self.needs_native_call or self.needs_dispatch or
-            self.needs_param_validation;
+            self.needs_param_validation or self.needs_poly_fallback;
     }
 };
 
@@ -3391,6 +4822,9 @@ fn preScanInstructions(
                 }
             },
             .call_word => |name| {
+                if (polyArithOpFromName(name) != null or isComparisonOp(name)) {
+                    flags.needs_poly_fallback = true;
+                }
                 if (isLoopOp(name)) {
                     flags.needs_safepoint = true;
                 } else if (isErrorHandlingOp(name)) {
@@ -3403,6 +4837,8 @@ fn preScanInstructions(
                     if (iteratorEffects(opcode).dynamic) {
                         flags.needs_param_validation = true;
                     }
+                } else if (isStructNativeOp(name)) {
+                    flags.needs_dispatch = true;
                 } else if (!isSupportedOp(name) and !isStackOp(name)) {
                     if (resolver) |res| {
                         if (res.resolve(name, res.user_data)) |resolved| {
@@ -3468,8 +4904,6 @@ fn compileWordPass(
 ) IrCodegenError!CompileWordPassResult {
     ValueLayout.ensureInit();
 
-    if (input_count > 8) return IrCodegenError.NotCompilable;
-
     // Pre-scan: check if any call_word needs dispatch table resolution
     // or contains loops (which need safepoints).
     var scan_flags = PreScanFlags{};
@@ -3531,15 +4965,23 @@ fn compileWordPass(
     else
         c.IR_UNUSED;
 
-    const native_call_fn = if (scan_flags.needs_native_call)
+    const native_call_fn = if (scan_flags.needs_native_call or scan_flags.needs_poly_fallback)
         c.ir_const_addr(&ctx, @intFromPtr(&jitNativeCall))
     else
         c.IR_UNUSED;
 
-    const interpreted_call_fn = if (scan_flags.needs_dispatch)
+    const interpreted_call_fn = if (scan_flags.needs_dispatch or scan_flags.needs_poly_fallback)
         c.ir_const_addr(&ctx, @intFromPtr(&jitInterpretedCall))
     else
         c.IR_UNUSED;
+
+    // Error-reporting callbacks: set jit_pending_error and return 2.
+    const type_mismatch_error_fn = c.ir_const_addr(&ctx, @intFromPtr(&jitTypeMismatchError));
+    const overflow_error_fn = c.ir_const_addr(&ctx, @intFromPtr(&jitOverflowError));
+    const div_zero_error_fn = c.ir_const_addr(&ctx, @intFromPtr(&jitDivisionByZeroError));
+    const underflow_error_fn = c.ir_const_addr(&ctx, @intFromPtr(&jitStackUnderflowError));
+    const append_word_trace_frame_fn = c.ir_const_addr(&ctx, @intFromPtr(&jitAppendNamedTraceFrame));
+    const append_builtin_trace_frame_fn = c.ir_const_addr(&ctx, @intFromPtr(&jitAppendBuiltinTraceFrame));
 
     // jitRefreshStack is emitted unconditionally: any callback in the body
     // may reallocate ctx.stack, so emitCallbackPostCheck refreshes regardless
@@ -3579,7 +5021,8 @@ fn compileWordPass(
             const ensure_failed = c.ir_fold2(&ctx, c.IR_OPT(c.IR_NE, c.IR_BOOL), ensure_status, ok_status);
             const if_oom = c._ir_IF(&ctx, ensure_failed);
             c._ir_IF_TRUE_cold(&ctx, if_oom);
-            c._ir_RETURN(&ctx, bail_status);
+            // jitEnsureStackCapacity returns 2 (error_propagate) on OOM.
+            c._ir_RETURN(&ctx, ensure_status);
             c._ir_IF_FALSE(&ctx, if_oom);
             // Re-LOAD items_ptr after the call. IR treats calls as memory
             // clobbers, so this LOAD is not CSE'd against the original.
@@ -3616,7 +5059,10 @@ fn compileWordPass(
 
     // Initialize inputs as raw_at_slot entries. Tag checking and unboxing
     // happen lazily at use sites (e.g., when arithmetic needs a fixnum).
-    var stack: [64]StackEntry = undefined;
+    const stack_alloc = std.heap.page_allocator;
+    const stack_depth: usize = if (known_peak) |peak| @as(usize, peak) else estimateStackDepth(instructions, input_count);
+    const stack = stack_alloc.alloc(StackEntry, stack_depth) catch return IrCodegenError.OutOfMemory;
+    defer stack_alloc.free(stack);
     var sp: usize = 0;
     for (0..input_count) |_| {
         stack[sp] = .{ .raw_at_slot = sp };
@@ -3624,6 +5070,7 @@ fn compileWordPass(
     }
 
     var state = CompileState{
+        .allocator = stack_alloc,
         .ctx = &ctx,
         .base_addr = base_addr,
         .tag_offset_const = tag_offset_const,
@@ -3656,9 +5103,15 @@ fn compileWordPass(
         .validate_params_fn = validate_params_fn,
         .interp_ctx = interp_ctx,
         .error_propagate_status = error_propagate_status,
+        .type_mismatch_error_fn = type_mismatch_error_fn,
+        .overflow_error_fn = overflow_error_fn,
+        .div_zero_error_fn = div_zero_error_fn,
+        .underflow_error_fn = underflow_error_fn,
+        .append_word_trace_frame_fn = append_word_trace_frame_fn,
+        .append_builtin_trace_frame_fn = append_builtin_trace_frame_fn,
         .peak_sp = @intCast(input_count),
         .stack_effect = stack_effect,
-        .quotation_slots = buildQuotationSlotMap(stack_effect),
+        .quotation_slots = buildQuotationSlotMap(stack_effect) orelse return IrCodegenError.NotCompilable,
     };
 
     // If this word contains a self-tail-call, wrap the body in a LOOP_BEGIN
@@ -3684,26 +5137,28 @@ fn compileWordPass(
         state.trampoline_status = c.ir_const_i32(&ctx, 3);
     }
 
-    try compileInstructions(&state, instructions, &stack, &sp);
+    try compileInstructions(&state, instructions, stack, &sp);
 
-    if (state.diverged) {
+    if (state.exit_kind == .loop_diverged) {
         // All paths loop back (no base case fell through).
         // Emit unreachable fallback return.
         c._ir_RETURN(&ctx, ok_status);
+    } else if (state.exit_kind == .terminal_return) {
+        // A terminal callback or trampoline already emitted the return.
     } else if (state.dynamic_call_emitted) {
         // The callee updated sp_ptr and the physical stack directly.
         // Just return success.
         c._ir_RETURN(&ctx, ok_status);
-    } else if (hasRowRegion(&stack, sp)) {
+    } else if (hasRowRegion(stack, sp)) {
         // Row region present: flush any entries above it to physical memory,
         // update sp_ptr, and return success.
-        flushToPhysicalStack(&state, &stack, sp);
+        flushToPhysicalStack(&state, stack, sp);
         const final_sp_const = c.ir_const_addr(&ctx, sp);
         const final_sp = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, final_sp_const);
         c._ir_STORE(&ctx, state.sp_ptr, final_sp);
         c._ir_RETURN(&ctx, ok_status);
     } else {
-        try emitEpilogue(&state, &stack, sp, input_count, output_count);
+        try emitEpilogue(&state, stack, sp, input_count, output_count);
     }
 
     // Discovery pass: the IR we just built is throwaway. Skip JIT and let
@@ -3776,8 +5231,6 @@ pub fn emitWordC(
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
     ValueLayout.ensureInit();
 
-    if (input_count > 8) return IrCodegenError.NotCompilable;
-
     const c_name = try mangleWordName(name, allocator);
     defer allocator.free(c_name);
 
@@ -3810,6 +5263,17 @@ pub fn emitWordC(
 
     const bail_status = c.ir_const_i32(&ctx, 1);
     const ok_status = c.ir_const_i32(&ctx, 0);
+    const error_propagate_status = c.ir_const_i32(&ctx, 2);
+
+    const proto_1arg = c.ir_proto_1(&ctx, 0, c.IR_I32, c.IR_ADDR);
+    const proto_3arg = c.ir_proto_3(&ctx, 0, c.IR_I32, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR);
+    const proto_4arg = c.ir_proto_4(&ctx, 0, c.IR_I32, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR);
+    const type_mismatch_error_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitTypeMismatchError"), proto_1arg);
+    const overflow_error_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitOverflowError"), proto_1arg);
+    const div_zero_error_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitDivisionByZeroError"), proto_1arg);
+    const underflow_error_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitStackUnderflowError"), proto_1arg);
+    const append_word_trace_frame_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "onez_append_named_trace_frame"), proto_4arg);
+    const append_builtin_trace_frame_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitAppendBuiltinTraceFrame"), proto_3arg);
 
     const sp_val = c._ir_LOAD(&ctx, c.IR_ADDR, sp_ptr);
 
@@ -3836,7 +5300,9 @@ pub fn emitWordC(
     const base_byte_offset = c.ir_fold2(&ctx, c.IR_OPT(c.IR_MUL, c.IR_ADDR), base_idx, value_size_const);
     const base_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), items_ptr, base_byte_offset);
 
-    var stack: [64]StackEntry = undefined;
+    const stack_depth: usize = estimateStackDepth(instructions, input_count);
+    const stack = try allocator.alloc(StackEntry, stack_depth);
+    defer allocator.free(stack);
     var sp: usize = 0;
     for (0..input_count) |_| {
         stack[sp] = .{ .raw_at_slot = sp };
@@ -3844,6 +5310,7 @@ pub fn emitWordC(
     }
 
     var state = CompileState{
+        .allocator = allocator,
         .ctx = &ctx,
         .base_addr = base_addr,
         .tag_offset_const = tag_offset_const,
@@ -3862,29 +5329,46 @@ pub fn emitWordC(
         .base_idx = base_idx,
         .value_size_const = value_size_const,
         .jit_ctx_ptr = jit_ctx_ptr,
+        .error_propagate_status = error_propagate_status,
+        .type_mismatch_error_fn = type_mismatch_error_fn,
+        .overflow_error_fn = overflow_error_fn,
+        .div_zero_error_fn = div_zero_error_fn,
+        .underflow_error_fn = underflow_error_fn,
+        .append_word_trace_frame_fn = append_word_trace_frame_fn,
+        .append_builtin_trace_frame_fn = append_builtin_trace_frame_fn,
     };
 
-    try compileInstructions(&state, instructions, &stack, &sp);
+    try compileInstructions(&state, instructions, stack, &sp);
 
-    if (state.diverged) {
+    if (state.exit_kind == .loop_diverged) {
         c._ir_RETURN(&ctx, ok_status);
+    } else if (state.exit_kind == .terminal_return) {
+        // Terminal control flow already emitted the return.
     } else if (state.dynamic_call_emitted) {
         c._ir_RETURN(&ctx, ok_status);
-    } else if (hasRowRegion(&stack, sp)) {
-        flushToPhysicalStack(&state, &stack, sp);
+    } else if (hasRowRegion(stack, sp)) {
+        flushToPhysicalStack(&state, stack, sp);
         const final_sp_const = c.ir_const_addr(&ctx, sp);
         const final_sp = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, final_sp_const);
         c._ir_STORE(&ctx, state.sp_ptr, final_sp);
         c._ir_RETURN(&ctx, ok_status);
     } else {
-        try emitEpilogue(&state, &stack, sp, input_count, output_count);
+        try emitEpilogue(&state, stack, sp, input_count, output_count);
     }
 
     // emit as C source with stdint.h preamble
     const body = try ir_mod.emitC(&ctx, c_name.ptr, allocator);
     errdefer allocator.free(body);
 
-    const preamble = "#include <stdint.h>\n#include <stdbool.h>\n\n";
+    const preamble =
+        "#include <stdint.h>\n#include <stdbool.h>\n\n" ++
+        "extern int32_t jitTypeMismatchError(uintptr_t ctx);\n" ++
+        "extern int32_t jitOverflowError(uintptr_t ctx);\n" ++
+        "extern int32_t jitDivisionByZeroError(uintptr_t ctx);\n" ++
+        "extern int32_t jitStackUnderflowError(uintptr_t ctx);\n" ++
+        "extern int32_t jitAppendNamedTraceFrame(uintptr_t ctx, uintptr_t name_ptr, uintptr_t name_len, uintptr_t line);\n" ++
+        "extern int32_t jitAppendBuiltinTraceFrame(uintptr_t ctx, uintptr_t frame_kind, uintptr_t line);\n" ++
+        "static int32_t onez_append_named_trace_frame(uintptr_t ctx, const char *name, uintptr_t len, uintptr_t line) { return jitAppendNamedTraceFrame(ctx, (uintptr_t)name, len, line); }\n\n";
     const result = try allocator.alloc(u8, preamble.len + body.len);
     @memcpy(result[0..preamble.len], preamble);
     @memcpy(result[preamble.len..], body);
@@ -3908,12 +5392,13 @@ pub fn emitWordCAot(
     aot_compiled_names: *const std.StringHashMapUnmanaged(u32),
     string_literals: ?*std.ArrayListUnmanaged(AotStringLiteral),
     quotation_literals: ?*std.ArrayListUnmanaged(AotQuotationLiteral),
+    array_literals: ?*std.ArrayListUnmanaged(AotArrayLiteral),
     allocator: Allocator,
     stack_effect: ?*const StackEffect,
     reason_out: ?*?NotCompilableReason,
     quotation_id_map: ?*const std.AutoHashMapUnmanaged(usize, u32),
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
-    return emitWordCAotWithCName(instructions, input_count, output_count, name, null, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, allocator, stack_effect, reason_out, quotation_id_map);
+    return emitWordCAotWithCName(instructions, input_count, output_count, name, null, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, reason_out, quotation_id_map);
 }
 
 /// Like emitWordCAot but with a pre-mangled C function name override.
@@ -3930,19 +5415,20 @@ fn emitWordCAotWithCName(
     aot_compiled_names: *const std.StringHashMapUnmanaged(u32),
     string_literals: ?*std.ArrayListUnmanaged(AotStringLiteral),
     quotation_literals: ?*std.ArrayListUnmanaged(AotQuotationLiteral),
+    array_literals: ?*std.ArrayListUnmanaged(AotArrayLiteral),
     allocator: Allocator,
     stack_effect: ?*const StackEffect,
     reason_out: ?*?NotCompilableReason,
     quotation_id_map: ?*const std.AutoHashMapUnmanaged(usize, u32),
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
     var reason: ?NotCompilableReason = null;
-    const discovered = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, allocator, stack_effect, null, &reason, quotation_id_map) catch |err| {
+    const discovered = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, null, &reason, quotation_id_map) catch |err| {
         if (reason_out) |ro| ro.* = reason;
         return err;
     };
     if (discovered.body) |b| allocator.free(b);
     reason = null;
-    const result = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, allocator, stack_effect, discovered.peak_stack_depth, &reason, quotation_id_map) catch |err| {
+    const result = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, discovered.peak_stack_depth, &reason, quotation_id_map) catch |err| {
         if (reason_out) |ro| ro.* = reason;
         return err;
     };
@@ -3965,6 +5451,7 @@ fn emitWordCAotPass(
     aot_compiled_names: *const std.StringHashMapUnmanaged(u32),
     string_literals: ?*std.ArrayListUnmanaged(AotStringLiteral),
     quotation_literals: ?*std.ArrayListUnmanaged(AotQuotationLiteral),
+    array_literals: ?*std.ArrayListUnmanaged(AotArrayLiteral),
     allocator: Allocator,
     stack_effect: ?*const StackEffect,
     known_peak: ?u32,
@@ -3972,11 +5459,6 @@ fn emitWordCAotPass(
     quotation_id_map: ?*const std.AutoHashMapUnmanaged(usize, u32),
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)!EmitWordCAotPassResult {
     ValueLayout.ensureInit();
-
-    if (input_count > 8) {
-        if (nc_reason_out) |ro| ro.* = .too_many_inputs;
-        return IrCodegenError.NotCompilable;
-    }
 
     const c_name = if (c_name_override) |override|
         try allocator.dupeZ(u8, override)
@@ -4057,7 +5539,7 @@ fn emitWordCAotPass(
     else
         c.IR_UNUSED;
 
-    const interpreted_call_fn = if (scan_flags.needs_dispatch or scan_flags.needs_native_call)
+    const interpreted_call_fn = if (scan_flags.needs_dispatch or scan_flags.needs_native_call or scan_flags.needs_poly_fallback)
         c.ir_const_func(&ctx, c.ir_str(&ctx, "jitInterpretedCall"), proto_3arg)
     else
         c.IR_UNUSED;
@@ -4081,7 +5563,13 @@ fn emitWordCAotPass(
         c.IR_UNUSED;
 
     const call_quotation_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitCallQuotation"), proto_1arg);
+    const call_code_ptr_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitCallCodePtr"), proto_2arg);
 
+    // Error-reporting callbacks: set jit_pending_error and return 2.
+    const type_mismatch_error_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitTypeMismatchError"), proto_1arg);
+    const overflow_error_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitOverflowError"), proto_1arg);
+    const div_zero_error_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitDivisionByZeroError"), proto_1arg);
+    const underflow_error_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitStackUnderflowError"), proto_1arg);
     const bail_status = c.ir_const_i32(&ctx, 1);
     const ok_status = c.ir_const_i32(&ctx, 0);
     const error_propagate_status = c.ir_const_i32(&ctx, 2);
@@ -4106,7 +5594,8 @@ fn emitWordCAotPass(
             const ensure_failed = c.ir_fold2(&ctx, c.IR_OPT(c.IR_NE, c.IR_BOOL), ensure_status, ok_status);
             const if_oom = c._ir_IF(&ctx, ensure_failed);
             c._ir_IF_TRUE_cold(&ctx, if_oom);
-            c._ir_RETURN(&ctx, bail_status);
+            // jitEnsureStackCapacity returns 2 (error_propagate) on OOM.
+            c._ir_RETURN(&ctx, ensure_status);
             c._ir_IF_FALSE(&ctx, if_oom);
             // Re-load items_ptr from the JitContext since ensureStackCapacity
             // may have grown the backing slice and moved the pointer.
@@ -4137,7 +5626,9 @@ fn emitWordCAotPass(
     const base_byte_offset = c.ir_fold2(&ctx, c.IR_OPT(c.IR_MUL, c.IR_ADDR), base_idx, value_size_const);
     const base_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), items_ptr_after_check, base_byte_offset);
 
-    var stack_buf: [64]StackEntry = undefined;
+    const stack_depth: usize = if (known_peak) |peak| @as(usize, peak) else estimateStackDepth(instructions, input_count);
+    const stack_buf = allocator.alloc(StackEntry, stack_depth) catch return IrCodegenError.OutOfMemory;
+    defer allocator.free(stack_buf);
     var sp: usize = 0;
     for (0..input_count) |_| {
         stack_buf[sp] = .{ .raw_at_slot = sp };
@@ -4145,6 +5636,7 @@ fn emitWordCAotPass(
     }
 
     var state = CompileState{
+        .allocator = allocator,
         .ctx = &ctx,
         .base_addr = base_addr,
         .tag_offset_const = tag_offset_const,
@@ -4175,17 +5667,29 @@ fn emitWordCAotPass(
         .refresh_stack_fn = refresh_stack_fn,
         .validate_params_fn = validate_params_fn,
         .error_propagate_status = error_propagate_status,
+        .type_mismatch_error_fn = type_mismatch_error_fn,
+        .overflow_error_fn = overflow_error_fn,
+        .div_zero_error_fn = div_zero_error_fn,
+        .underflow_error_fn = underflow_error_fn,
+        .append_word_trace_frame_fn = c.IR_UNUSED,
+        .append_builtin_trace_frame_fn = c.IR_UNUSED,
         .aot_mode = true,
         .aot_compiled_names = aot_compiled_names,
         .aot_proto_1arg = proto_1arg,
         .aot_proto_2arg = proto_2arg,
         .call_quotation_fn = call_quotation_fn,
+        .call_code_ptr_fn = call_code_ptr_fn,
         .preloaded_ctx_val = preloaded_ctx_val,
         .aot_string_literals = string_literals,
         .aot_quotation_literals = quotation_literals,
+        .aot_array_literals = array_literals,
         .aot_quotation_id_map = quotation_id_map,
+        .peak_sp = @intCast(input_count),
         .stack_effect = stack_effect,
-        .quotation_slots = buildQuotationSlotMap(stack_effect),
+        .quotation_slots = buildQuotationSlotMap(stack_effect) orelse {
+            if (nc_reason_out) |ro| ro.* = .quotation_slot_overflow;
+            return IrCodegenError.NotCompilable;
+        },
     };
 
     // Self-tail-call detection for AOT
@@ -4202,26 +5706,39 @@ fn emitWordCAotPass(
         }
     }
 
-    compileInstructions(&state, instructions, &stack_buf, &sp) catch |err| {
-        if (err == IrCodegenError.NotCompilable) {
-            if (nc_reason_out) |ro| ro.* = state.not_compilable_reason;
-        }
-        return err;
-    };
+    // Built-in word bodies: emit custom IR instead of compiling the body.
+    if (std.mem.eql(u8, name, "choose")) {
+        emitChooseBuiltin(&state, stack_buf, &sp) catch |err| {
+            if (err == IrCodegenError.NotCompilable) {
+                if (nc_reason_out) |ro| ro.* = state.not_compilable_reason;
+            }
+            return err;
+        };
+    } else {
+        compileInstructions(&state, instructions, stack_buf, &sp) catch |err| {
+            if (err == IrCodegenError.NotCompilable) {
+                if (nc_reason_out) |ro| ro.* = state.not_compilable_reason;
+            }
+            return err;
+        };
+    }
 
-    if (state.diverged) {
+    if (state.exit_kind == .loop_diverged) {
         c._ir_RETURN(&ctx, ok_status);
+    } else if (state.exit_kind == .terminal_return) {
+        // Terminal control flow already emitted the return.
     } else if (state.error_handler_terminal) {
         // The error handler callback (jitRecover/jitCleanup) updated sp_ptr
         // and the physical stack directly. Return success, matching the JIT path.
         c._ir_RETURN(&ctx, ok_status);
-    } else if (state.dynamic_call_emitted or hasRowRegion(&stack_buf, sp)) {
+    } else if (state.dynamic_call_emitted or hasRowRegion(stack_buf, sp)) {
         // Dynamic quotation calls or unresolved row regions mean the
-        // stack shape is unknown. Reject for interpreter fallback.
-        if (nc_reason_out) |ro| ro.* = .post_compile_reject;
-        return IrCodegenError.NotCompilable;
+        // stack shape is determined at runtime by native callbacks.
+        // Return success; the caller resolves row variables at the call
+        // site and adjusts sp accordingly.
+        c._ir_RETURN(&ctx, ok_status);
     } else {
-        try emitEpilogue(&state, &stack_buf, sp, input_count, output_count);
+        try emitEpilogue(&state, stack_buf, sp, input_count, output_count);
     }
 
     // Discovery pass: skip C emission, let the caller re-run with the peak.
@@ -4303,12 +5820,26 @@ pub fn emitProgramC(
     try out.appendSlice(allocator, "extern int32_t jitEnsureStackCapacity(uintptr_t jit_ctx, uintptr_t needed);\n");
     try out.appendSlice(allocator, "extern int32_t jitValidateParamEffects(uintptr_t ctx, uintptr_t effect_ptr);\n");
     try out.appendSlice(allocator, "extern int32_t jitCallQuotation(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitCallCodePtr(uintptr_t jit_ctx, uintptr_t code_ptr);\n");
+    try out.appendSlice(allocator, "extern int32_t jitTypeMismatchError(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitOverflowError(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitDivisionByZeroError(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitStackUnderflowError(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitAppendNamedTraceFrame(uintptr_t ctx, uintptr_t name_ptr, uintptr_t name_len, uintptr_t line);\n");
+    try out.appendSlice(allocator, "extern int32_t jitAppendBuiltinTraceFrame(uintptr_t ctx, uintptr_t frame_kind, uintptr_t line);\n");
+    try out.appendSlice(allocator, "static int32_t onez_append_named_trace_frame(uintptr_t ctx, const char *name, uintptr_t len, uintptr_t line) { return jitAppendNamedTraceFrame(ctx, (uintptr_t)name, len, line); }\n");
     try out.appendSlice(allocator, "extern int32_t jitPushString(uintptr_t ctx, uintptr_t str_ptr, uintptr_t str_len);\n");
     try out.appendSlice(allocator, "extern int32_t jitPushSymbol(uintptr_t ctx, uintptr_t str_ptr, uintptr_t str_len);\n");
     try out.appendSlice(allocator, "extern int32_t jitPushQuotation(uintptr_t ctx, uintptr_t data, uintptr_t len, uintptr_t dest, uintptr_t quotation_id);\n");
     try out.appendSlice(allocator, "static int32_t onez_push_string(uintptr_t ctx, const char *str, uintptr_t len) { return jitPushString(ctx, (uintptr_t)str, len); }\n");
     try out.appendSlice(allocator, "static int32_t onez_push_symbol(uintptr_t ctx, const char *str, uintptr_t len) { return jitPushSymbol(ctx, (uintptr_t)str, len); }\n");
     try out.appendSlice(allocator, "static int32_t onez_push_quotation(uintptr_t ctx, const unsigned char *data, uintptr_t len, uintptr_t dest, uintptr_t quotation_id) { return jitPushQuotation(ctx, (uintptr_t)data, len, dest, quotation_id); }\n");
+    try out.appendSlice(allocator, "extern int32_t jitPushWordLiteral(uintptr_t ctx, uintptr_t name_ptr, uintptr_t name_len);\n");
+    try out.appendSlice(allocator, "static int32_t onez_push_word_literal(uintptr_t ctx, const char *name, uintptr_t len) { return jitPushWordLiteral(ctx, (uintptr_t)name, len); }\n");
+    try out.appendSlice(allocator, "extern int32_t jitPushStructType(uintptr_t ctx, uintptr_t name_ptr, uintptr_t name_len);\n");
+    try out.appendSlice(allocator, "static int32_t onez_push_struct_type(uintptr_t ctx, const char *name, uintptr_t len) { return jitPushStructType(ctx, (uintptr_t)name, len); }\n");
+    try out.appendSlice(allocator, "extern int32_t jitPushArray(uintptr_t ctx, uintptr_t data_ptr, uintptr_t data_len);\n");
+    try out.appendSlice(allocator, "static int32_t onez_push_array(uintptr_t ctx, const unsigned char *data, uintptr_t len) { return jitPushArray(ctx, (uintptr_t)data, len); }\n");
 
     // Runtime entry point externs
     try out.appendSlice(allocator,
@@ -4342,6 +5873,7 @@ pub fn emitProgramC(
                 .word_id = entry.word_id,
                 .input_count = entry.input_count,
                 .output_count = entry.output_count,
+                .never_returns = entry.never_returns,
             };
             if (entry.stack_effect) |*eff| {
                 if (stack_effect_mod.hasAnyRowVariable(eff.*)) {
@@ -4381,13 +5913,16 @@ pub fn emitProgramC(
             &compiled_names,
             null,
             null,
+            null,
             allocator,
             if (w.stack_effect != null) &w.stack_effect.? else null,
             &reason,
             null,
-        ) catch {
+        ) catch |err| {
             if (reason) |r| {
                 try failure_reasons.put(allocator, w.name, r);
+            } else if (err == IrCodegenError.StackUnderflow or err == IrCodegenError.StackShapeMismatch) {
+                try failure_reasons.put(allocator, w.name, .abstract_stack_underflow);
             }
             continue;
         };
@@ -4409,6 +5944,7 @@ pub fn emitProgramC(
             resolver,
             null,
             &compiled_names,
+            null,
             null,
             null,
             allocator,
@@ -4436,6 +5972,10 @@ pub fn emitProgramC(
     var quotation_literals: std.ArrayListUnmanaged(AotQuotationLiteral) = .{};
     defer quotation_literals.deinit(std.heap.page_allocator);
 
+    // Array/hash literal table populated during pass 2.
+    var array_literals: std.ArrayListUnmanaged(AotArrayLiteral) = .{};
+    defer array_literals.deinit(std.heap.page_allocator);
+
     // Pass 2a: compile with only the compilable set
     var compiled_bodies: std.ArrayListUnmanaged(struct { word_id: u32, body: []u8 }) = .{};
     defer {
@@ -4458,6 +5998,7 @@ pub fn emitProgramC(
             &compilable_names,
             &string_literals,
             &quotation_literals,
+            &array_literals,
             allocator,
             if (w.stack_effect != null) &w.stack_effect.? else null,
             null,
@@ -4492,6 +6033,7 @@ pub fn emitProgramC(
             &compilable_names,
             &string_literals,
             &quotation_literals,
+            &array_literals,
             allocator,
             null,
             null,
@@ -4512,7 +6054,7 @@ pub fn emitProgramC(
         for (words) |w| {
             if (w.is_native) continue;
             if (w.stack_effect == null) continue;
-            const slot_map = buildQuotationSlotMap(&w.stack_effect.?);
+            const slot_map = buildQuotationSlotMap(&w.stack_effect.?) orelse continue;
             try collectQuotationFallbacks(
                 &w.stack_effect.?,
                 &slot_map,
@@ -4637,6 +6179,25 @@ pub fn emitProgramC(
         try out.appendSlice(allocator, "};\n");
     }
     if (quotation_literals.items.len > 0) {
+        try out.appendSlice(allocator, "\n");
+    }
+
+    // 3.7. Array/hash literal constants
+    for (array_literals.items, 0..) |lit, lit_idx| {
+        var idx_buf: [20]u8 = undefined;
+        const idx_str = std.fmt.bufPrint(&idx_buf, "{d}", .{lit_idx}) catch unreachable;
+        try out.appendSlice(allocator, "static const unsigned char onez_arr_");
+        try out.appendSlice(allocator, idx_str);
+        try out.appendSlice(allocator, "[] = {");
+        for (lit.data, 0..) |byte, bi| {
+            if (bi > 0) try out.appendSlice(allocator, ",");
+            var byte_buf: [4]u8 = undefined;
+            const byte_str = std.fmt.bufPrint(&byte_buf, "{d}", .{byte}) catch unreachable;
+            try out.appendSlice(allocator, byte_str);
+        }
+        try out.appendSlice(allocator, "};\n");
+    }
+    if (array_literals.items.len > 0) {
         try out.appendSlice(allocator, "\n");
     }
 
@@ -4937,14 +6498,97 @@ fn emitCallbackPreamble(state: *CompileState, sp: usize) c.ir_ref {
 /// unconditional -- cheaper than auditing every callback for push safety,
 /// and keeps the invariant "items_ptr is live after any callback" trivially
 /// maintained as new callbacks are added.
-fn emitCallbackPostCheck(state: *CompileState, call_result: c.ir_ref, return_status: c.ir_ref) void {
+const CurrentTraceFrame = union(enum) {
+    none,
+    named: struct {
+        name: []const u8,
+        line: usize,
+    },
+    builtin: struct {
+        kind: BuiltinTraceFrameKind,
+        line: usize,
+    },
+};
+
+fn emitBuiltinTraceFrame(state: *CompileState, kind: BuiltinTraceFrameKind, line: usize) void {
+    if (state.append_builtin_trace_frame_fn == c.IR_UNUSED) return;
+    const ctx_val = if (state.preloaded_ctx_val != c.IR_UNUSED)
+        state.preloaded_ctx_val
+    else blk: {
+        JitContextLayout.ensureInit();
+        const ctx_off = c.ir_const_addr(state.ctx, JitContextLayout.ctx_offset);
+        const ctx_addr = c.ir_fold2(state.ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
+        break :blk c._ir_LOAD(state.ctx, c.IR_ADDR, ctx_addr);
+    };
+    const kind_const = c.ir_const_addr(state.ctx, @intFromEnum(kind));
+    const line_const = c.ir_const_addr(state.ctx, line);
+    _ = c._ir_CALL_3(state.ctx, c.IR_I32, state.append_builtin_trace_frame_fn, ctx_val, kind_const, line_const);
+}
+
+fn emitWordTraceFrame(state: *CompileState, word_name: []const u8, line: usize) void {
+    if (state.append_word_trace_frame_fn == c.IR_UNUSED) return;
+    const ctx_val = if (state.preloaded_ctx_val != c.IR_UNUSED)
+        state.preloaded_ctx_val
+    else blk: {
+        JitContextLayout.ensureInit();
+        const ctx_off = c.ir_const_addr(state.ctx, JitContextLayout.ctx_offset);
+        const ctx_addr = c.ir_fold2(state.ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
+        break :blk c._ir_LOAD(state.ctx, c.IR_ADDR, ctx_addr);
+    };
+    const name_ptr = if (state.aot_mode) blk: {
+        const lit_id = if (state.aot_string_literals) |lits| lits.items.len else 0;
+        if (state.aot_string_literals) |lits| {
+            lits.append(std.heap.page_allocator, .{
+                .data = word_name,
+                .is_symbol = false,
+            }) catch return;
+        }
+        var sym_buf: [32]u8 = undefined;
+        const sym_name = std.fmt.bufPrint(&sym_buf, "onez_lit_{d}", .{lit_id}) catch unreachable;
+        break :blk c.ir_const_func(state.ctx, c.ir_strl(state.ctx, &sym_buf, sym_name.len), 0);
+    } else c.ir_const_addr(state.ctx, @intFromPtr(word_name.ptr));
+    const name_len_const = c.ir_const_addr(state.ctx, word_name.len);
+    const line_const = c.ir_const_addr(state.ctx, line);
+    _ = c._ir_CALL_4(state.ctx, c.IR_I32, state.append_word_trace_frame_fn, ctx_val, name_ptr, name_len_const, line_const);
+}
+
+fn emitActiveInlineTraceFrames(state: *CompileState) void {
+    var i = state.inline_trace_frame_count;
+    while (i > 0) {
+        i -= 1;
+        const frame = state.inline_trace_frames[i];
+        emitBuiltinTraceFrame(state, frame.kind, frame.line);
+    }
+}
+
+fn emitCallbackPostCheck(
+    state: *CompileState,
+    call_result: c.ir_ref,
+    return_status: c.ir_ref,
+    terminal_success_status: ?c.ir_ref,
+    current_trace_frame: CurrentTraceFrame,
+) void {
     const ctx = state.ctx;
     const zero_status = c.ir_const_i32(ctx, 0);
     const call_failed = c.ir_fold2(ctx, c.IR_OPT(c.IR_NE, c.IR_BOOL), call_result, zero_status);
     const if_bail = c._ir_IF(ctx, call_failed);
     c._ir_IF_TRUE_cold(ctx, if_bail);
+    if (traceFramesEnabled(state)) {
+        switch (current_trace_frame) {
+            .none => {},
+            .named => |frame| if (frame.line != 0) emitWordTraceFrame(state, frame.name, frame.line),
+            .builtin => |frame| if (frame.line != 0) emitBuiltinTraceFrame(state, frame.kind, frame.line),
+        }
+        emitActiveInlineTraceFrames(state);
+    }
     c._ir_RETURN(ctx, return_status);
     c._ir_IF_FALSE(ctx, if_bail);
+
+    if (terminal_success_status) |status| {
+        c._ir_RETURN(ctx, status);
+        state.exit_kind = .terminal_return;
+        return;
+    }
 
     // Hot-path continue: refresh cached stack pointer in case the callback
     // reallocated ctx.stack.items. See refreshCachedStackPointer.
@@ -4982,24 +6626,24 @@ fn emitSafepointCall(state: *CompileState) void {
         break :blk c._ir_LOAD(state.ctx, c.IR_ADDR, ctx_addr);
     };
     const call_result = c._ir_CALL_1(state.ctx, c.IR_I32, state.safepoint_fn, ctx_val);
-    emitCallbackPostCheck(state, call_result, state.error_propagate_status);
+    emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
 }
 
 /// Emit a native word call. In JIT mode, calls through jitNativeCall with
 /// the baked function pointer. In AOT mode, calls through jitInterpretedCall
 /// with the word ID since native function pointers are not available at C
 /// compile time.
-fn emitNativeWordCall(state: *CompileState, ctx_val: c.ir_ref, resolved: ResolvedWord, line: usize) void {
+fn emitNativeWordCall(state: *CompileState, ctx_val: c.ir_ref, name: []const u8, resolved: ResolvedWord, line: usize) void {
     const ictx = state.ctx;
     if (state.aot_mode) {
         const word_id_const = c.ir_const_addr(ictx, resolved.word_id);
         const line_const = c.ir_const_addr(ictx, line);
         const call_result = c._ir_CALL_3(ictx, c.IR_I32, state.interpreted_call_fn, ctx_val, word_id_const, line_const);
-        emitCallbackPostCheck(state, call_result, state.error_propagate_status);
+        emitCallbackPostCheck(state, call_result, state.error_propagate_status, if (resolved.never_returns) state.error_propagate_status else null, .none);
     } else {
         const fn_ptr_const = c.ir_const_addr(ictx, resolved.native_fn_ptr.?);
         const call_result = c._ir_CALL_2(ictx, c.IR_I32, state.native_call_fn, ctx_val, fn_ptr_const);
-        emitCallbackPostCheck(state, call_result, call_result);
+        emitCallbackPostCheck(state, call_result, call_result, if (resolved.never_returns) state.error_propagate_status else null, .{ .named = .{ .name = name, .line = line } });
     }
 }
 
@@ -5015,7 +6659,7 @@ fn emitAotWordCall(state: *CompileState, ctx_val: c.ir_ref, name: []const u8, re
             defer std.heap.page_allocator.free(mangled);
             const callee_fn = c.ir_const_func(ictx, c.ir_str(ictx, mangled.ptr), state.aot_proto_1arg);
             const call_result = c._ir_CALL_1(ictx, c.IR_I32, callee_fn, state.jit_ctx_ptr);
-            emitCallbackPostCheck(state, call_result, call_result);
+            emitCallbackPostCheck(state, call_result, call_result, if (resolved.never_returns) state.error_propagate_status else null, .{ .named = .{ .name = name, .line = line } });
             return;
         }
     }
@@ -5023,7 +6667,7 @@ fn emitAotWordCall(state: *CompileState, ctx_val: c.ir_ref, name: []const u8, re
     const word_id_const = c.ir_const_addr(ictx, resolved.word_id);
     const line_const = c.ir_const_addr(ictx, line);
     const call_result = c._ir_CALL_3(ictx, c.IR_I32, state.interpreted_call_fn, ctx_val, word_id_const, line_const);
-    emitCallbackPostCheck(state, call_result, state.error_propagate_status);
+    emitCallbackPostCheck(state, call_result, state.error_propagate_status, if (resolved.never_returns) state.error_propagate_status else null, .none);
 }
 
 /// Emit a parameter effect validation call at the current IR position.
@@ -5041,7 +6685,7 @@ fn emitParamValidation(state: *CompileState, effect_ptr: usize) void {
     };
     const effect_const = c.ir_const_addr(state.ctx, effect_ptr);
     const call_result = c._ir_CALL_2(state.ctx, c.IR_I32, state.validate_params_fn, ctx_val, effect_const);
-    emitCallbackPostCheck(state, call_result, state.error_propagate_status);
+    emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
 }
 
 // =============================================================================
@@ -5176,6 +6820,16 @@ export fn jitCallQuotation(ctx_raw: usize) callconv(.c) i32 {
     return 0;
 }
 
+/// Call a compiled quotation body via its code_ptr. Used in AOT mode where
+/// the IR C backend cannot emit indirect calls through loaded addresses
+/// (they are typed as uintptr_t). This thin wrapper casts code_ptr to the
+/// proper function pointer type and dispatches.
+export fn jitCallCodePtr(jit_ctx_raw: usize, code_ptr_raw: usize) callconv(.c) i32 {
+    if (code_ptr_raw == 0) return 1;
+    const func: *const fn (usize) callconv(.c) i32 = @ptrFromInt(code_ptr_raw);
+    return func(jit_ctx_raw);
+}
+
 /// Push a string literal onto the stack. The string data is at `str_ptr`
 /// with length `str_len`. The runtime copies the data into a managed allocation.
 export fn jitPushString(ctx_raw: usize, str_ptr: usize, str_len: usize) callconv(.c) i32 {
@@ -5209,6 +6863,84 @@ export fn jitPushSymbol(ctx_raw: usize, str_ptr: usize, str_len: usize) callconv
     return 0;
 }
 
+/// Push a word's literal value onto the stack. The word must be a single
+/// push_literal instruction (type words, enum variants, parameter definitions).
+/// The name is at `name_ptr` with length `name_len`. The runtime looks up the
+/// word in the dictionary and pushes its literal value.
+export fn jitPushWordLiteral(ctx_raw: usize, name_ptr: usize, name_len: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const src: [*]const u8 = @ptrFromInt(name_ptr);
+    const name = src[0..name_len];
+    const word = ctx.lookupWord(name) orelse {
+        ctx.jit_pending_error = error.WordNotFound;
+        return 2;
+    };
+    switch (word.action) {
+        .compound => |instrs| {
+            if (instrs.len == 1) {
+                switch (instrs[0].op) {
+                    .push_literal => |val| {
+                        ctx.stack.push(val) catch {
+                            ctx.jit_pending_error = error.OutOfMemory;
+                            return 2;
+                        };
+                        return 0;
+                    },
+                    else => {},
+                }
+            }
+        },
+        .native, .host_callback => {},
+    }
+    ctx.jit_pending_error = error.TypeMismatch;
+    return 2;
+}
+
+/// Push a struct_type value onto the stack by looking up the constructor word
+/// "make-{name}" and extracting the struct_type from its first instruction.
+/// Used by AOT-compiled struct words whose struct_type pointer is only valid
+/// at compile time.
+export fn jitPushStructType(ctx_raw: usize, name_ptr: usize, name_len: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const src: [*]const u8 = @ptrFromInt(name_ptr);
+    const struct_name = src[0..name_len];
+
+    // Build "make-{name}" to look up the constructor word
+    var buf: [256]u8 = undefined;
+    const ctor_name = std.fmt.bufPrint(&buf, "make-{s}", .{struct_name}) catch {
+        ctx.jit_pending_error = error.Overflow;
+        return 2;
+    };
+
+    const word = ctx.lookupWord(ctor_name) orelse {
+        ctx.jit_pending_error = error.WordNotFound;
+        return 2;
+    };
+    switch (word.action) {
+        .compound => |instrs| {
+            if (instrs.len >= 1) {
+                switch (instrs[0].op) {
+                    .push_literal => |val| {
+                        if (val == .struct_type) {
+                            ctx.stack.push(val) catch {
+                                ctx.jit_pending_error = error.OutOfMemory;
+                                return 2;
+                            };
+                            return 0;
+                        }
+                    },
+                    else => {},
+                }
+            }
+        },
+        .native, .host_callback => {},
+    }
+    ctx.jit_pending_error = error.TypeMismatch;
+    return 2;
+}
+
 /// Materialize a quotation literal at a specific memory address. The serialized
 /// instruction data is at `data_ptr` with length `data_len`. The runtime
 /// deserializes into an Instruction slice and writes the quotation Value to
@@ -5231,6 +6963,26 @@ export fn jitPushQuotation(ctx_raw: usize, data_ptr: usize, data_len: usize, des
         }
     }
     dest.* = .{ .quotation = .{ .instructions = instructions, .code_ptr = code_ptr } };
+    return 0;
+}
+
+/// Deserialize an array or hash literal from its serialized byte representation
+/// and push it onto the stack. The val_tag in the serialized data determines
+/// whether an array or hash is constructed.
+export fn jitPushArray(ctx_raw: usize, data_ptr: usize, data_len: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const src: [*]const u8 = @ptrFromInt(data_ptr);
+    const alloc = ctx.quotationAllocator();
+    var offset: usize = 0;
+    const val = deserializeValueAt(src[0..data_len], &offset, alloc) catch {
+        ctx.jit_pending_error = error.OutOfMemory;
+        return 2;
+    };
+    ctx.stack.push(val) catch {
+        ctx.jit_pending_error = error.OutOfMemory;
+        return 2;
+    };
     return 0;
 }
 
@@ -5259,21 +7011,85 @@ export fn jitRefreshStack(jit_ctx_raw: usize) callconv(.c) i32 {
 /// `executeCompiled` entered the initial frame. Recursive
 /// compiled-to-compiled calls bypass `executeCompiled`'s capacity
 /// reservation, so each compiled entry must re-check and grow the stack
-/// itself. Returns 0 on success, 1 on OOM.
+/// itself. Returns 0 on success, 2 (error_propagate) on OOM.
 export fn jitEnsureStackCapacity(jit_ctx_raw: usize, needed: usize) callconv(.c) i32 {
-    if (jit_ctx_raw == 0) return 1;
+    if (jit_ctx_raw == 0) return 2;
     const jc: *JitContext = @ptrFromInt(jit_ctx_raw);
     // Fast path: capacity already suffices, so there is nothing to do and
     // ctx does not need to be dereferenced. This keeps unit tests that pass
     // a sentinel ctx working.
     if (needed <= jc.capacity) return 0;
     const ctx_raw: usize = @intFromPtr(jc.ctx);
-    if (ctx_raw == 0 or ctx_raw % @alignOf(Context) != 0) return 1;
+    if (ctx_raw == 0 or ctx_raw % @alignOf(Context) != 0) return 2;
     const ctx: *Context = @ptrCast(@alignCast(jc.ctx));
-    ctx.stack.items.ensureTotalCapacity(ctx.stack.allocator, needed) catch return 1;
+    ctx.stack.items.ensureTotalCapacity(ctx.stack.allocator, needed) catch {
+        ctx.jit_pending_error = error.OutOfMemory;
+        return 2;
+    };
     jc.items_ptr = ctx.stack.items.items.ptr;
     jc.capacity = ctx.stack.items.capacity;
     return 0;
+}
+
+/// Error-reporting callbacks for compiled code. Each sets jit_pending_error
+/// and returns 2 (error_propagate) so the compiled function can propagate
+/// the error without bailing.
+fn setJitError(ctx_raw: usize, err: anyerror) i32 {
+    if (ctx_raw == 0 or ctx_raw % @alignOf(Context) != 0) return 2;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    ctx.jit_pending_error = err;
+    return 2;
+}
+
+export fn jitAppendNamedTraceFrame(
+    ctx_raw: usize,
+    name_ptr_raw: usize,
+    name_len_raw: usize,
+    line_raw: usize,
+) callconv(.c) i32 {
+    if (ctx_raw == 0) return 0;
+    if (name_ptr_raw == 0) return 0;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const name_ptr: [*]const u8 = @ptrFromInt(name_ptr_raw);
+    const word_name = name_ptr[0..name_len_raw];
+    const source = ctx.jit_trace_source orelse ctx.current_source;
+    ctx.appendPendingSyntheticErrorFrame(word_name, source, @intCast(line_raw));
+    return 0;
+}
+
+export fn jitAppendBuiltinTraceFrame(
+    ctx_raw: usize,
+    frame_kind_raw: usize,
+    line_raw: usize,
+) callconv(.c) i32 {
+    if (ctx_raw == 0) return 0;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const kind: BuiltinTraceFrameKind = std.meta.intToEnum(BuiltinTraceFrameKind, frame_kind_raw) catch return 0;
+    const word_name = switch (kind) {
+        .if_op => "if",
+        .call => "call",
+        .recover => "recover",
+        .cleanup => "cleanup",
+    };
+    const source = ctx.jit_trace_source orelse ctx.current_source;
+    ctx.appendPendingSyntheticErrorFrame(word_name, source, @intCast(line_raw));
+    return 0;
+}
+
+export fn jitOverflowError(ctx_raw: usize) callconv(.c) i32 {
+    return setJitError(ctx_raw, error.Overflow);
+}
+
+export fn jitDivisionByZeroError(ctx_raw: usize) callconv(.c) i32 {
+    return setJitError(ctx_raw, error.DivisionByZero);
+}
+
+export fn jitStackUnderflowError(ctx_raw: usize) callconv(.c) i32 {
+    return setJitError(ctx_raw, error.StackUnderflow);
+}
+
+export fn jitTypeMismatchError(ctx_raw: usize) callconv(.c) i32 {
+    return setJitError(ctx_raw, error.TypeMismatch);
 }
 
 export fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize, line_raw: usize) callconv(.c) i32 {
@@ -5288,6 +7104,9 @@ export fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize, line_raw: usize
         return 1;
     };
     const word_name = entry.word_name;
+    if (bail_stats_mod.enabled) {
+        bail_stats_mod.global.recordInterpretedCall(word_id, word_name);
+    }
     const word = ctx.lookupWord(word_name) orelse return 1;
 
     ctx.pushCallFrame(word_name, ctx.current_source, @intCast(line_raw), 0);
@@ -5399,6 +7218,9 @@ pub const ExecResult = enum {
 /// .bail if the compiled function signals a type mismatch or overflow, in
 /// which case the stack is unchanged.
 pub fn executeCompiled(ctx: *Context, word_id: u32) ExecResult {
+    ctx.clearPendingSyntheticErrorFrames();
+    const saved_trace_source = ctx.jit_trace_source;
+    defer ctx.jit_trace_source = saved_trace_source;
     const entry = ctx.jit_dispatch.get(word_id) orelse blk: {
         var parent = ctx.parent_context;
         while (parent) |p| : (parent = p.parent_context) {
@@ -5407,6 +7229,11 @@ pub fn executeCompiled(ctx: *Context, word_id: u32) ExecResult {
         return .bail;
     };
     var code_ptr = entry.code_ptr orelse return .bail;
+    if (ctx.lookupWord(entry.word_name)) |word| {
+        ctx.jit_trace_source = word.source_file orelse ctx.current_source;
+    } else {
+        ctx.jit_trace_source = ctx.current_source;
+    }
 
     // Compiled code writes directly to the stack array without bounds checks.
     // Ensure enough capacity for the peak stack depth reached during the compiled function's execution.
@@ -5443,6 +7270,11 @@ pub fn executeCompiled(ctx: *Context, word_id: u32) ExecResult {
             ctx.stack.items.items.len = saved_sp;
             return .bail;
         };
+        if (ctx.lookupWord(target_entry.word_name)) |word| {
+            ctx.jit_trace_source = word.source_file orelse ctx.current_source;
+        } else {
+            ctx.jit_trace_source = ctx.current_source;
+        }
         // Re-read items_ptr/capacity in case stack was reallocated
         jit_ctx.items_ptr = ctx.stack.items.items.ptr;
         jit_ctx.capacity = ctx.stack.items.capacity;
@@ -5452,7 +7284,15 @@ pub fn executeCompiled(ctx: *Context, word_id: u32) ExecResult {
 
     const result = ExecResult.fromStatus(status);
     if (result == .bail) {
+        ctx.clearPendingSyntheticErrorFrames();
+        if (bail_stats_mod.enabled) {
+            const entry_name = if (ctx.jit_dispatch.get(word_id)) |e| e.word_name else "?";
+            bail_stats_mod.global.recordBail(word_id, entry_name);
+        }
         ctx.stack.items.items.len = saved_sp;
+    }
+    if (result != .error_propagate) {
+        ctx.clearPendingSyntheticErrorFrames();
     }
     return result;
 }
@@ -5591,7 +7431,9 @@ test "compiled direct call preserves aliased lower stack values" {
     try testing.expectEqual(@as(i64, 10), out);
 }
 
-test "overflow bails out" {
+test "overflow bails out on non-polymorphic path" {
+    // When one operand is a compile-time i64 literal, the non-polymorphic
+    // path is taken which still uses bail_status for overflow.
     const instrs = makeInstructions(.{ std.math.maxInt(i64), "+" });
     const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
@@ -5603,7 +7445,7 @@ test "overflow bails out" {
     try testing.expectEqual(std.math.maxInt(i64), out);
 }
 
-test "overflow preserves sp" {
+test "overflow preserves sp on non-polymorphic path" {
     const instrs = makeInstructions(.{ std.math.maxInt(i64), "+" });
     const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
@@ -5616,26 +7458,28 @@ test "overflow preserves sp" {
     try testing.expectEqual(@as(usize, 1), sp);
 }
 
-test "division by zero bails out" {
+test "division by zero returns error_propagate" {
     const instrs = makeInstructions(.{"/"});
     const result = try compileWord(&instrs, 2, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
     var out: i64 = undefined;
-    try testing.expectEqual(@as(i32, 1), callCompiled(func, &.{ 10, 0 }, &out));
+    // Div-by-zero goes to native fallback; without a resolver it returns error_propagate (2).
+    try testing.expectEqual(@as(i32, 2), callCompiled(func, &.{ 10, 0 }, &out));
     try testing.expectEqual(@as(i32, 0), callCompiled(func, &.{ 10, 2 }, &out));
     try testing.expectEqual(@as(i64, 5), out);
 }
 
-test "division minInt/-1 bails out" {
+test "division minInt/-1 returns error_propagate" {
     const instrs = makeInstructions(.{"/"});
     const result = try compileWord(&instrs, 2, 1, null, null, null, null, null);
     defer result.jit_buf.deinit();
 
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
     var out: i64 = undefined;
-    try testing.expectEqual(@as(i32, 1), callCompiled(func, &.{ std.math.minInt(i64), -1 }, &out));
+    // minInt/-1 overflow goes to native fallback; without a resolver it returns error_propagate (2).
+    try testing.expectEqual(@as(i32, 2), callCompiled(func, &.{ std.math.minInt(i64), -1 }, &out));
 }
 
 test "bail on non-fixnum input" {
@@ -5647,6 +7491,8 @@ test "bail on non-fixnum input" {
     var values = [_]Value{.{ .string = "hello" }};
     var sp: usize = 1;
     const status = callCompiledValues(func, &values, &sp);
+    // requireI64 tag check still bails (will be converted when comparisons
+    // get polymorphic support).
     try testing.expectEqual(@as(i32, 1), status);
     try testing.expectEqual(@as(usize, 1), sp);
 }
@@ -5748,7 +7594,7 @@ test "compile unit literal" {
     try testing.expect(values[0] == .unit);
 }
 
-test "arithmetic on opaque operand bails at runtime" {
+test "arithmetic on opaque operand returns error_propagate" {
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = .{ .string = "hello" } }, .line = 1 },
         .{ .op = .{ .call_word = "+" }, .line = 2 },
@@ -5761,8 +7607,8 @@ test "arithmetic on opaque operand bails at runtime" {
     values[0] = .{ .fixnum = 1 };
     var sp: usize = 1;
     const status = callCompiledValues(func, &values, &sp);
-    try testing.expectEqual(@as(i32, 1), status);
-    try testing.expectEqual(@as(usize, 1), sp);
+    // Non-numeric operand goes to native fallback; without a resolver returns error_propagate.
+    try testing.expectEqual(@as(i32, 2), status);
 }
 
 test "bail on float input to arithmetic" {
@@ -5981,6 +7827,27 @@ test "compile non-fixnum literal swap" {
     try testing.expect(std.mem.eql(u8, "bbb", values[0].string));
     try testing.expect(values[1] == .string);
     try testing.expect(std.mem.eql(u8, "aaa", values[1].string));
+}
+
+test "compile literal + input swap" {
+    // ( n -- literal n )
+    // literal boxed onto slot 0 must never destroy the input before the raw_at_slot copy reads it
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 0 } }, .line = 1 },
+        .{ .op = .{ .call_word = "swap" }, .line = 2 },
+    };
+    const result = try compileWord(&instrs, 1, 2, null, null, null, null, null);
+    defer result.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
+    var values: [4]Value = undefined;
+    values[0] = .{ .fixnum = 42 };
+    var sp: usize = 1;
+    const status = callCompiledValues(func, &values, &sp);
+    try testing.expectEqual(@as(i32, 0), status);
+    try testing.expectEqual(@as(usize, 2), sp);
+    try testing.expectEqual(@as(i64, 0), values[0].fixnum);
+    try testing.expectEqual(@as(i64, 42), values[1].fixnum);
 }
 
 test "compile = comparison" {
@@ -6508,7 +8375,7 @@ test "compile inline virtual-unwrap" {
     try testing.expectEqual(@as(i64, 42), values[0].fixnum);
 }
 
-test "inline virtual-unwrap bails on wrong vtype" {
+test "inline virtual-unwrap returns error_propagate on wrong vtype" {
     var vtype_a = VirtualType{ .name = "type-a", .inner_type = "fixnum" };
     var vtype_b = VirtualType{ .name = "type-b", .inner_type = "fixnum" };
     var inner_val = Value{ .fixnum = 99 };
@@ -6527,10 +8394,10 @@ test "inline virtual-unwrap bails on wrong vtype" {
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
     var values: [4]Value = undefined;
     var sp: usize = 0;
-    try testing.expectEqual(@as(i32, 1), callCompiledValues(func, &values, &sp));
+    try testing.expectEqual(@as(i32, 2), callCompiledValues(func, &values, &sp));
 }
 
-test "inline virtual-unwrap bails on non-tagged value" {
+test "inline virtual-unwrap returns error_propagate on non-tagged value" {
     var vtype = VirtualType{ .name = "test-vt", .inner_type = "fixnum" };
     const vtype_ptr: i64 = @intCast(@intFromPtr(&vtype));
 
@@ -6545,7 +8412,7 @@ test "inline virtual-unwrap bails on non-tagged value" {
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
     var values = [_]Value{ .{ .fixnum = 123 }, .unit, .unit, .unit };
     var sp: usize = 1;
-    try testing.expectEqual(@as(i32, 1), callCompiledValues(func, &values, &sp));
+    try testing.expectEqual(@as(i32, 2), callCompiledValues(func, &values, &sp));
 }
 
 test "inline virtual-unwrap on input parameter" {
@@ -6665,7 +8532,7 @@ test "inline struct-field-get on input parameter" {
     try testing.expectEqual(@as(i64, 77), values[0].fixnum);
 }
 
-test "inline struct-field-get bails on non-struct value" {
+test "inline struct-field-get returns error_propagate on non-struct value" {
     var st = StructType{ .name = "point", .fields = &.{ "x", "y" } };
 
     const instrs = [_]Instruction{
@@ -6680,10 +8547,10 @@ test "inline struct-field-get bails on non-struct value" {
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
     var values = [_]Value{ .{ .fixnum = 123 }, .unit, .unit, .unit };
     var sp: usize = 1;
-    try testing.expectEqual(@as(i32, 1), callCompiledValues(func, &values, &sp));
+    try testing.expectEqual(@as(i32, 2), callCompiledValues(func, &values, &sp));
 }
 
-test "inline struct-field-get bails on wrong struct type" {
+test "inline struct-field-get returns error_propagate on wrong struct type" {
     var st_a = StructType{ .name = "point", .fields = &.{ "x", "y" } };
     var st_b = StructType{ .name = "color", .fields = &.{ "r", "g" } };
     var fields = [_]Value{ .{ .fixnum = 42 }, .{ .fixnum = 99 } };
@@ -6701,7 +8568,7 @@ test "inline struct-field-get bails on wrong struct type" {
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
     var values = [_]Value{ .{ .struct_instance = &instance }, .unit, .unit, .unit };
     var sp: usize = 1;
-    try testing.expectEqual(@as(i32, 1), callCompiledValues(func, &values, &sp));
+    try testing.expectEqual(@as(i32, 2), callCompiledValues(func, &values, &sp));
 }
 
 test "compile inline typed-validate-and-promote with fixnum" {
@@ -6752,7 +8619,7 @@ test "compile inline typed-validate-and-promote with float" {
     try testing.expectEqual(@as(f64, 3.14), values[0].float);
 }
 
-test "inline typed-validate-and-promote bails on type mismatch" {
+test "inline typed-validate-and-promote returns error_propagate on type mismatch" {
     var fixnum_tv = TypeValue{ .name = "fixnum", .descriptor = null };
     var type_params = [_]*const TypeValue{&fixnum_tv};
     var vt = VirtualType{ .name = "array(fixnum)", .inner_type = "array", .type_params = &type_params };
@@ -6769,7 +8636,7 @@ test "inline typed-validate-and-promote bails on type mismatch" {
     const func: CompiledFn = @ptrCast(@alignCast(result.code_ptr));
     var values = [_]Value{ .{ .float = 1.5 }, .unit, .unit, .unit };
     var sp: usize = 1;
-    try testing.expectEqual(@as(i32, 1), callCompiledValues(func, &values, &sp));
+    try testing.expectEqual(@as(i32, 2), callCompiledValues(func, &values, &sp));
 }
 
 test "inline typed-validate-and-promote no-op when no type_params" {
@@ -6943,6 +8810,7 @@ test "emitWordCAot emits named callback for safepoint" {
         &compiled_names,
         null,
         null,
+        null,
         testing.allocator,
         null,
         null,
@@ -6977,6 +8845,7 @@ test "emitWordCAot basic arithmetic" {
         &compiled_names,
         null,
         null,
+        null,
         testing.allocator,
         null,
         null,
@@ -6988,6 +8857,41 @@ test "emitWordCAot basic arithmetic" {
     try testing.expect(std.mem.indexOf(u8, source, "return") != null);
     // No preamble -- caller adds it
     try testing.expect(!std.mem.startsWith(u8, source, "#include"));
+}
+
+test "emitWordCAot quotation call emits code_ptr dispatch" {
+    // A word that takes a quotation parameter and calls it. The AOT codegen
+    // should emit jitCallCodePtr for the hot path (compiled quotation) and
+    // jitCallQuotation for the cold path (uncompiled fallback).
+    const instrs = makeInstructions(.{"call"});
+    var compiled_names: std.StringHashMapUnmanaged(u32) = .{};
+    defer compiled_names.deinit(testing.allocator);
+
+    const source = emitWordCAot(
+        &instrs,
+        1,
+        0,
+        "apply",
+        null,
+        null,
+        &compiled_names,
+        null,
+        null,
+        null,
+        testing.allocator,
+        null,
+        null,
+        null,
+    ) catch |err| {
+        if (err == error.NotCompilable) return;
+        return err;
+    };
+    defer testing.allocator.free(source);
+
+    // Hot path: compiled quotation dispatch via jitCallCodePtr
+    try testing.expect(std.mem.indexOf(u8, source, "jitCallCodePtr") != null);
+    // Cold path: interpreter fallback via jitCallQuotation
+    try testing.expect(std.mem.indexOf(u8, source, "jitCallQuotation") != null);
 }
 
 test "emitProgramC generates complete C source" {
@@ -7163,8 +9067,8 @@ test "QuotationSlotMap add and findSlot" {
     try testing.expectEqual(@as(usize, 0), map.len);
     try testing.expect(map.findSlot(0) == null);
 
-    map.add(.{ .slot = 1, .input_count = 1, .output_count = 1 });
-    map.add(.{ .slot = 3, .input_count = 2, .output_count = 0 });
+    try testing.expect(map.add(.{ .slot = 1, .input_count = 1, .output_count = 1 }));
+    try testing.expect(map.add(.{ .slot = 3, .input_count = 2, .output_count = 0 }));
     try testing.expectEqual(@as(usize, 2), map.len);
 
     const info1 = map.findSlot(1).?;
@@ -7194,7 +9098,7 @@ test "buildQuotationSlotMap with concrete effect" {
         .outputs = &[_]StackEffectParam{.{ .name = "seq'" }},
     };
 
-    const map = buildQuotationSlotMap(&effect);
+    const map = buildQuotationSlotMap(&effect).?;
     try testing.expectEqual(@as(usize, 1), map.len);
 
     const info = map.findSlot(1).?;
@@ -7219,7 +9123,7 @@ test "buildQuotationSlotMap skips row-variable effects" {
         .outputs = &[_]StackEffectParam{.{ .name = "..b", .is_row_variable = true }},
     };
 
-    const map = buildQuotationSlotMap(&effect);
+    const map = buildQuotationSlotMap(&effect).?;
     try testing.expectEqual(@as(usize, 0), map.len);
 }
 
@@ -7245,7 +9149,7 @@ test "buildQuotationSlotMap mixed concrete and row-variable" {
         },
     };
 
-    const map = buildQuotationSlotMap(&effect);
+    const map = buildQuotationSlotMap(&effect).?;
     try testing.expectEqual(@as(usize, 1), map.len);
 
     // pred is concrete slot 0 (first non-row-variable input)
@@ -7258,7 +9162,7 @@ test "buildQuotationSlotMap mixed concrete and row-variable" {
 }
 
 test "buildQuotationSlotMap with null effect" {
-    const map = buildQuotationSlotMap(null);
+    const map = buildQuotationSlotMap(null).?;
     try testing.expectEqual(@as(usize, 0), map.len);
 }
 
@@ -7345,7 +9249,7 @@ test "concrete quotation effect adjusts sp for consuming call" {
 
 test "inferQuotationEffect: empty body" {
     const instrs = makeInstructions(.{});
-    const eff = inferQuotationEffect(&instrs, null);
+    const eff = inferQuotationEffect(&instrs, null) catch unreachable;
     try testing.expect(eff != null);
     try testing.expectEqual(@as(u8, 0), eff.?.input_count);
     try testing.expectEqual(@as(u8, 0), eff.?.output_count);
@@ -7353,7 +9257,7 @@ test "inferQuotationEffect: empty body" {
 
 test "inferQuotationEffect: push literal only" {
     const instrs = makeInstructions(.{@as(i64, 42)});
-    const eff = inferQuotationEffect(&instrs, null);
+    const eff = inferQuotationEffect(&instrs, null) catch unreachable;
     try testing.expect(eff != null);
     try testing.expectEqual(@as(u8, 0), eff.?.input_count);
     try testing.expectEqual(@as(u8, 1), eff.?.output_count);
@@ -7362,7 +9266,7 @@ test "inferQuotationEffect: push literal only" {
 test "inferQuotationEffect: 2 * (double)" {
     // [ 2 * ] expects one input (multiplied by 2) and produces one output.
     const instrs = makeInstructions(.{ @as(i64, 2), "*" });
-    const eff = inferQuotationEffect(&instrs, null);
+    const eff = inferQuotationEffect(&instrs, null) catch unreachable;
     try testing.expect(eff != null);
     try testing.expectEqual(@as(u8, 1), eff.?.input_count);
     try testing.expectEqual(@as(u8, 1), eff.?.output_count);
@@ -7371,7 +9275,7 @@ test "inferQuotationEffect: 2 * (double)" {
 test "inferQuotationEffect: dup *" {
     // [ dup * ] squares the top value: (1 -- 1).
     const instrs = makeInstructions(.{ "dup", "*" });
-    const eff = inferQuotationEffect(&instrs, null);
+    const eff = inferQuotationEffect(&instrs, null) catch unreachable;
     try testing.expect(eff != null);
     try testing.expectEqual(@as(u8, 1), eff.?.input_count);
     try testing.expectEqual(@as(u8, 1), eff.?.output_count);
@@ -7380,7 +9284,7 @@ test "inferQuotationEffect: dup *" {
 test "inferQuotationEffect: +" {
     // [ + ] takes two inputs and produces one: (2 -- 1).
     const instrs = makeInstructions(.{"+"});
-    const eff = inferQuotationEffect(&instrs, null);
+    const eff = inferQuotationEffect(&instrs, null) catch unreachable;
     try testing.expect(eff != null);
     try testing.expectEqual(@as(u8, 2), eff.?.input_count);
     try testing.expectEqual(@as(u8, 1), eff.?.output_count);
@@ -7389,7 +9293,7 @@ test "inferQuotationEffect: +" {
 test "inferQuotationEffect: drop" {
     // [ drop ] consumes one: (1 -- 0).
     const instrs = makeInstructions(.{"drop"});
-    const eff = inferQuotationEffect(&instrs, null);
+    const eff = inferQuotationEffect(&instrs, null) catch unreachable;
     try testing.expect(eff != null);
     try testing.expectEqual(@as(u8, 1), eff.?.input_count);
     try testing.expectEqual(@as(u8, 0), eff.?.output_count);
@@ -7398,7 +9302,7 @@ test "inferQuotationEffect: drop" {
 test "inferQuotationEffect: swap" {
     // [ swap ] rearranges two: (2 -- 2).
     const instrs = makeInstructions(.{"swap"});
-    const eff = inferQuotationEffect(&instrs, null);
+    const eff = inferQuotationEffect(&instrs, null) catch unreachable;
     try testing.expect(eff != null);
     try testing.expectEqual(@as(u8, 2), eff.?.input_count);
     try testing.expectEqual(@as(u8, 2), eff.?.output_count);
@@ -7407,7 +9311,7 @@ test "inferQuotationEffect: swap" {
 test "inferQuotationEffect: over" {
     // [ over ] copies second: (2 -- 3).
     const instrs = makeInstructions(.{"over"});
-    const eff = inferQuotationEffect(&instrs, null);
+    const eff = inferQuotationEffect(&instrs, null) catch unreachable;
     try testing.expect(eff != null);
     try testing.expectEqual(@as(u8, 2), eff.?.input_count);
     try testing.expectEqual(@as(u8, 3), eff.?.output_count);
@@ -7415,13 +9319,13 @@ test "inferQuotationEffect: over" {
 
 test "inferQuotationEffect: t and f literals" {
     const instrs_t = makeInstructions(.{"t"});
-    const eff_t = inferQuotationEffect(&instrs_t, null);
+    const eff_t = inferQuotationEffect(&instrs_t, null) catch unreachable;
     try testing.expect(eff_t != null);
     try testing.expectEqual(@as(u8, 0), eff_t.?.input_count);
     try testing.expectEqual(@as(u8, 1), eff_t.?.output_count);
 
     const instrs_f = makeInstructions(.{"f"});
-    const eff_f = inferQuotationEffect(&instrs_f, null);
+    const eff_f = inferQuotationEffect(&instrs_f, null) catch unreachable;
     try testing.expect(eff_f != null);
     try testing.expectEqual(@as(u8, 0), eff_f.?.input_count);
     try testing.expectEqual(@as(u8, 1), eff_f.?.output_count);
@@ -7430,7 +9334,7 @@ test "inferQuotationEffect: t and f literals" {
 test "inferQuotationEffect: abs" {
     // [ abs ] is (1 -- 1).
     const instrs = makeInstructions(.{"abs"});
-    const eff = inferQuotationEffect(&instrs, null);
+    const eff = inferQuotationEffect(&instrs, null) catch unreachable;
     try testing.expect(eff != null);
     try testing.expectEqual(@as(u8, 1), eff.?.input_count);
     try testing.expectEqual(@as(u8, 1), eff.?.output_count);
@@ -7438,7 +9342,7 @@ test "inferQuotationEffect: abs" {
 
 test "inferQuotationEffect: comparison ops" {
     const instrs = makeInstructions(.{">"});
-    const eff = inferQuotationEffect(&instrs, null);
+    const eff = inferQuotationEffect(&instrs, null) catch unreachable;
     try testing.expect(eff != null);
     try testing.expectEqual(@as(u8, 2), eff.?.input_count);
     try testing.expectEqual(@as(u8, 1), eff.?.output_count);
@@ -7453,7 +9357,7 @@ test "inferQuotationEffect: call on literal quotation" {
         .{ .op = .{ .push_literal = inner_val }, .line = 1 },
         .{ .op = .{ .call_word = "call" }, .line = 2 },
     };
-    const eff = inferQuotationEffect(&outer, null);
+    const eff = inferQuotationEffect(&outer, null) catch unreachable;
     try testing.expect(eff != null);
     try testing.expectEqual(@as(u8, 0), eff.?.input_count);
     try testing.expectEqual(@as(u8, 1), eff.?.output_count);
@@ -7462,7 +9366,7 @@ test "inferQuotationEffect: call on literal quotation" {
 test "inferQuotationEffect: call on unknown quotation returns null" {
     // [ call ] alone: TOS is unknown, so we can't infer.
     const instrs = makeInstructions(.{"call"});
-    const eff = inferQuotationEffect(&instrs, null);
+    const eff = inferQuotationEffect(&instrs, null) catch unreachable;
     try testing.expect(eff == null);
 }
 
@@ -7481,7 +9385,7 @@ test "inferQuotationEffect: if with matching branches" {
         .{ .op = .{ .push_literal = false_val }, .line = 4 },
         .{ .op = .{ .call_word = "if" }, .line = 5 },
     };
-    const eff = inferQuotationEffect(&instrs, null);
+    const eff = inferQuotationEffect(&instrs, null) catch unreachable;
     try testing.expect(eff != null);
     try testing.expectEqual(@as(u8, 1), eff.?.input_count);
     try testing.expectEqual(@as(u8, 1), eff.?.output_count);
@@ -7498,13 +9402,13 @@ test "inferQuotationEffect: if with mismatched branches returns null" {
         .{ .op = .{ .push_literal = false_val }, .line = 2 },
         .{ .op = .{ .call_word = "if" }, .line = 3 },
     };
-    const eff = inferQuotationEffect(&instrs, null);
+    const eff = inferQuotationEffect(&instrs, null) catch unreachable;
     try testing.expect(eff == null);
 }
 
 test "inferQuotationEffect: unknown word without resolver returns null" {
     const instrs = makeInstructions(.{"some-unknown-word"});
-    const eff = inferQuotationEffect(&instrs, null);
+    const eff = inferQuotationEffect(&instrs, null) catch unreachable;
     try testing.expect(eff == null);
 }
 
@@ -7525,7 +9429,7 @@ test "inferQuotationEffect: resolved word via resolver" {
         .dispatch_table_ptr = @ptrFromInt(1),
     };
     const instrs = makeInstructions(.{"foo"});
-    const eff = inferQuotationEffect(&instrs, resolver);
+    const eff = inferQuotationEffect(&instrs, resolver) catch unreachable;
     try testing.expect(eff != null);
     try testing.expectEqual(@as(u8, 1), eff.?.input_count);
     try testing.expectEqual(@as(u8, 2), eff.?.output_count);
@@ -7544,7 +9448,7 @@ test "inferQuotationEffect: dup propagates quotation body" {
         .{ .op = .{ .call_word = "call" }, .line = 5 },
         .{ .op = .{ .call_word = "+" }, .line = 6 },
     };
-    const eff = inferQuotationEffect(&instrs, null);
+    const eff = inferQuotationEffect(&instrs, null) catch unreachable;
     try testing.expect(eff != null);
     try testing.expectEqual(@as(u8, 0), eff.?.input_count);
     try testing.expectEqual(@as(u8, 1), eff.?.output_count);
@@ -7578,11 +9482,11 @@ test "resolveRowVariableEffect: simple apply with [ 1 + ]" {
     };
 
     const body = makeInstructions(.{ @as(i64, 1), "+" });
-    var stack: [64]StackEntry = undefined;
+    var stack: [max_abstract_stack_depth]StackEntry = undefined;
     stack[0] = .{ .raw_at_slot = 0 }; // x
     stack[1] = .{ .quotation_body = &body }; // quot
 
-    const result = resolveRowVariableEffect(&outer, &stack, 2, null);
+    const result = resolveRowVariableEffect(&outer, &stack, 2, null) catch unreachable;
     try testing.expect(result != null);
     try testing.expectEqual(@as(u8, 2), result.?.input_count);
     try testing.expectEqual(@as(u8, 1), result.?.output_count);
@@ -7616,11 +9520,11 @@ test "resolveRowVariableEffect: keep with [ 2 * ]" {
     };
 
     const body = makeInstructions(.{ @as(i64, 2), "*" });
-    var stack: [64]StackEntry = undefined;
+    var stack: [max_abstract_stack_depth]StackEntry = undefined;
     stack[0] = .{ .raw_at_slot = 0 }; // x
     stack[1] = .{ .quotation_body = &body }; // quot
 
-    const result = resolveRowVariableEffect(&outer, &stack, 2, null);
+    const result = resolveRowVariableEffect(&outer, &stack, 2, null) catch unreachable;
     try testing.expect(result != null);
     try testing.expectEqual(@as(u8, 2), result.?.input_count);
     try testing.expectEqual(@as(u8, 2), result.?.output_count);
@@ -7653,11 +9557,11 @@ test "resolveRowVariableEffect: keep with [ dup ]" {
     };
 
     const body = makeInstructions(.{"dup"});
-    var stack: [64]StackEntry = undefined;
+    var stack: [max_abstract_stack_depth]StackEntry = undefined;
     stack[0] = .{ .raw_at_slot = 0 };
     stack[1] = .{ .quotation_body = &body };
 
-    const result = resolveRowVariableEffect(&outer, &stack, 2, null);
+    const result = resolveRowVariableEffect(&outer, &stack, 2, null) catch unreachable;
     try testing.expect(result != null);
     try testing.expectEqual(@as(u8, 2), result.?.input_count);
     try testing.expectEqual(@as(u8, 3), result.?.output_count);
@@ -7685,11 +9589,11 @@ test "resolveRowVariableEffect: raw_at_slot quotation returns null" {
         },
     };
 
-    var stack: [64]StackEntry = undefined;
+    var stack: [max_abstract_stack_depth]StackEntry = undefined;
     stack[0] = .{ .raw_at_slot = 0 };
     stack[1] = .{ .raw_at_slot = 1 }; // runtime value, not quotation_body
 
-    const result = resolveRowVariableEffect(&outer, &stack, 2, null);
+    const result = resolveRowVariableEffect(&outer, &stack, 2, null) catch unreachable;
     try testing.expect(result == null);
 }
 
@@ -7713,11 +9617,11 @@ test "resolveRowVariableEffect: unresolvable quotation body returns null" {
     };
 
     const body = makeInstructions(.{"unknown-word"});
-    var stack: [64]StackEntry = undefined;
+    var stack: [max_abstract_stack_depth]StackEntry = undefined;
     stack[0] = .{ .raw_at_slot = 0 };
     stack[1] = .{ .quotation_body = &body };
 
-    const result = resolveRowVariableEffect(&outer, &stack, 2, null);
+    const result = resolveRowVariableEffect(&outer, &stack, 2, null) catch unreachable;
     try testing.expect(result == null);
 }
 
@@ -7744,11 +9648,11 @@ test "resolveRowVariableEffect: empty quotation [ ]" {
     };
 
     const body = makeInstructions(.{});
-    var stack: [64]StackEntry = undefined;
+    var stack: [max_abstract_stack_depth]StackEntry = undefined;
     stack[0] = .{ .raw_at_slot = 0 };
     stack[1] = .{ .quotation_body = &body };
 
-    const result = resolveRowVariableEffect(&outer, &stack, 2, null);
+    const result = resolveRowVariableEffect(&outer, &stack, 2, null) catch unreachable;
     try testing.expect(result != null);
     try testing.expectEqual(@as(u8, 2), result.?.input_count);
     try testing.expectEqual(@as(u8, 0), result.?.output_count);
@@ -7775,14 +9679,80 @@ test "resolveRowVariableEffect: concrete quotation effect skipped" {
         },
     };
 
-    var stack: [64]StackEntry = undefined;
+    var stack: [max_abstract_stack_depth]StackEntry = undefined;
     stack[0] = .{ .raw_at_slot = 0 };
     stack[1] = .{ .raw_at_slot = 1 };
 
-    const result = resolveRowVariableEffect(&outer, &stack, 2, null);
+    const result = resolveRowVariableEffect(&outer, &stack, 2, null) catch unreachable;
     try testing.expect(result != null);
     try testing.expectEqual(@as(u8, 2), result.?.input_count);
     try testing.expectEqual(@as(u8, 1), result.?.output_count);
+}
+
+// ---------------------------------------------------------------------------
+// Overflow diagnostic tests
+// ---------------------------------------------------------------------------
+
+test "inferQuotationEffect: mini-stack overflow returns error" {
+    // Push max_mini_stack_depth + 1 literals to exceed the mini-stack capacity.
+    var instrs: [max_mini_stack_depth + 1]Instruction = undefined;
+    for (&instrs, 0..) |*instr, i| {
+        instr.* = .{ .op = .{ .push_literal = .{ .fixnum = @intCast(i) } }, .line = @intCast(i + 1) };
+    }
+    try testing.expectError(error.EffectInferenceOverflow, inferQuotationEffect(&instrs, null));
+}
+
+test "inferQuotationEffect: exactly at mini-stack capacity succeeds" {
+    // Push exactly max_mini_stack_depth literals -- should succeed.
+    var instrs: [max_mini_stack_depth]Instruction = undefined;
+    for (&instrs, 0..) |*instr, i| {
+        instr.* = .{ .op = .{ .push_literal = .{ .fixnum = @intCast(i) } }, .line = @intCast(i + 1) };
+    }
+    const eff = inferQuotationEffect(&instrs, null) catch unreachable;
+    try testing.expect(eff != null);
+    try testing.expectEqual(@as(u8, 0), eff.?.input_count);
+    try testing.expectEqual(@as(u8, 64), eff.?.output_count);
+}
+
+test "addOrCheckBinding: overflow returns error" {
+    const names = [_][]const u8{ "..a", "..b", "..c", "..d", "..e", "..f", "..g", "..h", "..i", "..j", "..k", "..l", "..m", "..n", "..o", "..p" };
+    comptime {
+        if (names.len != max_row_var_bindings) @compileError("test name count must match max_row_var_bindings");
+    }
+
+    var bindings: [max_row_var_bindings]RowVarBinding = undefined;
+    var num_bindings: usize = 0;
+
+    // Fill all binding slots.
+    for (names) |name| {
+        const ok = try addOrCheckBinding(&bindings, &num_bindings, name, 1);
+        try testing.expect(ok);
+    }
+    try testing.expectEqual(max_row_var_bindings, num_bindings);
+
+    // Next binding should overflow.
+    try testing.expectError(error.RowBindingOverflow, addOrCheckBinding(&bindings, &num_bindings, "..overflow", 1));
+}
+
+test "addOrCheckBinding: existing binding at capacity does not overflow" {
+    var bindings: [max_row_var_bindings]RowVarBinding = undefined;
+    var num_bindings: usize = 0;
+
+    const names = [_][]const u8{ "..a", "..b", "..c", "..d", "..e", "..f", "..g", "..h", "..i", "..j", "..k", "..l", "..m", "..n", "..o", "..p" };
+
+    // Fill all binding slots.
+    for (names) |name| {
+        const ok = try addOrCheckBinding(&bindings, &num_bindings, name, 1);
+        try testing.expect(ok);
+    }
+
+    // Re-checking an existing binding with the same size should succeed.
+    const ok = try addOrCheckBinding(&bindings, &num_bindings, "..a", 1);
+    try testing.expect(ok);
+
+    // Re-checking an existing binding with a different size should return false (conflict).
+    const conflict = try addOrCheckBinding(&bindings, &num_bindings, "..a", 2);
+    try testing.expect(!conflict);
 }
 
 // ---------------------------------------------------------------------------
@@ -7867,12 +9837,196 @@ test "serializeQuotationInstructions: preserves line and column" {
     try testing.expectEqual(@as(usize, 10), decoded[0].column);
 }
 
+test "serializeQuotationInstructions: roundtrip empty array" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .array = &.{} } }, .line = 1 },
+    };
+    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
+    defer testing.allocator.free(data);
+    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
+    defer testing.allocator.free(decoded);
+    try testing.expectEqual(@as(usize, 1), decoded.len);
+    try testing.expect(decoded[0].op.push_literal == .array);
+    try testing.expectEqual(@as(usize, 0), decoded[0].op.push_literal.array.len);
+}
+
+test "serializeQuotationInstructions: roundtrip array with elements" {
+    const elems = [_]Value{
+        .{ .fixnum = 42 },
+        .{ .string = "hello" },
+        .{ .boolean = true },
+    };
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .array = &elems } }, .line = 1 },
+    };
+    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
+    defer testing.allocator.free(data);
+    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
+    defer {
+        for (decoded) |instr| {
+            switch (instr.op) {
+                .push_literal => |v| {
+                    if (v == .array) {
+                        for (v.array) |elem| {
+                            if (elem == .string) testing.allocator.free(elem.string);
+                        }
+                        testing.allocator.free(v.array);
+                    }
+                },
+                .call_word => |n| testing.allocator.free(n),
+            }
+        }
+        testing.allocator.free(decoded);
+    }
+    try testing.expectEqual(@as(usize, 1), decoded.len);
+    const arr = decoded[0].op.push_literal.array;
+    try testing.expectEqual(@as(usize, 3), arr.len);
+    try testing.expectEqual(@as(i64, 42), arr[0].fixnum);
+    try testing.expectEqualStrings("hello", arr[1].string);
+    try testing.expectEqual(true, arr[2].boolean);
+}
+
+test "serializeQuotationInstructions: roundtrip nested array" {
+    const inner1 = [_]Value{ .{ .fixnum = 1 }, .{ .fixnum = 2 } };
+    const inner2 = [_]Value{.{ .fixnum = 3 }};
+    const outer = [_]Value{
+        .{ .array = &inner1 },
+        .{ .array = &inner2 },
+    };
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .array = &outer } }, .line = 1 },
+    };
+    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
+    defer testing.allocator.free(data);
+    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
+    defer {
+        for (decoded) |instr| {
+            switch (instr.op) {
+                .push_literal => |v| {
+                    if (v == .array) {
+                        for (v.array) |elem| {
+                            if (elem == .array) testing.allocator.free(elem.array);
+                        }
+                        testing.allocator.free(v.array);
+                    }
+                },
+                .call_word => |n| testing.allocator.free(n),
+            }
+        }
+        testing.allocator.free(decoded);
+    }
+    const arr = decoded[0].op.push_literal.array;
+    try testing.expectEqual(@as(usize, 2), arr.len);
+    try testing.expectEqual(@as(usize, 2), arr[0].array.len);
+    try testing.expectEqual(@as(i64, 1), arr[0].array[0].fixnum);
+    try testing.expectEqual(@as(i64, 2), arr[0].array[1].fixnum);
+    try testing.expectEqual(@as(usize, 1), arr[1].array.len);
+    try testing.expectEqual(@as(i64, 3), arr[1].array[0].fixnum);
+}
+
+test "serializeQuotationInstructions: roundtrip empty hash" {
+    const h = HashTable{};
+    const h_ptr = try testing.allocator.create(HashTable);
+    h_ptr.* = h;
+    defer testing.allocator.destroy(h_ptr);
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .hash = h_ptr } }, .line = 1 },
+    };
+    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
+    defer testing.allocator.free(data);
+    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
+    defer {
+        for (decoded) |instr| {
+            switch (instr.op) {
+                .push_literal => |v| {
+                    if (v == .hash) {
+                        v.hash.deinit(testing.allocator);
+                        testing.allocator.destroy(v.hash);
+                    }
+                },
+                .call_word => |n| testing.allocator.free(n),
+            }
+        }
+        testing.allocator.free(decoded);
+    }
+    try testing.expect(decoded[0].op.push_literal == .hash);
+    try testing.expectEqual(@as(u32, 0), decoded[0].op.push_literal.hash.count());
+}
+
+test "serializeQuotationInstructions: roundtrip hash with entries" {
+    var h = HashTable{};
+    try h.put(testing.allocator, "x", .{ .fixnum = 10 });
+    try h.put(testing.allocator, "y", .{ .boolean = false });
+    defer h.deinit(testing.allocator);
+    const h_ptr = try testing.allocator.create(HashTable);
+    h_ptr.* = h;
+    defer testing.allocator.destroy(h_ptr);
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .hash = h_ptr } }, .line = 1 },
+    };
+    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
+    defer testing.allocator.free(data);
+    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
+    defer {
+        for (decoded) |instr| {
+            switch (instr.op) {
+                .push_literal => |v| {
+                    if (v == .hash) {
+                        var iter = v.hash.iterator();
+                        while (iter.next()) |entry| {
+                            testing.allocator.free(entry.key_ptr.*);
+                        }
+                        v.hash.deinit(testing.allocator);
+                        testing.allocator.destroy(v.hash);
+                    }
+                },
+                .call_word => |n| testing.allocator.free(n),
+            }
+        }
+        testing.allocator.free(decoded);
+    }
+    const dh = decoded[0].op.push_literal.hash;
+    try testing.expectEqual(@as(u32, 2), dh.count());
+    try testing.expectEqual(@as(i64, 10), dh.get("x").?.fixnum);
+    try testing.expectEqual(false, dh.get("y").?.boolean);
+}
+
+test "serializeQuotationInstructions: roundtrip array containing symbol" {
+    // Matches the `{ cond: }` pattern from prelude.1z
+    const elems = [_]Value{.{ .symbol = "cond" }};
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .array = &elems } }, .line = 1 },
+    };
+    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
+    defer testing.allocator.free(data);
+    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
+    defer {
+        for (decoded) |instr| {
+            switch (instr.op) {
+                .push_literal => |v| {
+                    if (v == .array) {
+                        for (v.array) |elem| {
+                            if (elem == .symbol) testing.allocator.free(elem.symbol);
+                        }
+                        testing.allocator.free(v.array);
+                    }
+                },
+                .call_word => |n| testing.allocator.free(n),
+            }
+        }
+        testing.allocator.free(decoded);
+    }
+    const arr = decoded[0].op.push_literal.array;
+    try testing.expectEqual(@as(usize, 1), arr.len);
+    try testing.expectEqualStrings("cond", arr[0].symbol);
+}
+
 // ---------------------------------------------------------------------------
 // row_region tests
 // ---------------------------------------------------------------------------
 
 test "hasRowRegion: returns false when no row_region present" {
-    var stack: [64]StackEntry = undefined;
+    var stack: [max_abstract_stack_depth]StackEntry = undefined;
     stack[0] = .{ .raw_at_slot = 0 };
     stack[1] = .{ .raw_at_slot = 1 };
     try testing.expect(!hasRowRegion(&stack, 2));
@@ -7880,7 +10034,7 @@ test "hasRowRegion: returns false when no row_region present" {
 }
 
 test "hasRowRegion: returns true when row_region present" {
-    var stack: [64]StackEntry = undefined;
+    var stack: [max_abstract_stack_depth]StackEntry = undefined;
     stack[0] = .row_region;
     stack[1] = .{ .raw_at_slot = 1 };
     try testing.expect(hasRowRegion(&stack, 2));

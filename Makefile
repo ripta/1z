@@ -1,4 +1,4 @@
-.PHONY: all build release run fmt test unit-test integration-test eager-test fmt-test lsp-test aot-test update-golden update-fmt-golden update-aot-golden update-lsp-golden benchmark benchmark-fib benchmark-quotation build-example clean help docs docker-build docker-test
+.PHONY: all build release run fmt test unit-test integration-test eager-test fmt-test lsp-test aot-test aot-run bail-stats update-golden update-fmt-golden update-aot-golden update-lsp-golden benchmark benchmark-fib benchmark-quotation build-example clean help docs docker-build docker-test
 
 export DEVELOPER_DIR := /Library/Developer/CommandLineTools
 SHELL := /bin/bash
@@ -28,6 +28,7 @@ ZIG = $(if $(MACOS_SDK),env DEVELOPER_DIR=$(CURDIR)/.no-macos-sdk ,)zig
 
 TARGET_TIMEOUT ?= 60
 TEST_CASE_TIMEOUT ?= 10
+AOT_TIMEOUT ?= 10
 ZIG_PREFIX ?= zig-out
 DOCKER_IMAGE ?= gcr.io/$(GCP_PROJECT_ID)/zag:v0.15.2
 TEST_FILTER_ARG = $(if $(TEST_FILTER),-Dtest-filter=$(TEST_FILTER))
@@ -83,8 +84,23 @@ fmt-test: ## Run formatter tests
 lint: ## Check src/ and lib/ comments for em-dash and prose double-dash usage
 	./scripts/lint-dashes.sh
 
+aot-run: build ## AOT-compile and run a 1z file (FILE= ARGS= AOT_TIMEOUT=10)
+	$(eval _aot_tmp := $(shell mktemp /tmp/1z-aot-run-XXXXXX))
+	@trap 'rm -f $(_aot_tmp)' EXIT; \
+	timeout $(AOT_TIMEOUT) ./$(ZIG_PREFIX)/bin/1z build $(FILE) -o $(_aot_tmp) $(ARGS) && \
+	chmod +x $(_aot_tmp) && \
+	timeout $(AOT_TIMEOUT) $(_aot_tmp)
+
 aot-test: ## Run AOT build integration tests
 	timeout $(TARGET_TIMEOUT) $(ZIG) build aot-test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT) $(TEST_FILTER_ARG)
+
+bail-stats: ## Build with bail instrumentation and AOT-run a file (FILE=)
+	$(ZIG) build --prefix $(ZIG_PREFIX) -Dbail-stats=true
+	$(eval _aot_tmp := $(shell mktemp /tmp/1z-bail-stats-XXXXXX))
+	@trap 'rm -f $(_aot_tmp)' EXIT; \
+	timeout $(AOT_TIMEOUT) ./$(ZIG_PREFIX)/bin/1z build $(FILE) -o $(_aot_tmp) && \
+	chmod +x $(_aot_tmp) && \
+	timeout $(AOT_TIMEOUT) $(_aot_tmp)
 
 lsp-test: ## Run LSP server tests
 	timeout $(TARGET_TIMEOUT) $(ZIG) build lsp-test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT) $(TEST_FILTER_ARG)

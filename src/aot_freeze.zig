@@ -12,6 +12,7 @@ const stack_effect_mod = @import("stack_effect.zig");
 const StackEffect = stack_effect_mod.StackEffect;
 const dictionary_mod = @import("dictionary.zig");
 const WordDefinition = dictionary_mod.WordDefinition;
+const markers_mod = @import("primitives/markers.zig");
 
 pub const AotQuotationDesc = struct {
     quotation_id: u32,
@@ -166,6 +167,56 @@ pub fn freezeModuleGraphOpts(
                     try discovered.native_names.append(temp_allocator, name);
                     try discovered.native_defs.append(temp_allocator, word);
                 },
+            }
+        }
+    }
+
+    // Phase 2b: Scan all discovered compound words for native calls that
+    // the BFS couldn't resolve. This catches:
+    //
+    // 1. Module-qualified names, e.g., "native.struct-field-get", that
+    //    lookupWord can't handle.
+    // 2. Direct dictionary words referenced by prelude words added by
+    //    compile_all_prelude which never went through the BFS.
+    {
+        const temp_allocator = ctx.quotationAllocator();
+        var qual_seen = std.StringHashMapUnmanaged(void){};
+        defer qual_seen.deinit(temp_allocator);
+        for (discovered.native_names.items) |name| {
+            try qual_seen.put(temp_allocator, name, {});
+        }
+        for (discovered.names.items) |name| {
+            try qual_seen.put(temp_allocator, name, {});
+        }
+
+        for (discovered.defs.items) |def| {
+            const instrs = switch (def.action) {
+                .compound => |c| c,
+                else => continue,
+            };
+            for (instrs) |instr| {
+                switch (instr.op) {
+                    .call_word => |call_name| {
+                        if (qual_seen.contains(call_name)) continue;
+                        try qual_seen.put(temp_allocator, call_name, {});
+                        try discoverCalleeWord(ctx, call_name, &discovered, temp_allocator);
+                    },
+                    .push_literal => |val| {
+                        // Also scan nested quotations
+                        if (val == .quotation) {
+                            for (val.quotation.instructions) |q_instr| {
+                                switch (q_instr.op) {
+                                    .call_word => |call_name| {
+                                        if (qual_seen.contains(call_name)) continue;
+                                        try qual_seen.put(temp_allocator, call_name, {});
+                                        try discoverCalleeWord(ctx, call_name, &discovered, temp_allocator);
+                                    },
+                                    else => {},
+                                }
+                            }
+                        }
+                    },
+                }
             }
         }
     }
@@ -344,7 +395,39 @@ fn discoverReachableWords(
 
     // BFS
     while (worklist.pop()) |name| {
-        const word = ctx.lookupWord(name) orelse continue;
+        const word = ctx.lookupWord(name) orelse {
+            // Try module-qualified resolution (e.g., "native.struct-field-get").
+            // Generated words from struct{, virtual{, and enum{ call native
+            // operations via qualified names that lookupWord cannot resolve
+            // directly.
+            if (resolveQualifiedModuleWord(ctx, name)) |mod_word| {
+                switch (mod_word.action) {
+                    .native, .host_callback => {
+                        // Only add natives with declared stack effects.
+                        // Polymorphic natives (no fixed effect) cannot be
+                        // given correct input/output counts in the resolver.
+                        if (mod_word.stack_effect != null) {
+                            try result.native_names.append(temp_allocator, name);
+                            try result.native_defs.append(temp_allocator, wordDefFromModuleWord(name, mod_word));
+                        }
+                    },
+                    .compound => |compound_instrs| {
+                        try result.names.append(temp_allocator, name);
+                        try result.defs.append(temp_allocator, wordDefFromModuleWord(name, mod_word));
+                        collectCallWords(compound_instrs, name, &worklist, &seen, &result.warning_entries, &warning_seen, &result.quotation_bodies, &quotation_seen, diagnostics, temp_allocator) catch |err| {
+                            result.names.deinit(temp_allocator);
+                            result.defs.deinit(temp_allocator);
+                            result.warning_entries.deinit(temp_allocator);
+                            result.native_names.deinit(temp_allocator);
+                            result.native_defs.deinit(temp_allocator);
+                            result.quotation_bodies.deinit(temp_allocator);
+                            return err;
+                        };
+                    },
+                }
+            }
+            continue;
+        };
 
         // Skip parse-time-only words
         if (word.parse_time_only) continue;
@@ -428,6 +511,88 @@ fn collectCallWords(
     }
 }
 
+/// Resolve a module-qualified name (e.g., "native.struct-field-get") to
+/// its ModuleWord without executing the module word. Splits on the last
+/// dot, looks up the module in the dictionary, and extracts the word from
+/// the module's word map.
+fn resolveQualifiedModuleWord(ctx: *const Context, name: []const u8) ?value_mod.ModuleWord {
+    const dot_index = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
+    const module_path = name[0..dot_index];
+    const word_name = name[dot_index + 1 ..];
+    if (module_path.len == 0 or word_name.len == 0) return null;
+
+    const module_word_def = ctx.lookupWord(module_path) orelse return null;
+    const instrs = switch (module_word_def.action) {
+        .compound => |i| i,
+        .native, .host_callback => return null,
+    };
+    if (instrs.len != 1) return null;
+    const module_ptr = switch (instrs[0].op) {
+        .push_literal => |val| switch (val) {
+            .module => |m| m,
+            else => return null,
+        },
+        else => return null,
+    };
+    return module_ptr.words.get(word_name);
+}
+
+/// Convert a ModuleWord to a WordDefinition, using the given qualified
+/// name (e.g., "native.struct-field-get") as the word name.
+fn wordDefFromModuleWord(name: []const u8, mod_word: value_mod.ModuleWord) WordDefinition {
+    return .{
+        .name = name,
+        .stack_effect = mod_word.stack_effect,
+        .action = switch (mod_word.action) {
+            .native => |f| .{ .native = f },
+            .host_callback => |h| .{ .host_callback = h },
+            .compound => |c| .{ .compound = c },
+        },
+        .capability = mod_word.capability,
+    };
+}
+
+/// Try to discover a callee word that isn't yet in the discovered set.
+///
+/// It tries in order:
+///
+/// - module-qualified resolution, e.g., `native.struct-field-get`; then
+/// - direct dictionary lookup for unqualified names.
+///
+/// Only adds native words with declared stack effects, plus known
+/// polymorphic struct native words (which have no fixed stack_effect).
+fn discoverCalleeWord(ctx: *const Context, call_name: []const u8, discovered: *DiscoveredWords, allocator: Allocator) Allocator.Error!void {
+    // Try module-qualified resolution first
+    if (resolveQualifiedModuleWord(ctx, call_name)) |mod_word| {
+        switch (mod_word.action) {
+            .native, .host_callback => {
+                if (mod_word.stack_effect != null or isPolymorphicStructNative(call_name)) {
+                    try discovered.native_names.append(allocator, call_name);
+                    try discovered.native_defs.append(allocator, wordDefFromModuleWord(call_name, mod_word));
+                }
+            },
+            .compound => {},
+        }
+        return;
+    }
+
+    // Fall back to direct dictionary lookup for unqualified names.
+    // This catches native words called by prelude words that were added
+    // via compile_all_prelude but never went through the BFS.
+    const word = ctx.lookupWord(call_name) orelse return;
+    if (word.stack_effect == null and !isPolymorphicStructNative(call_name)) return;
+    switch (word.action) {
+        .native, .host_callback => {
+            try discovered.native_names.append(allocator, call_name);
+            try discovered.native_defs.append(allocator, word);
+        },
+        .compound => {
+            try discovered.names.append(allocator, call_name);
+            try discovered.defs.append(allocator, word);
+        },
+    }
+}
+
 fn isDisallowedDynamicFeature(name: []const u8) bool {
     return std.mem.eql(u8, name, "eval-string") or
         std.mem.eql(u8, name, "load") or
@@ -454,6 +619,20 @@ fn addFeatureWarning(
         .caller_name = caller_name,
         .feature_name = feature_name,
     });
+}
+
+fn hasNeverReturnsMarker(def: WordDefinition) bool {
+    for (def.markers) |mk| {
+        if (markers_mod.isNeverReturnsMarker(mk)) return true;
+    }
+    return false;
+}
+
+/// Polymorphic struct native words that have no fixed stack_effect but must
+/// be included in the AOT word list for resolver access.
+fn isPolymorphicStructNative(name: []const u8) bool {
+    return std.mem.eql(u8, name, "native.make-struct-instance") or
+        std.mem.eql(u8, name, "native.struct-instance-destructure");
 }
 
 /// Assign word IDs and build the AotWordDesc array.
@@ -489,11 +668,12 @@ fn buildAotDescs(
         try words.append(allocator, .{
             .name = name,
             .instructions = def.action.compound,
-            .input_count = @intCast(effect.inputs.len),
-            .output_count = @intCast(effect.outputs.len),
+            .input_count = @intCast(effect.concreteInputCount()),
+            .output_count = @intCast(effect.concreteOutputCount()),
             .word_id = id,
             .is_prelude = prelude_words.contains(name),
             .stack_effect = effect,
+            .never_returns = hasNeverReturnsMarker(def),
         });
     }
 
@@ -501,6 +681,25 @@ fn buildAotDescs(
     // so the strict codegen check allows interpreter fallback.
     for (discovered.native_names.items, discovered.native_defs.items) |name, def| {
         const effect = def.stack_effect orelse {
+            // Polymorphic native words (no fixed stack_effect) are still
+            // included so the AOT resolver can find them by word ID. The
+            // emit path derives the correct input/output counts from
+            // compile-time context (e.g., struct field count).
+            if (isPolymorphicStructNative(name)) {
+                const id = next_id;
+                next_id += 1;
+                try words.append(allocator, .{
+                    .name = name,
+                    .instructions = &.{},
+                    .input_count = 0,
+                    .output_count = 0,
+                    .word_id = id,
+                    .is_prelude = true,
+                    .is_native = true,
+                    .never_returns = hasNeverReturnsMarker(def),
+                });
+                continue;
+            }
             try skipped.append(allocator, name);
             continue;
         };
@@ -509,12 +708,13 @@ fn buildAotDescs(
         try words.append(allocator, .{
             .name = name,
             .instructions = &.{},
-            .input_count = @intCast(effect.inputs.len),
-            .output_count = @intCast(effect.outputs.len),
+            .input_count = @intCast(effect.concreteInputCount()),
+            .output_count = @intCast(effect.concreteOutputCount()),
             .word_id = id,
             .is_prelude = true,
             .is_native = true,
             .stack_effect = effect,
+            .never_returns = hasNeverReturnsMarker(def),
         });
     }
 
@@ -537,6 +737,7 @@ fn buildAotDescs(
                 .word_id = entry.word_id,
                 .input_count = entry.input_count,
                 .output_count = entry.output_count,
+                .never_returns = entry.never_returns,
             };
             if (entry.stack_effect) |*eff| {
                 if (stack_effect_mod.hasAnyRowVariable(eff.*)) {
@@ -565,7 +766,7 @@ fn buildAotDescs(
             .quotation_id = id,
             .instructions = body,
             .c_name = c_name,
-            .inferred_effect = ir_codegen.inferQuotationEffect(body, resolver),
+            .inferred_effect = ir_codegen.inferQuotationEffect(body, resolver) catch null,
         });
     }
     const max_quotation_id = if (next_q_id > 0) next_q_id - 1 else 0;
