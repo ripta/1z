@@ -29,10 +29,12 @@ env>> f = "env default is f" assert-true
 
 "working directory override" test-section
 
-environ "PWD" @get "\n" #append >bytes
-{ "/bin/pwd" } <stdio-opts> environ "PWD" @get >>cwd capture-stdout
-dup exit-code>> 0 "cwd override exits zero" assert=
-stdout>> swap "cwd override affects child process" assert=
+[
+  environ "PWD" @get "\n" #append >bytes
+  { "/bin/pwd" } <stdio-opts> environ "PWD" @get >>cwd capture-stdout
+  dup exit-code>> 0 "cwd override exits zero" assert=
+  stdout>> swap "cwd override affects child process" assert=
+] call
 
 "environment replacement" test-section
 
