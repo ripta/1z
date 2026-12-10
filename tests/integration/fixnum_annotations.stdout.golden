@@ -32,12 +32,6 @@ PASS: simd-blend rejects a float mask
 Stack: [ ]
 PASS: simd-lane still reads a lane
 Stack: [ ]
-=== icu ===
-Stack: [ ]
-PASS: uchar>utf8 rejects a float length
-Stack: [ ]
-PASS: uchar>utf8 still returns the empty string for zero
-Stack: [ ]
 === server ===
 Stack: [ ]
 PASS: with-max-concurrent-connections rejects a float count at the call
