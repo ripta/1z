@@ -73,7 +73,7 @@ pub const Multiplexer = struct {
             const events: u32 = (if (event == .read) @as(u32, std.os.linux.EPOLL.IN) else @as(u32, std.os.linux.EPOLL.OUT)) | std.os.linux.EPOLL.ONESHOT;
             var ev = std.os.linux.epoll_event{
                 .events = events,
-                .data = .{ .fd = fd },
+                .data = .{ .u64 = @intCast(fd) },
             };
             std.posix.epoll_ctl(self.mux_fd, std.os.linux.EPOLL.CTL_ADD, fd, &ev) catch |err| switch (err) {
                 // EPOLLONESHOT fds remain in the interest set after firing and has to be reärmed with CTL_MOD before the next wait.
