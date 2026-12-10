@@ -1,0 +1,4 @@
+// ICU on Linux exports version-suffixed symbols, which lib/i18n does not bind yet.
+.{
+    .os = .{.macos},
+}
