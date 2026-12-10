@@ -1,0 +1,10 @@
+\ ICU words whose accepted input is exactly fixnum are annotated. Split from fixnum_annotations,
+\ since i18n runs on macOS only.
+
+use "testing" ;
+use "i18n/icu" ;
+
+"icu" test-section
+
+[ B{ } 0.0 uchar>utf8 ] type-error: "uchar>utf8 rejects a float length" assert-error-type
+B{ } 0 uchar>utf8 "" "uchar>utf8 still returns the empty string for zero" assert=
