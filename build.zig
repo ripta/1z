@@ -163,7 +163,7 @@ pub fn build(b: *std.Build) void {
     update_golden_step.dependOn(&install_toy_shared.step);
     var update_files = b.addUpdateSourceFiles();
 
-    case_library_installs = b.allocator.dupe(*std.Build.Step, &.{ &install_toy_shared.step }) catch @panic("OOM");
+    case_library_installs = b.allocator.dupe(*std.Build.Step, &.{&install_toy_shared.step}) catch @panic("OOM");
     addIntegrationTests(b, exe, test_case_helper, integration_test_step, &update_files, &integration_status_files, test_entries, has_diff, false, test_case_timeout_secs, verbose_test_reporting, slow_test_threshold_ms, test_filter);
     if (verbose_test_reporting) addVerboseSummary(b, test_case_helper, integration_test_step, "integration", integration_status_files.items);
 
@@ -378,6 +378,8 @@ const TestEntry = struct {
         stdio_expect: StdioExpectMode = .diff_capture,
         serial: bool = false,
         direct_run: bool = false,
+        /// The host operating systems the test runs on. Null runs it everywhere.
+        os: ?[]const std.Target.Os.Tag = null,
     };
 
     name_without_ext: []const u8,
@@ -525,6 +527,10 @@ fn collectTestEntries(b: *std.Build, test_dir: *std.fs.Dir) ![]const TestEntry {
                     },
                 }
             };
+            if (metadata.os) |allowed| {
+                if (std.mem.indexOfScalar(std.Target.Os.Tag, allowed, b.graph.host.result.os.tag) == null) continue;
+            }
+
             stdio_expect_mode = metadata.stdio_expect;
             serial = metadata.serial;
             direct_run = metadata.direct_run;
