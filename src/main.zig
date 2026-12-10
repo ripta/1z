@@ -1619,6 +1619,23 @@ fn printQuotationStats(
     err_writer.flush() catch {};
 }
 
+fn printInterpreterFallbackDecision(
+    diagnostics: *const ir_codegen.CodegenDiagnostics,
+    err_writer: anytype,
+) void {
+    const resolved = diagnostics.resolved_interpreter_fallback orelse return;
+    switch (resolved) {
+        .true => {
+            err_writer.writeAll("Interpreter fallback: included (auto: compiled code calls interpreter)\n") catch {};
+        },
+        .false => {
+            err_writer.writeAll("Interpreter fallback: not needed (auto: all code fully compiled)\n") catch {};
+        },
+        .auto => unreachable,
+    }
+    err_writer.flush() catch {};
+}
+
 fn handleHighlight(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
     const stderr_file: File = .stderr();
     var stderr_buf: [4096]u8 = undefined;
@@ -1710,6 +1727,8 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
     var compilation_stats = false;
     var compile_all_prelude = false;
     var save_temps = false;
+    var interpreter_fallback: ir_codegen.InterpreterFallbackMode = .auto;
+    var lock_interpreter_setting = false;
     var static_libs: std.ArrayListUnmanaged([]const u8) = .{};
     defer static_libs.deinit(base_allocator);
 
@@ -1752,6 +1771,25 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
             };
             continue;
         }
+        if (std.mem.startsWith(u8, arg, "--interpreter-fallback=")) {
+            const value = arg["--interpreter-fallback=".len..];
+            if (std.mem.eql(u8, value, "true")) {
+                interpreter_fallback = .true;
+            } else if (std.mem.eql(u8, value, "false")) {
+                interpreter_fallback = .false;
+            } else if (std.mem.eql(u8, value, "auto")) {
+                interpreter_fallback = .auto;
+            } else {
+                err_writer.print("Error: --interpreter-fallback must be 'true', 'false', or 'auto', got '{s}'\n", .{value}) catch {};
+                err_writer.flush() catch {};
+                return 1;
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--lock-interpreter-setting")) {
+            lock_interpreter_setting = true;
+            continue;
+        }
         if (std.mem.startsWith(u8, arg, "-")) {
             err_writer.print("Error: unknown flag '{s}'\n", .{arg}) catch {};
             err_writer.flush() catch {};
@@ -1763,6 +1801,13 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
             return 1;
         }
         source_file = arg;
+    }
+
+    // Validate flag combinations.
+    if (lock_interpreter_setting and interpreter_fallback == .auto) {
+        err_writer.writeAll("Error: --lock-interpreter-setting requires --interpreter-fallback=true or --interpreter-fallback=false\n") catch {};
+        err_writer.flush() catch {};
+        return 1;
     }
 
     // Apply ONEZ_MAX_MEMORY fallback if --max-memory was not set.
@@ -1780,7 +1825,7 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
     const allocator = mem_limit.allocator();
 
     const source = source_file orelse {
-        err_writer.writeAll("Usage: 1z build <file.1z> [-o <output>] [--save-temps] [--compilation-stats] [--compile-all-prelude]\n") catch {};
+        err_writer.writeAll("Usage: 1z build <file.1z> [-o <output>] [--save-temps] [--compilation-stats] [--compile-all-prelude] [--interpreter-fallback=true|false|auto] [--lock-interpreter-setting]\n") catch {};
         err_writer.flush() catch {};
         return 1;
     };
@@ -1881,6 +1926,8 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
         freeze_result.entry_word_id,
         freeze_result.max_word_id,
         static_libs.items,
+        interpreter_fallback,
+        lock_interpreter_setting,
         &codegen_diagnostics,
         allocator,
     ) catch |err| {
@@ -1913,11 +1960,41 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
     };
     defer allocator.free(c_source);
 
-    printQuotationFallbackWarnings(&codegen_diagnostics, allow_interpreter_fallback, err_writer, allocator);
-
     if (compilation_stats) {
         printPreludeStats(&codegen_diagnostics.prelude_stats, err_writer);
         printQuotationStats(freeze_result.quotations, err_writer);
+        printInterpreterFallbackDecision(&codegen_diagnostics, err_writer);
+    }
+
+    printQuotationFallbackWarnings(&codegen_diagnostics, allow_interpreter_fallback, err_writer, allocator);
+
+    // When fallback=false, require all words to compile including prelude words.
+    // Non-prelude failures are already caught by emitProgramC (error.UncompiledWords).
+    if (interpreter_fallback == .false) {
+        const stats = &codegen_diagnostics.prelude_stats;
+        if (stats.uncompiled.len > 0) {
+            err_writer.print(
+                "Error: --interpreter-fallback=false requires all words to compile; {d} word{s} need the interpreter\n",
+                .{ stats.uncompiled.len, if (stats.uncompiled.len == 1) @as([]const u8, "") else "s" },
+            ) catch {};
+            for (stats.uncompiled) |entry| {
+                const module = if (std.mem.indexOfScalar(u8, entry.name, '.')) |dot_idx|
+                    entry.name[0..dot_idx]
+                else
+                    "prelude";
+                err_writer.print("  word '{s}' ({s}): {s}: {s}\n", .{
+                    entry.name,
+                    module,
+                    entry.reason.code(),
+                    entry.reason.message(),
+                }) catch {};
+                if (entry.reason.hint()) |h| {
+                    err_writer.print("      hint: {s}\n", .{h}) catch {};
+                }
+            }
+            err_writer.flush() catch {};
+            return 1;
+        }
     }
 
     // Write C source to a temp file.

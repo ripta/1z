@@ -64,6 +64,7 @@ pub const NotCompilableReason = enum {
     effect_inference_overflow,
     row_binding_overflow,
     quotation_slot_overflow,
+    indexed_access_into_row,
 
     pub fn code(self: NotCompilableReason) []const u8 {
         return switch (self) {
@@ -83,6 +84,7 @@ pub const NotCompilableReason = enum {
             .effect_inference_overflow => "NC.14",
             .row_binding_overflow => "NC.15",
             .quotation_slot_overflow => "NC.16",
+            .indexed_access_into_row => "NC.17",
         };
     }
 
@@ -104,6 +106,7 @@ pub const NotCompilableReason = enum {
             .effect_inference_overflow => std.fmt.comptimePrint("quotation effect inference exceeded mini-stack capacity ({d})", .{max_mini_stack_depth}),
             .row_binding_overflow => std.fmt.comptimePrint("row variable specialization exceeded binding capacity ({d})", .{max_row_var_bindings}),
             .quotation_slot_overflow => std.fmt.comptimePrint("word has more quotation parameters with concrete effects than the compiler can track ({d})", .{max_quotation_slots}),
+            .indexed_access_into_row => "indexed stack access targets the symbolic row region",
         };
     }
 
@@ -125,6 +128,7 @@ pub const NotCompilableReason = enum {
             .effect_inference_overflow => "simplify the quotation body to use fewer intermediate values",
             .row_binding_overflow => "reduce the number of distinct row variable bindings at this call site",
             .quotation_slot_overflow => "simplify the word to use fewer quotation parameters",
+            .indexed_access_into_row => "only literal depths into known stack slots above the row are supported",
         };
     }
 };
@@ -161,6 +165,8 @@ pub const CodegenDiagnostics = struct {
     uncompiled_quotations: []const UncompiledQuotation = &.{},
     quotation_fallbacks: []const QuotationFallbackWarning = &.{},
     prelude_stats: PreludeStats = .{},
+    resolved_interpreter_fallback: ?InterpreterFallbackMode = null,
+    has_interpreter_callbacks: bool = false,
 };
 
 pub const CompiledWord = struct {
@@ -284,6 +290,15 @@ const supported_stack_ops = [_][]const u8{ "dup", "drop", "swap", "over" };
 
 fn isStackOp(name: []const u8) bool {
     for (supported_stack_ops) |op| {
+        if (std.mem.eql(u8, name, op)) return true;
+    }
+    return false;
+}
+
+const supported_indexed_stack_ops = [_][]const u8{ "pick-n", "<rot-n", "rot-n>", "nip-n" };
+
+fn isIndexedStackOp(name: []const u8) bool {
+    for (supported_indexed_stack_ops) |op| {
         if (std.mem.eql(u8, name, op)) return true;
     }
     return false;
@@ -1234,6 +1249,10 @@ fn countTotalInstructions(instructions: []const Instruction) usize {
     return total;
 }
 
+/// Unique identity for a symbolic row region, used to compare rows across
+/// branch merge and loop back-edge checks.
+const RowId = u32;
+
 /// Symbolic stack entry: tracks the IR representation of each value on the abstract compilation stack.
 const StackEntry = union(enum) {
     /// Unboxed fixnum payload, usable directly in arithmetic and comparisons.
@@ -1251,10 +1270,11 @@ const StackEntry = union(enum) {
     /// fixnum / boolean.
     raw_at_slot: usize,
     /// Opaque row region of unknown size inserted when a quotation call has
-    /// unresolved row variables. Operations on known entries above the
-    /// region work normally; operations that need exact positions within
-    /// the region return NotCompilable.
-    row_region,
+    /// unresolved row variables. Carries a RowId so that branch merge and
+    /// loop back-edge checks can compare symbolic row identity. Operations
+    /// on known entries above the region work normally; operations that need
+    /// exact positions within the region return NotCompilable.
+    row_region: RowId,
 
     /// Returns the slot index if this is a raw_at_slot.
     fn slotIndex(self: StackEntry) ?usize {
@@ -1267,6 +1287,19 @@ const StackEntry = union(enum) {
     /// Returns true if this is an opaque slot.
     fn isAtSlot(self: StackEntry) bool {
         return self == .raw_at_slot;
+    }
+
+    /// Returns true if this entry is a symbolic row region.
+    fn isRowRegion(self: StackEntry) bool {
+        return self == .row_region;
+    }
+
+    /// Returns the RowId if this entry is a row_region, null otherwise.
+    fn rowId(self: StackEntry) ?RowId {
+        return switch (self) {
+            .row_region => |id| id,
+            else => null,
+        };
     }
 };
 
@@ -1396,6 +1429,15 @@ const CompileState = struct {
     quotation_slots: QuotationSlotMap = .{},
     inline_trace_frames: [max_inline_trace_frames]InlineTraceFrame = undefined,
     inline_trace_frame_count: usize = 0,
+    /// Monotonic counter for allocating unique RowId values.
+    next_row_id: RowId = 0,
+
+    /// Allocate a fresh RowId, unique within this compilation.
+    fn nextRowId(state: *CompileState) RowId {
+        const id = state.next_row_id;
+        state.next_row_id += 1;
+        return id;
+    }
 };
 
 const BuiltinTraceFrameKind = enum(usize) {
@@ -2379,6 +2421,76 @@ fn hasRowRegion(stack: []const StackEntry, sp: usize) bool {
     return false;
 }
 
+/// Return the index of the first row_region entry in stack[0..sp], or null.
+fn findRowRegionIndex(stack: []const StackEntry, sp: usize) ?usize {
+    for (0..sp) |i| {
+        if (stack[i] == .row_region) return i;
+    }
+    return null;
+}
+
+/// Extract a non-negative fixnum literal from the instruction immediately
+/// preceding `idx`. Returns null if the preceding instruction is not a
+/// push_literal with a non-negative fixnum value.
+fn extractPrecedingLiteralDepth(instructions: []const Instruction, idx: usize) ?usize {
+    if (idx == 0) return null;
+    return switch (instructions[idx - 1].op) {
+        .push_literal => |v| if (v == .fixnum and v.fixnum >= 0) @as(?usize, @intCast(v.fixnum)) else null,
+        else => null,
+    };
+}
+
+/// Perform a compile-time symbolic rewrite of an indexed stack operation.
+/// Rearranges the StackEntry array directly when the operation touches only known entries above a symbolic row.
+/// The depth literal is popped from the abstract stack and the operation's semantics are applied abstractly.
+fn rewriteIndexedStackOp(
+    state: *CompileState,
+    name: []const u8,
+    stack: []StackEntry,
+    sp: *usize,
+    depth: usize,
+) IrCodegenError!void {
+    // Pop the depth literal from the abstract stack.
+    sp.* -= 1;
+
+    if (std.mem.eql(u8, name, "pick-n")) {
+        // ( ... x_n ... x_0 n -- ... x_n ... x_0 x_n )
+        // clone the entry at depth to the top
+        const target = sp.* - 1 - depth;
+        stack[sp.*] = try cloneStackEntry(state.ctx, state.base_addr, stack[target], sp.*);
+        sp.* += 1;
+    } else if (std.mem.eql(u8, name, "<rot-n")) {
+        // ( ... x_n x_n-1 ... x_0 n -- ... x_n-1 ... x_0 x_n )
+        // pull the entry at depth to the top, shifting others down
+        if (depth == 0) return;
+        const target = sp.* - 1 - depth;
+        const saved = stack[target];
+        var i = target;
+        while (i < sp.* - 1) : (i += 1) {
+            stack[i] = stack[i + 1];
+        }
+        stack[sp.* - 1] = saved;
+    } else if (std.mem.eql(u8, name, "rot-n>")) {
+        // ( ... x_0 n -- x_0 ... )
+        // push the top entry to depth, shifting others up
+        if (depth == 0) return;
+        const target = sp.* - 1 - depth;
+        const saved = stack[sp.* - 1];
+        var i = sp.* - 1;
+        while (i > target) : (i -= 1) {
+            stack[i] = stack[i - 1];
+        }
+        stack[target] = saved;
+    } else if (std.mem.eql(u8, name, "nip-n")) {
+        // ( ...x1..xn y n -- y )
+        // keep the top entry, drop depth entries beneath it
+        if (depth == 0) return;
+        const top = stack[sp.* - 1];
+        sp.* -= depth;
+        stack[sp.* - 1] = top;
+    }
+}
+
 /// Reset all stack entries from 0..sp to raw_at_slot identity (slot i = i).
 /// Used after operations that flush to physical memory, ensuring the abstract
 /// stack mirrors the physical layout.
@@ -2386,6 +2498,34 @@ fn resetStackToPhysical(stack: []StackEntry, sp: usize) void {
     for (0..sp) |i| {
         stack[i] = .{ .raw_at_slot = i };
     }
+}
+
+/// Reset non-row stack entries to raw_at_slot identity, preserving
+/// row_region entries. Used after branch merge when the merged state
+/// must carry the symbolic row forward.
+fn resetStackToPhysicalPreservingRows(stack: []StackEntry, sp: usize) void {
+    for (0..sp) |i| {
+        if (stack[i] != .row_region) {
+            stack[i] = .{ .raw_at_slot = i };
+        }
+    }
+}
+
+/// Compare symbolic shapes of two stack states after flushToPhysicalStack.
+/// Returns true iff both have the same depth AND every position that is a
+/// row_region in either stack is a row_region with the same RowId in the
+/// other.
+fn symbolicShapeMatches(stack_a: []const StackEntry, sp_a: usize, stack_b: []const StackEntry, sp_b: usize) bool {
+    if (sp_a != sp_b) return false;
+    for (0..sp_a) |i| {
+        const a_row = stack_a[i].rowId();
+        const b_row = stack_b[i].rowId();
+        if (a_row != null or b_row != null) {
+            if (a_row == null or b_row == null) return false;
+            if (a_row.? != b_row.?) return false;
+        }
+    }
+    return true;
 }
 
 /// Write all pending symbolic stack entries to their physical memory slots.
@@ -2871,6 +3011,12 @@ fn compilePredBodyLoop(
 
     flushToPhysicalStack(state, stack, sp.*);
 
+    // Snapshot the symbolic stack state at loop entry for back-edge
+    // invariance checks (RowId positions must be identical each iteration).
+    const loop_entry_stack = state.allocator.dupe(StackEntry, stack[0..sp.*]) catch return IrCodegenError.OutOfMemory;
+    defer state.allocator.free(loop_entry_stack);
+    const loop_entry_sp = sp.*;
+
     const pre_loop_sp_const = c.ir_const_addr(ctx, sp.*);
     const pre_loop_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, pre_loop_sp_const);
     c._ir_STORE(ctx, state.sp_ptr, pre_loop_sp);
@@ -2882,13 +3028,13 @@ fn compilePredBodyLoop(
     const pre_body_sp = sp.*;
     switch (pred_entry) {
         .quotation_body => |body| {
-            resetStackToPhysical(stack, sp.*);
+            resetStackToPhysicalPreservingRows(stack, sp.*);
             try compileInstructions(state, body, stack, sp);
         },
         .raw_at_slot => |s| {
             try emitIndirectQuotCall(state, stack, sp, s, 0);
             sp.* += 1; // predicate pushes one value (bool)
-            resetStackToPhysical(stack, sp.*);
+            resetStackToPhysicalPreservingRows(stack, sp.*);
         },
         else => {
             state.not_compilable_reason = .quotation_reification;
@@ -2900,7 +3046,7 @@ fn compilePredBodyLoop(
     if (sp.* < pre_body_sp + 1) return IrCodegenError.StackShapeMismatch;
     sp.* -= 1;
     const cond_entry = stack[sp.*];
-    if (sp.* != pre_body_sp) return IrCodegenError.StackShapeMismatch;
+    if (!symbolicShapeMatches(stack, sp.*, loop_entry_stack, loop_entry_sp)) return IrCodegenError.StackShapeMismatch;
 
     const truthy = try emitTruthiness(state, cond_entry, base_addr);
     const continue_cond = if (negate_cond)
@@ -2917,10 +3063,9 @@ fn compilePredBodyLoop(
     // Execute body
     switch (body_entry) {
         .quotation_body => |body| {
-            resetStackToPhysical(stack, sp.*);
-            const body_pre_sp = sp.*;
+            resetStackToPhysicalPreservingRows(stack, sp.*);
             try compileInstructions(state, body, stack, sp);
-            if (sp.* != body_pre_sp) return IrCodegenError.StackShapeMismatch;
+            if (!symbolicShapeMatches(stack, sp.*, loop_entry_stack, loop_entry_sp)) return IrCodegenError.StackShapeMismatch;
             flushToPhysicalStack(state, stack, sp.*);
         },
         .raw_at_slot => |s| {
@@ -2932,7 +3077,7 @@ fn compilePredBodyLoop(
         },
     }
 
-    resetStackToPhysical(stack, sp.*);
+    resetStackToPhysicalPreservingRows(stack, sp.*);
 
     emitSafepointCall(state);
     const loop_end = c._ir_LOOP_END(ctx);
@@ -2947,7 +3092,7 @@ fn compilePredBodyLoop(
         refreshCachedStackPointer(state);
     }
 
-    resetStackToPhysical(stack, sp.*);
+    resetStackToPhysicalPreservingRows(stack, sp.*);
 }
 
 /// Try to emit inline IR for virtual type unwrapping.
@@ -3691,7 +3836,7 @@ fn compileInstructions(
                                     state.exit_kind = .falls_through;
                                     state.loop_end_set = saved_loop_end_set;
                                     try compileInstructions(state, tb, stack, sp);
-                                    if (exitFallsThrough(false_exit_kind) and false_sp != sp.*) return IrCodegenError.StackShapeMismatch;
+                                    if (exitFallsThrough(false_exit_kind) and !symbolicShapeMatches(stack, sp.*, false_stack, false_sp)) return IrCodegenError.StackShapeMismatch;
                                     if (!exitFallsThrough(false_exit_kind) and exitFallsThrough(state.exit_kind)) {
                                         state.loop_end_set = saved_loop_end_set;
                                     } else if (exitFallsThrough(false_exit_kind) and !exitFallsThrough(state.exit_kind)) {
@@ -3834,7 +3979,7 @@ fn compileInstructions(
                         flushToPhysicalStack(state, saved_stack, false_sp);
                         sp.* = false_sp;
                         @memcpy(stack, saved_stack);
-                        resetStackToPhysical(stack, sp.*);
+                        resetStackToPhysicalPreservingRows(stack, sp.*);
                         state.exit_kind = saved_exit_kind;
                     } else if (false_diverged) {
                         // Only true path continues. Resume from true branch's END.
@@ -3842,18 +3987,18 @@ fn compileInstructions(
                         if (state.refresh_stack_fn != c.IR_UNUSED) {
                             refreshCachedStackPointer(state);
                         }
-                        resetStackToPhysical(stack, sp.*);
+                        resetStackToPhysicalPreservingRows(stack, sp.*);
                         state.exit_kind = saved_exit_kind;
                     } else {
                         // Neither branch terminated: normal merge.
                         flushToPhysicalStack(state, saved_stack, false_sp);
                         const end_false = c._ir_END(ctx);
                         c._ir_MERGE_2(ctx, end_true, end_false);
-                        if (sp.* != false_sp) return IrCodegenError.StackShapeMismatch;
+                        if (!symbolicShapeMatches(stack, sp.*, saved_stack, false_sp)) return IrCodegenError.StackShapeMismatch;
                         if (state.refresh_stack_fn != c.IR_UNUSED) {
                             refreshCachedStackPointer(state);
                         }
-                        resetStackToPhysical(stack, sp.*);
+                        resetStackToPhysicalPreservingRows(stack, sp.*);
                         state.exit_kind = saved_exit_kind;
                         state.loop_end_set = saved_loop_end_set;
                     }
@@ -3947,7 +4092,7 @@ fn compileInstructions(
                                 // continue compiling.
                                 reloadBaseAfterDynamicCall(state);
                                 sp.* = 1;
-                                stack[0] = .row_region;
+                                stack[0] = .{ .row_region = state.nextRowId() };
                             }
                         },
                         .i64_ref, .f64_ref, .bool_ref, .row_region => {
@@ -3965,6 +4110,12 @@ fn compileInstructions(
 
                     // Flush user stack to physical memory before the loop
                     flushToPhysicalStack(state, stack, sp.*);
+
+                    // Snapshot symbolic stack state at loop entry for
+                    // back-edge invariance checks.
+                    const loop_entry_stack = state.allocator.dupe(StackEntry, stack[0..sp.*]) catch return IrCodegenError.OutOfMemory;
+                    defer state.allocator.free(loop_entry_stack);
+                    const loop_entry_sp = sp.*;
 
                     // Write sp to memory so indirect calls can see it
                     const pre_loop_sp_const = c.ir_const_addr(ctx, sp.*);
@@ -3987,11 +4138,9 @@ fn compileInstructions(
 
                     switch (quot_entry) {
                         .quotation_body => |body| {
-                            // Reset stack entries to raw_at_slot for body
-                            const pre_body_sp = sp.*;
-                            resetStackToPhysical(stack, sp.*);
+                            resetStackToPhysicalPreservingRows(stack, sp.*);
                             try compileInstructions(state, body, stack, sp);
-                            if (sp.* != pre_body_sp) return IrCodegenError.StackShapeMismatch;
+                            if (!symbolicShapeMatches(stack, sp.*, loop_entry_stack, loop_entry_sp)) return IrCodegenError.StackShapeMismatch;
                             // Flush body results back
                             flushToPhysicalStack(state, stack, sp.*);
                         },
@@ -4005,7 +4154,7 @@ fn compileInstructions(
                     }
 
                     // Reset stack entries after body
-                    resetStackToPhysical(stack, sp.*);
+                    resetStackToPhysicalPreservingRows(stack, sp.*);
 
                     // Decrement counter
                     const one = c.ir_const_i64(ctx, 1);
@@ -4039,6 +4188,12 @@ fn compileInstructions(
                     // Flush user stack to physical memory before the loop
                     flushToPhysicalStack(state, stack, sp.*);
 
+                    // Snapshot symbolic stack state at loop entry for
+                    // back-edge invariance checks.
+                    const loop_entry_stack = state.allocator.dupe(StackEntry, stack[0..sp.*]) catch return IrCodegenError.OutOfMemory;
+                    defer state.allocator.free(loop_entry_stack);
+                    const loop_entry_sp = sp.*;
+
                     const pre_loop_sp_const = c.ir_const_addr(ctx, sp.*);
                     const pre_loop_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, pre_loop_sp_const);
                     c._ir_STORE(ctx, state.sp_ptr, pre_loop_sp);
@@ -4050,13 +4205,13 @@ fn compileInstructions(
                     const pre_body_sp = sp.*;
                     switch (pred_entry) {
                         .quotation_body => |body| {
-                            resetStackToPhysical(stack, sp.*);
+                            resetStackToPhysicalPreservingRows(stack, sp.*);
                             try compileInstructions(state, body, stack, sp);
                         },
                         .raw_at_slot => |s| {
                             try emitIndirectQuotCall(state, stack, sp, s, instr.line);
                             sp.* += 1; // predicate pushes one value (bool)
-                            resetStackToPhysical(stack, sp.*);
+                            resetStackToPhysicalPreservingRows(stack, sp.*);
                         },
                         else => {
                             state.not_compilable_reason = .quotation_reification;
@@ -4068,12 +4223,12 @@ fn compileInstructions(
                     if (sp.* < pre_body_sp + 1) return IrCodegenError.StackShapeMismatch;
                     sp.* -= 1;
                     const cond_entry = stack[sp.*];
-                    if (sp.* != pre_body_sp) return IrCodegenError.StackShapeMismatch;
+                    if (!symbolicShapeMatches(stack, sp.*, loop_entry_stack, loop_entry_sp)) return IrCodegenError.StackShapeMismatch;
 
                     const continue_cond = try emitTruthiness(state, cond_entry, base_addr);
 
                     flushToPhysicalStack(state, stack, sp.*);
-                    resetStackToPhysical(stack, sp.*);
+                    resetStackToPhysicalPreservingRows(stack, sp.*);
 
                     const if_continue = c._ir_IF(ctx, continue_cond);
                     c._ir_IF_TRUE(ctx, if_continue);
@@ -4520,6 +4675,33 @@ fn compileInstructions(
                         return IrCodegenError.NotCompilable;
                     };
 
+                    // Indexed stack ops: reject when the literal depth targets the symbolic row interior.
+                    // When a row_region exists and the access is legal, do a compile-time symbolic rewrite
+                    // instead of the native callback, which would lose the row_region.
+                    if (isIndexedStackOp(name)) {
+                        const depth = extractPrecedingLiteralDepth(instructions, idx) orelse {
+                            state.not_compilable_reason = .indexed_access_into_row;
+                            return IrCodegenError.NotCompilable;
+                        };
+                        // The depth argument is on top of the abstract stack.
+                        // After popping it, the deepest position the operation
+                        // can touch is sp - 2 - depth (0-indexed from bottom).
+                        if (sp.* >= 2 and depth <= sp.* - 2) {
+                            const target = sp.* - 2 - depth;
+                            if (findRowRegionIndex(stack, sp.*)) |row_idx| {
+                                if (target <= row_idx) {
+                                    state.not_compilable_reason = .indexed_access_into_row;
+                                    return IrCodegenError.NotCompilable;
+                                }
+                                // Row exists but access targets known slots.
+                                // Rewrite the StackEntry array directly
+                                // instead of calling the native function.
+                                try rewriteIndexedStackOp(state, name, stack, sp, depth);
+                                continue;
+                            }
+                        }
+                    }
+
                     // Specialize input/output counts for row-variable effects
                     // using literal quotation bodies visible on the abstract stack.
                     // Must happen before materializeQuotations destroys quotation_body entries.
@@ -4537,17 +4719,18 @@ fn compileInstructions(
                             effective_in = specialized.input_count;
                             effective_out = specialized.output_count;
                         } else if (state.aot_mode) {
-                            // Row-variable resolution failed but the word
-                            // exists in the resolver. Emit an interpreter
-                            // call for this call site and mark the abstract
-                            // stack as unknown so subsequent instructions
-                            // don't compile with a wrong stack shape.
+                            // Row-variable resolution failed but the word exists in the resolver.
+                            // Emit an interpreter call and insert a row_region so subsequent
+                            // instructions above the region can continue compiling.
+                            // Same model as quotation `call` with unresolved effects.
                             try materializeQuotations(state, stack, sp.*);
                             flushToPhysicalStack(state, stack, sp.*);
                             const ctx_val = emitCallbackPreamble(state, sp.*);
                             emitAotWordCall(state, ctx_val, name, resolved, instr.line);
-                            state.dynamic_call_emitted = true;
                             if (exitFallsThrough(state.exit_kind)) {
+                                reloadBaseAfterDynamicCall(state);
+                                sp.* = 1;
+                                stack[0] = .{ .row_region = state.nextRowId() };
                                 continue;
                             }
                             break;
@@ -4573,8 +4756,17 @@ fn compileInstructions(
 
                         if (exitFallsThrough(state.exit_kind)) {
                             // Adjust abstract stack by specialized effect
+                            const had_row = sp.* > 0 and stack[0].isRowRegion();
                             sp.* = sp.* - effective_in + effective_out;
-                            resetStackToPhysical(stack, sp.*);
+                            if (had_row and sp.* == 0) {
+                                // The call consumed all known entries above
+                                // the row_region. Reload physical sp and
+                                // keep the row_region for subsequent code.
+                                reloadBaseAfterDynamicCall(state);
+                                sp.* = 1;
+                            } else {
+                                resetStackToPhysical(stack, sp.*);
+                            }
                         }
                     } else if (state.aot_mode) {
                         // AOT mode: direct call by name or interpreter fallback
@@ -4591,8 +4783,14 @@ fn compileInstructions(
                         emitAotWordCall(state, ctx_val, name, resolved, instr.line);
 
                         if (exitFallsThrough(state.exit_kind)) {
+                            const had_row = sp.* > 0 and stack[0].isRowRegion();
                             sp.* = sp.* - effective_in + effective_out;
-                            resetStackToPhysical(stack, sp.*);
+                            if (had_row and sp.* == 0) {
+                                reloadBaseAfterDynamicCall(state);
+                                sp.* = 1;
+                            } else {
+                                resetStackToPhysical(stack, sp.*);
+                            }
                         }
                     } else {
                         // Compound word: dispatch table indirect call
@@ -5782,12 +5980,16 @@ fn patchMissingD0(body: []u8, allocator: Allocator) Allocator.Error![]u8 {
 ///   6. A main() entry point
 ///
 /// `entry_word_id` identifies which word to call from main().
+pub const InterpreterFallbackMode = enum { true, false, auto };
+
 pub fn emitProgramC(
     words: []const AotWordDesc,
     quotations: []AotQuotationDesc,
     entry_word_id: u32,
     max_word_id: u32,
     static_libs: []const []const u8,
+    interpreter_fallback: InterpreterFallbackMode,
+    lock_interpreter_setting: bool,
     diagnostics: *CodegenDiagnostics,
     allocator: Allocator,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
@@ -5803,7 +6005,16 @@ pub fn emitProgramC(
     }
 
     // 1. Preamble
-    try out.appendSlice(allocator, "#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <string.h>\n\n");
+    try out.appendSlice(allocator,
+        \\#include <stdint.h>
+        \\#include <stdbool.h>
+        \\#include <stddef.h>
+        \\#include <stdio.h>
+        \\#include <stdlib.h>
+        \\#include <string.h>
+        \\
+        \\
+    );
 
     // 2. Callback extern declarations -- emit all unconditionally since the
     // two-pass compilation may introduce interpreter fallback calls that
@@ -5852,6 +6063,7 @@ pub fn emitProgramC(
         \\extern void onez_print_error(void *rt);
         \\extern void onez_deinit(void *rt);
         \\extern int onez_set_static_libs(void *rt, const char **names, unsigned int count);
+        \\extern int32_t onez_set_interpreter_fallback(void *rt, _Bool allowed);
         \\
         \\
     );
@@ -5975,6 +6187,9 @@ pub fn emitProgramC(
     // Array/hash literal table populated during pass 2.
     var array_literals: std.ArrayListUnmanaged(AotArrayLiteral) = .{};
     defer array_literals.deinit(std.heap.page_allocator);
+
+    // Record position before word bodies for auto-mode interpreter detection.
+    const preamble_end = out.items.len;
 
     // Pass 2a: compile with only the compilable set
     var compiled_bodies: std.ArrayListUnmanaged(struct { word_id: u32, body: []u8 }) = .{};
@@ -6326,6 +6541,44 @@ pub fn emitProgramC(
         try out.appendSlice(allocator, count_str);
         try out.appendSlice(allocator, ");\n");
         try out.appendSlice(allocator, "    }\n");
+    }
+
+    // Configure interpreter fallback setting.
+    // In auto mode, scan the generated C source for interpreter callback
+    // references to determine whether the interpreter is actually needed.
+    {
+        const resolved: InterpreterFallbackMode = if (interpreter_fallback == .auto) blk: {
+            const word_bodies = out.items[preamble_end..];
+            const interpreter_needed = std.mem.indexOf(u8, word_bodies, "jitInterpretedCall") != null or
+                std.mem.indexOf(u8, word_bodies, "jitCallQuotation") != null;
+            const mode: InterpreterFallbackMode = if (interpreter_needed) .true else .false;
+            diagnostics.resolved_interpreter_fallback = mode;
+            diagnostics.has_interpreter_callbacks = interpreter_needed;
+            break :blk mode;
+        } else interpreter_fallback;
+        const default_allowed: u8 = switch (resolved) {
+            .true => 1,
+            .false => 0,
+            .auto => unreachable,
+        };
+        const locked: u8 = if (lock_interpreter_setting) 1 else 0;
+        var fb_buf: [128]u8 = undefined;
+        const fb_str = std.fmt.bufPrint(&fb_buf, "    {{\n        int fallback_allowed = {d};\n        int setting_locked = {d};\n", .{ default_allowed, locked }) catch unreachable;
+        try out.appendSlice(allocator, fb_str);
+        try out.appendSlice(allocator,
+            \\        const char *env = getenv("ONEZ_INTERPRETER_FALLBACK");
+            \\        if (setting_locked && env) {
+            \\            fprintf(stderr, "Fatal: ONEZ_INTERPRETER_FALLBACK is set but the interpreter setting is locked; remove the env var or rebuild without lock\n");
+            \\            return 1;
+            \\        }
+            \\        if (!setting_locked && env) {
+            \\            if (env[0] == '0') fallback_allowed = 0;
+            \\            else if (env[0] == '1') fallback_allowed = 1;
+            \\        }
+            \\        onez_set_interpreter_fallback(rt, fallback_allowed);
+            \\    }
+            \\
+        );
     }
 
     // Format dispatch table size
@@ -6813,6 +7066,12 @@ export fn jitNativeCall(ctx_raw: usize, fn_ptr_raw: usize) callconv(.c) i32 {
 export fn jitCallQuotation(ctx_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
+    if (!ctx.allow_interpreted_fallback) {
+        const stderr_file: std.fs.File = .stderr();
+        stderr_file.writeAll("Fatal: quotation call requires interpreter fallback; rebuild with --interpreter-fallback=true\n") catch {};
+        ctx.jit_pending_error = error.InterpreterFallbackDisabled;
+        return 2;
+    }
     control.nativeCall(ctx) catch |err| {
         ctx.jit_pending_error = err;
         return 2;
@@ -7104,6 +7363,14 @@ export fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize, line_raw: usize
         return 1;
     };
     const word_name = entry.word_name;
+    if (!ctx.allow_interpreted_fallback) {
+        const stderr_file: std.fs.File = .stderr();
+        stderr_file.writeAll("Fatal: word '") catch {};
+        stderr_file.writeAll(word_name) catch {};
+        stderr_file.writeAll("' requires interpreter fallback; rebuild with --interpreter-fallback=true\n") catch {};
+        ctx.jit_pending_error = error.InterpreterFallbackDisabled;
+        return 2;
+    }
     if (bail_stats_mod.enabled) {
         bail_stats_mod.global.recordInterpretedCall(word_id, word_name);
     }
@@ -8904,7 +9171,7 @@ test "emitProgramC generates complete C source" {
     };
 
     var diag: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &.{}, 0, 1, &.{}, &diag, testing.allocator);
+    const source = try emitProgramC(&words, &.{}, 0, 1, &.{}, .auto, false, &diag, testing.allocator);
     defer testing.allocator.free(source);
 
     // Preamble
@@ -8943,7 +9210,7 @@ test "emitProgramC dispatch table has correct entries" {
     };
 
     var diag2: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &.{}, 0, 2, &.{}, &diag2, testing.allocator);
+    const source = try emitProgramC(&words, &.{}, 0, 2, &.{}, .auto, false, &diag2, testing.allocator);
     defer testing.allocator.free(source);
 
     // word_id 0 -> onez_w_foo
@@ -8968,7 +9235,7 @@ test "emitProgramC quotation table with all compiled entries" {
     };
 
     var diag: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &quotations, 0, 0, &.{}, &diag, testing.allocator);
+    const source = try emitProgramC(&words, &quotations, 0, 0, &.{}, .auto, false, &diag, testing.allocator);
     defer testing.allocator.free(source);
 
     // Table exists with all entries
@@ -8998,7 +9265,7 @@ test "emitProgramC rejects uncompiled quotation bodies with inferred effects" {
     };
 
     var diag: CodegenDiagnostics = .{};
-    const result = emitProgramC(&words, &quotations, 0, 0, &.{}, &diag, testing.allocator);
+    const result = emitProgramC(&words, &quotations, 0, 0, &.{}, .auto, false, &diag, testing.allocator);
     try testing.expectError(error.UncompiledQuotations, result);
 
     // Diagnostics report the uncompiled quotation
@@ -9016,7 +9283,7 @@ test "emitProgramC no quotation table when quotations empty" {
     };
 
     var diag: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &.{}, 0, 0, &.{}, &diag, testing.allocator);
+    const source = try emitProgramC(&words, &.{}, 0, 0, &.{}, .auto, false, &diag, testing.allocator);
     defer testing.allocator.free(source);
 
     // No quotation table emitted (extern decl exists but table and call do not)
@@ -9034,7 +9301,7 @@ test "emitProgramC output compiles with cc" {
     };
 
     var diag3: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &.{}, 1, 1, &.{}, &diag3, testing.allocator);
+    const source = try emitProgramC(&words, &.{}, 1, 1, &.{}, .auto, false, &diag3, testing.allocator);
     defer testing.allocator.free(source);
 
     var tmp_dir = testing.tmpDir(.{});
@@ -10035,14 +10302,14 @@ test "hasRowRegion: returns false when no row_region present" {
 
 test "hasRowRegion: returns true when row_region present" {
     var stack: [max_abstract_stack_depth]StackEntry = undefined;
-    stack[0] = .row_region;
+    stack[0] = .{ .row_region = 0 };
     stack[1] = .{ .raw_at_slot = 1 };
     try testing.expect(hasRowRegion(&stack, 2));
     try testing.expect(hasRowRegion(&stack, 1));
 }
 
 test "row_region is distinct from other StackEntry variants" {
-    const entry: StackEntry = .row_region;
+    const entry: StackEntry = .{ .row_region = 0 };
     try testing.expect(entry != .raw_at_slot);
     try testing.expect(entry != .quotation_body);
     try testing.expect(entry != .i64_ref);
@@ -10121,4 +10388,453 @@ test "add above row_region compiles" {
     const instrs = makeInstructions(.{ "call", @as(i64, 10), @as(i64, 20), "+" });
     const result = try compileWord(&instrs, 2, 0, null, null, null, null, null);
     defer result.jit_buf.deinit();
+}
+
+test "nextRowId returns sequential ids" {
+    var state = CompileState{
+        .ctx = undefined,
+        .base_addr = c.IR_UNUSED,
+        .tag_offset_const = c.IR_UNUSED,
+        .payload_offset_const = c.IR_UNUSED,
+        .fixnum_tag_const = c.IR_UNUSED,
+        .float_tag_const = c.IR_UNUSED,
+        .boolean_tag_const = c.IR_UNUSED,
+        .tagged_tag_const = c.IR_UNUSED,
+        .struct_instance_tag_const = c.IR_UNUSED,
+        .bail_status = c.IR_UNUSED,
+        .ok_status = c.IR_UNUSED,
+        .items_ptr = c.IR_UNUSED,
+        .sp_ptr = c.IR_UNUSED,
+        .capacity_param = c.IR_UNUSED,
+        .sp_val = c.IR_UNUSED,
+        .base_idx = c.IR_UNUSED,
+        .value_size_const = c.IR_UNUSED,
+    };
+    const id0 = state.nextRowId();
+    const id1 = state.nextRowId();
+    const id2 = state.nextRowId();
+    try testing.expectEqual(@as(RowId, 0), id0);
+    try testing.expectEqual(@as(RowId, 1), id1);
+    try testing.expectEqual(@as(RowId, 2), id2);
+}
+
+test "isRowRegion: true for row_region, false for others" {
+    const row: StackEntry = .{ .row_region = 0 };
+    const slot: StackEntry = .{ .raw_at_slot = 0 };
+    const fixnum: StackEntry = .{ .i64_ref = c.IR_UNUSED };
+    try testing.expect(row.isRowRegion());
+    try testing.expect(!slot.isRowRegion());
+    try testing.expect(!fixnum.isRowRegion());
+}
+
+test "rowId: returns id for row_region, null for others" {
+    const row: StackEntry = .{ .row_region = 42 };
+    const slot: StackEntry = .{ .raw_at_slot = 0 };
+    try testing.expectEqual(@as(?RowId, 42), row.rowId());
+    try testing.expectEqual(@as(?RowId, null), slot.rowId());
+}
+
+test "row_region entries with different RowIds are distinguishable via rowId" {
+    var stack: [max_abstract_stack_depth]StackEntry = undefined;
+    stack[0] = .{ .row_region = 5 };
+    stack[1] = .{ .row_region = 9 };
+    try testing.expectEqual(@as(RowId, 5), stack[0].rowId().?);
+    try testing.expectEqual(@as(RowId, 9), stack[1].rowId().?);
+    try testing.expect(stack[0].rowId().? != stack[1].rowId().?);
+}
+
+test "symbolicShapeMatches: identical stacks match" {
+    var a: [max_abstract_stack_depth]StackEntry = undefined;
+    var b: [max_abstract_stack_depth]StackEntry = undefined;
+    a[0] = .{ .row_region = 0 };
+    a[1] = .{ .raw_at_slot = 1 };
+    b[0] = .{ .row_region = 0 };
+    b[1] = .{ .raw_at_slot = 1 };
+    try testing.expect(symbolicShapeMatches(&a, 2, &b, 2));
+}
+
+test "symbolicShapeMatches: mismatched depths" {
+    var a: [max_abstract_stack_depth]StackEntry = undefined;
+    var b: [max_abstract_stack_depth]StackEntry = undefined;
+    a[0] = .{ .raw_at_slot = 0 };
+    b[0] = .{ .raw_at_slot = 0 };
+    b[1] = .{ .raw_at_slot = 1 };
+    try testing.expect(!symbolicShapeMatches(&a, 1, &b, 2));
+}
+
+test "symbolicShapeMatches: mismatched RowIds" {
+    var a: [max_abstract_stack_depth]StackEntry = undefined;
+    var b: [max_abstract_stack_depth]StackEntry = undefined;
+    a[0] = .{ .row_region = 0 };
+    a[1] = .{ .raw_at_slot = 1 };
+    b[0] = .{ .row_region = 1 };
+    b[1] = .{ .raw_at_slot = 1 };
+    try testing.expect(!symbolicShapeMatches(&a, 2, &b, 2));
+}
+
+test "symbolicShapeMatches: row_region vs non-row at same position" {
+    var a: [max_abstract_stack_depth]StackEntry = undefined;
+    var b: [max_abstract_stack_depth]StackEntry = undefined;
+    a[0] = .{ .row_region = 0 };
+    a[1] = .{ .raw_at_slot = 1 };
+    b[0] = .{ .raw_at_slot = 0 };
+    b[1] = .{ .raw_at_slot = 1 };
+    try testing.expect(!symbolicShapeMatches(&a, 2, &b, 2));
+}
+
+test "symbolicShapeMatches: empty stacks match" {
+    var a: [max_abstract_stack_depth]StackEntry = undefined;
+    var b: [max_abstract_stack_depth]StackEntry = undefined;
+    try testing.expect(symbolicShapeMatches(&a, 0, &b, 0));
+}
+
+test "symbolicShapeMatches: no row regions, same depth" {
+    var a: [max_abstract_stack_depth]StackEntry = undefined;
+    var b: [max_abstract_stack_depth]StackEntry = undefined;
+    a[0] = .{ .raw_at_slot = 0 };
+    a[1] = .{ .raw_at_slot = 1 };
+    b[0] = .{ .raw_at_slot = 0 };
+    b[1] = .{ .raw_at_slot = 1 };
+    try testing.expect(symbolicShapeMatches(&a, 2, &b, 2));
+}
+
+test "resetStackToPhysicalPreservingRows: preserves row_region" {
+    var stack: [max_abstract_stack_depth]StackEntry = undefined;
+    stack[0] = .{ .row_region = 7 };
+    stack[1] = .{ .i64_ref = 42 };
+    stack[2] = .{ .raw_at_slot = 5 };
+    resetStackToPhysicalPreservingRows(&stack, 3);
+    try testing.expectEqual(StackEntry{ .row_region = 7 }, stack[0]);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 1 }, stack[1]);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 2 }, stack[2]);
+}
+
+test "resetStackToPhysicalPreservingRows: no rows behaves like resetStackToPhysical" {
+    var stack: [max_abstract_stack_depth]StackEntry = undefined;
+    stack[0] = .{ .i64_ref = 10 };
+    stack[1] = .{ .raw_at_slot = 5 };
+    resetStackToPhysicalPreservingRows(&stack, 2);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 0 }, stack[0]);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 1 }, stack[1]);
+}
+
+// --- isIndexedStackOp tests ---
+
+test "isIndexedStackOp: recognizes all four indexed stack ops" {
+    try testing.expect(isIndexedStackOp("pick-n"));
+    try testing.expect(isIndexedStackOp("<rot-n"));
+    try testing.expect(isIndexedStackOp("rot-n>"));
+    try testing.expect(isIndexedStackOp("nip-n"));
+}
+
+test "isIndexedStackOp: rejects non-indexed ops" {
+    try testing.expect(!isIndexedStackOp("dup"));
+    try testing.expect(!isIndexedStackOp("drop"));
+    try testing.expect(!isIndexedStackOp("swap"));
+    try testing.expect(!isIndexedStackOp("pick"));
+    try testing.expect(!isIndexedStackOp("rot"));
+}
+
+// --- findRowRegionIndex tests ---
+
+test "findRowRegionIndex: returns null when no row_region present" {
+    var stack: [max_abstract_stack_depth]StackEntry = undefined;
+    stack[0] = .{ .raw_at_slot = 0 };
+    stack[1] = .{ .i64_ref = 42 };
+    try testing.expectEqual(@as(?usize, null), findRowRegionIndex(&stack, 2));
+}
+
+test "findRowRegionIndex: returns 0 when row_region at bottom" {
+    var stack: [max_abstract_stack_depth]StackEntry = undefined;
+    stack[0] = .{ .row_region = 0 };
+    stack[1] = .{ .raw_at_slot = 1 };
+    stack[2] = .{ .i64_ref = 10 };
+    try testing.expectEqual(@as(?usize, 0), findRowRegionIndex(&stack, 3));
+}
+
+test "findRowRegionIndex: returns null for empty stack" {
+    var stack: [max_abstract_stack_depth]StackEntry = undefined;
+    try testing.expectEqual(@as(?usize, null), findRowRegionIndex(&stack, 0));
+}
+
+// --- extractPrecedingLiteralDepth tests ---
+
+test "extractPrecedingLiteralDepth: extracts non-negative fixnum" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 3 } }, .line = 1 },
+        .{ .op = .{ .call_word = "nip-n" }, .line = 1 },
+    };
+    try testing.expectEqual(@as(?usize, 3), extractPrecedingLiteralDepth(&instrs, 1));
+}
+
+test "extractPrecedingLiteralDepth: returns null for negative fixnum" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = -1 } }, .line = 1 },
+        .{ .op = .{ .call_word = "pick-n" }, .line = 1 },
+    };
+    try testing.expectEqual(@as(?usize, null), extractPrecedingLiteralDepth(&instrs, 1));
+}
+
+test "extractPrecedingLiteralDepth: returns null for non-fixnum literal" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .boolean = true } }, .line = 1 },
+        .{ .op = .{ .call_word = "pick-n" }, .line = 1 },
+    };
+    try testing.expectEqual(@as(?usize, null), extractPrecedingLiteralDepth(&instrs, 1));
+}
+
+test "extractPrecedingLiteralDepth: returns null for call_word predecessor" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .call_word = "foo" }, .line = 1 },
+        .{ .op = .{ .call_word = "pick-n" }, .line = 1 },
+    };
+    try testing.expectEqual(@as(?usize, null), extractPrecedingLiteralDepth(&instrs, 1));
+}
+
+test "extractPrecedingLiteralDepth: returns null at index 0" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .call_word = "pick-n" }, .line = 1 },
+    };
+    try testing.expectEqual(@as(?usize, null), extractPrecedingLiteralDepth(&instrs, 0));
+}
+
+test "extractPrecedingLiteralDepth: extracts zero depth" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 0 } }, .line = 1 },
+        .{ .op = .{ .call_word = "pick-n" }, .line = 1 },
+    };
+    try testing.expectEqual(@as(?usize, 0), extractPrecedingLiteralDepth(&instrs, 1));
+}
+
+// --- rewriteIndexedStackOp tests ---
+
+fn makeTestState() CompileState {
+    return CompileState{
+        .ctx = undefined,
+        .base_addr = c.IR_UNUSED,
+        .tag_offset_const = c.IR_UNUSED,
+        .payload_offset_const = c.IR_UNUSED,
+        .fixnum_tag_const = c.IR_UNUSED,
+        .float_tag_const = c.IR_UNUSED,
+        .boolean_tag_const = c.IR_UNUSED,
+        .tagged_tag_const = c.IR_UNUSED,
+        .struct_instance_tag_const = c.IR_UNUSED,
+        .bail_status = c.IR_UNUSED,
+        .ok_status = c.IR_UNUSED,
+        .items_ptr = c.IR_UNUSED,
+        .sp_ptr = c.IR_UNUSED,
+        .capacity_param = c.IR_UNUSED,
+        .sp_val = c.IR_UNUSED,
+        .base_idx = c.IR_UNUSED,
+        .value_size_const = c.IR_UNUSED,
+    };
+}
+
+test "rewriteIndexedStackOp: pick-n duplicates entry at depth" {
+    // Stack: [row(0), i64(10), i64(20), i64(30), i64(depth)]  sp=5, depth=2
+    // Pop depth → sp=4, target = 4-1-2 = 1 → i64(10)
+    // After: [row(0), i64(10), i64(20), i64(30), i64(10)]  sp=5
+    var state = makeTestState();
+    const ref_a = @as(c.ir_ref, 10);
+    const ref_b = @as(c.ir_ref, 20);
+    const ref_c = @as(c.ir_ref, 30);
+    const ref_depth = @as(c.ir_ref, 2);
+
+    var stack = [_]StackEntry{
+        .{ .row_region = 0 },
+        .{ .i64_ref = ref_a },
+        .{ .i64_ref = ref_b },
+        .{ .i64_ref = ref_c },
+        .{ .i64_ref = ref_depth },
+        undefined, // space for cloned entry
+    };
+
+    var sp: usize = 5;
+    try rewriteIndexedStackOp(&state, "pick-n", &stack, &sp, 2);
+    try testing.expectEqual(@as(usize, 5), sp);
+    try testing.expectEqual(StackEntry{ .row_region = 0 }, stack[0]);
+    try testing.expectEqual(StackEntry{ .i64_ref = ref_a }, stack[1]);
+    try testing.expectEqual(StackEntry{ .i64_ref = ref_b }, stack[2]);
+    try testing.expectEqual(StackEntry{ .i64_ref = ref_c }, stack[3]);
+    try testing.expectEqual(StackEntry{ .i64_ref = ref_a }, stack[4]);
+}
+
+test "rewriteIndexedStackOp: pick-n depth 0 duplicates top" {
+    // Stack: [row(0), i64(10), i64(depth)]  sp=3, depth=0
+    // Pop depth → sp=2, target = 2-1-0 = 1 → i64(10)
+    // After: [row(0), i64(10), i64(10)]  sp=3
+    var state = makeTestState();
+    const ref_a = @as(c.ir_ref, 10);
+    const ref_depth = @as(c.ir_ref, 0);
+
+    var stack = [_]StackEntry{
+        .{ .row_region = 0 },
+        .{ .i64_ref = ref_a },
+        .{ .i64_ref = ref_depth },
+        undefined,
+    };
+
+    var sp: usize = 3;
+    try rewriteIndexedStackOp(&state, "pick-n", &stack, &sp, 0);
+    try testing.expectEqual(@as(usize, 3), sp);
+    try testing.expectEqual(StackEntry{ .i64_ref = ref_a }, stack[1]);
+    try testing.expectEqual(StackEntry{ .i64_ref = ref_a }, stack[2]);
+}
+
+test "rewriteIndexedStackOp: <rot-n pulls entry to top" {
+    // Stack: [row(0), raw(1), raw(2), raw(3), i64(depth)]  sp=5, depth=2
+    // Pop depth → sp=4, target = 4-1-2 = 1 → raw(1)
+    // After: [row(0), raw(2), raw(3), raw(1)]  sp=4
+    var state = makeTestState();
+    var stack = [_]StackEntry{
+        .{ .row_region = 0 },
+        .{ .raw_at_slot = 1 },
+        .{ .raw_at_slot = 2 },
+        .{ .raw_at_slot = 3 },
+        .{ .i64_ref = @as(c.ir_ref, 2) },
+    };
+
+    var sp: usize = 5;
+    try rewriteIndexedStackOp(&state, "<rot-n", &stack, &sp, 2);
+    try testing.expectEqual(@as(usize, 4), sp);
+    try testing.expectEqual(StackEntry{ .row_region = 0 }, stack[0]);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 2 }, stack[1]);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 3 }, stack[2]);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 1 }, stack[3]);
+}
+
+test "rewriteIndexedStackOp: <rot-n depth 0 is no-op" {
+    // Stack: [row(0), raw(1), raw(2), i64(depth)]  sp=4, depth=0
+    // Pop depth → sp=3, no rearrangement
+    var state = makeTestState();
+    var stack = [_]StackEntry{
+        .{ .row_region = 0 },
+        .{ .raw_at_slot = 1 },
+        .{ .raw_at_slot = 2 },
+        .{ .i64_ref = @as(c.ir_ref, 0) },
+    };
+
+    var sp: usize = 4;
+    try rewriteIndexedStackOp(&state, "<rot-n", &stack, &sp, 0);
+    try testing.expectEqual(@as(usize, 3), sp);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 1 }, stack[1]);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 2 }, stack[2]);
+}
+
+test "rewriteIndexedStackOp: rot-n> pushes top to depth" {
+    // Stack: [row(0), raw(1), raw(2), raw(3), i64(depth)]  sp=5, depth=2
+    // Pop depth → sp=4, target = 4-1-2 = 1
+    // saved = stack[3] = raw(3), shift up, stack[1] = raw(3)
+    // After: [row(0), raw(3), raw(1), raw(2)]  sp=4
+    var state = makeTestState();
+    var stack = [_]StackEntry{
+        .{ .row_region = 0 },
+        .{ .raw_at_slot = 1 },
+        .{ .raw_at_slot = 2 },
+        .{ .raw_at_slot = 3 },
+        .{ .i64_ref = @as(c.ir_ref, 2) },
+    };
+
+    var sp: usize = 5;
+    try rewriteIndexedStackOp(&state, "rot-n>", &stack, &sp, 2);
+    try testing.expectEqual(@as(usize, 4), sp);
+    try testing.expectEqual(StackEntry{ .row_region = 0 }, stack[0]);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 3 }, stack[1]);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 1 }, stack[2]);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 2 }, stack[3]);
+}
+
+test "rewriteIndexedStackOp: rot-n> depth 0 is no-op" {
+    // Stack: [row(0), raw(1), i64(depth)]  sp=3, depth=0
+    // Pop depth → sp=2
+    var state = makeTestState();
+    var stack = [_]StackEntry{
+        .{ .row_region = 0 },
+        .{ .raw_at_slot = 1 },
+        .{ .i64_ref = @as(c.ir_ref, 0) },
+    };
+
+    var sp: usize = 3;
+    try rewriteIndexedStackOp(&state, "rot-n>", &stack, &sp, 0);
+    try testing.expectEqual(@as(usize, 2), sp);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 1 }, stack[1]);
+}
+
+test "rewriteIndexedStackOp: nip-n keeps top and drops depth entries" {
+    // Stack: [row(0), raw(1), raw(2), raw(3), i64(depth)]  sp=5, depth=2
+    // Pop depth → sp=4, top = stack[3] = raw(3), sp -= 2 → sp=2
+    // stack[1] = raw(3)
+    // After: [row(0), raw(3)]  sp=2
+    var state = makeTestState();
+    var stack = [_]StackEntry{
+        .{ .row_region = 0 },
+        .{ .raw_at_slot = 1 },
+        .{ .raw_at_slot = 2 },
+        .{ .raw_at_slot = 3 },
+        .{ .i64_ref = @as(c.ir_ref, 2) },
+    };
+
+    var sp: usize = 5;
+    try rewriteIndexedStackOp(&state, "nip-n", &stack, &sp, 2);
+    try testing.expectEqual(@as(usize, 2), sp);
+    try testing.expectEqual(StackEntry{ .row_region = 0 }, stack[0]);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 3 }, stack[1]);
+}
+
+test "rewriteIndexedStackOp: nip-n depth 0 is no-op" {
+    // Stack: [row(0), raw(1), i64(depth)]  sp=3, depth=0
+    // Pop depth → sp=2
+    var state = makeTestState();
+    var stack = [_]StackEntry{
+        .{ .row_region = 0 },
+        .{ .raw_at_slot = 1 },
+        .{ .i64_ref = @as(c.ir_ref, 0) },
+    };
+
+    var sp: usize = 3;
+    try rewriteIndexedStackOp(&state, "nip-n", &stack, &sp, 0);
+    try testing.expectEqual(@as(usize, 2), sp);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 1 }, stack[1]);
+}
+
+test "rewriteIndexedStackOp: <rot-n depth 1 acts like swap" {
+    // Stack: [row(0), raw(1), raw(2), i64(depth)]  sp=4, depth=1
+    // Pop depth → sp=3, target = 3-1-1 = 1 → raw(1)
+    // After: [row(0), raw(2), raw(1)]  sp=3
+    var state = makeTestState();
+    var stack = [_]StackEntry{
+        .{ .row_region = 0 },
+        .{ .raw_at_slot = 1 },
+        .{ .raw_at_slot = 2 },
+        .{ .i64_ref = @as(c.ir_ref, 1) },
+    };
+
+    var sp: usize = 4;
+    try rewriteIndexedStackOp(&state, "<rot-n", &stack, &sp, 1);
+    try testing.expectEqual(@as(usize, 3), sp);
+    try testing.expectEqual(StackEntry{ .row_region = 0 }, stack[0]);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 2 }, stack[1]);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 1 }, stack[2]);
+}
+
+test "rewriteIndexedStackOp: nip-n depth 1 preserves row_region" {
+    // Stack: [row(0), raw(1), raw(2), raw(3), i64(depth)]  sp=5, depth=1
+    // Pop depth → sp=4, top = stack[3] = raw(3), sp -= 1 → sp=3
+    // stack[2] = raw(3)
+    // After: [row(0), raw(1), raw(3)]  sp=3
+    var state = makeTestState();
+    var stack = [_]StackEntry{
+        .{ .row_region = 0 },
+        .{ .raw_at_slot = 1 },
+        .{ .raw_at_slot = 2 },
+        .{ .raw_at_slot = 3 },
+        .{ .i64_ref = @as(c.ir_ref, 1) },
+    };
+
+    var sp: usize = 5;
+    try rewriteIndexedStackOp(&state, "nip-n", &stack, &sp, 1);
+    try testing.expectEqual(@as(usize, 3), sp);
+    try testing.expectEqual(StackEntry{ .row_region = 0 }, stack[0]);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 1 }, stack[1]);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 3 }, stack[2]);
 }
