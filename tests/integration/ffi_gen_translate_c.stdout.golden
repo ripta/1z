@@ -9,5 +9,7 @@ PASS: output contains opaque type
 === translate-c with flags ===
 PASS: translate-c with flags returns a string
 PASS: output with flags contains toy_add
+=== translate-c on a target whose libc headers come from zig ===
+PASS: linux target output contains toy_add
 === translate-c error handling ===
 PASS: translate-c throws on bad input

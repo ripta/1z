@@ -9,8 +9,11 @@ use "strings" ;
 \\ Run zig translate-c on a C header file and return its Zig source output.
 \\ flags is an array of additional CLI flags (e.g., { "-I" "/usr/include" }).
 \\ Throws on non-zero exit.
+\\
+\\ Always links libc, since headers such as <sys/types.h> otherwise resolve only where an SDK
+\\ supplies them, as on macOS, and fail on Linux.
 translate-c: ( header-path flags -- zig-source ) [
-  { "zig" "translate-c" } swap #append
+  { "zig" "translate-c" "-lc" } swap #append
   swap 1array #append
   <stdio-opts> capture-all
   dup exit-code>> 0 =
@@ -360,8 +363,8 @@ translate-c-decls: ( header-path flags -- decls ) [
 \\ Returns a string with only pub extern fn, pub const, struct/enum
 \\ field lines, and closing "};".
 (translate-c-filtered): ( header-path flags -- filtered-source ) [
-  \ Build: zig translate-c <flags> <header> | awk '<filter>'
-  { "zig" "translate-c" } swap #append
+  \ Build: zig translate-c -lc <flags> <header> | awk '<filter>'
+  { "zig" "translate-c" "-lc" } swap #append
   swap 1array #append
   " " #join
   " | awk '/^pub extern fn /{print} /^pub const .* = (extern struct |opaque \\{\\}|enum\\(c_int\\) )/{b=1} b{print} /^\\};/{b=0}'" #append

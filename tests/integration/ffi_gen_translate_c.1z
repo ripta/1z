@@ -26,6 +26,14 @@ dup string? "translate-c with flags returns a string" assert-true
 dup "pub extern fn toy_add" contains? "output with flags contains toy_add" assert-true
 drop
 
+"translate-c on a target whose libc headers come from zig" test-section
+
+\ A Linux target resolves <sys/types.h> only when translate-c links libc. A macOS host finds it
+\ through the SDK either way, so only an explicit Linux target catches its absence here.
+"ext/toy/toy.h" { "-target" "x86_64-linux-gnu" } translate-c
+dup "pub extern fn toy_add" contains? "linux target output contains toy_add" assert-true
+drop
+
 "translate-c error handling" test-section
 
 \ Non-existent file should throw
