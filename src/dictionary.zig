@@ -10,6 +10,14 @@ pub const Capability = @import("primitives/types.zig").Capability;
 /// Native function signature: takes context, can return errors.
 pub const NativeFn = *const fn (ctx: *Context) anyerror!void;
 
+/// Host callback function signature: takes opaque context and user data, returns C int status code.
+pub const HostCallbackFn = *const fn (ctx: ?*anyopaque, user_data: ?*anyopaque) callconv(.c) c_int;
+pub const HostCallback = struct {
+    handle: ?*anyopaque,
+    callback: HostCallbackFn,
+    user_data: ?*anyopaque,
+};
+
 /// Provenance metadata for generated words, e.g., constructors, predicates, accessors.
 pub const WordProvenance = struct {
     generator: []const u8,
@@ -52,12 +60,45 @@ pub const WordDefinition = struct {
     capability: Capability = .none,
     /// JIT dispatch table ID, assigned when this word is registered for JIT compilation.
     word_id: ?u32 = null,
+    /// Monotonic dispatch ID assigned by Context.defineWord. Used as the
+    /// identity component of DispatchKey so that same-named words in
+    /// different modules get separate dispatch entries.
+    dispatch_id: u32 = 0,
     /// The action performed by this word: either a native function or a
     /// compound quotation. Unfortunate naming.
     action: union(enum) {
         native: NativeFn,
+        host_callback: HostCallback,
         compound: []const Instruction,
     },
+
+    /// Returns true if this word is a native function or host callback, i.e., not a compound quotation.
+    pub fn isNativeLike(self: WordDefinition) bool {
+        return switch (self.action) {
+            .native, .host_callback => true,
+            .compound => false,
+        };
+    }
+
+    /// Returns true if this word is a built-in native function.
+    pub fn isBuiltinNative(self: WordDefinition) bool {
+        return switch (self.action) {
+            .native => true,
+            .host_callback, .compound => false,
+        };
+    }
+
+    /// Invokes this word's action. For native functions, calls the function with the given context.
+    pub fn invoke(self: WordDefinition, ctx: *Context) anyerror!void {
+        switch (self.action) {
+            .native => |func| try func(ctx),
+            .host_callback => |host| {
+                const rc = host.callback(host.handle, host.user_data);
+                if (rc != 0) return error.HostCallbackFailed;
+            },
+            .compound => unreachable,
+        }
+    }
 };
 
 /// Dictionary maps word names to their definitions.
@@ -86,6 +127,10 @@ pub const Dictionary = struct {
 
     pub fn getPtr(self: *const Dictionary, name: []const u8) ?*WordDefinition {
         return self.entries.getPtr(name);
+    }
+
+    pub fn remove(self: *Dictionary, name: []const u8) bool {
+        return self.entries.remove(name);
     }
 };
 
@@ -119,6 +164,27 @@ test "dictionary returns null for unknown word" {
     defer dict.deinit();
 
     try std.testing.expectEqual(null, dict.get("nonexistent"));
+}
+
+test "dictionary remove" {
+    const allocator = std.testing.allocator;
+    var dict = Dictionary.init(allocator);
+    defer dict.deinit();
+
+    const testFn: NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
+    }.f;
+
+    try dict.put("removable", .{
+        .name = "removable",
+        .action = .{ .native = testFn },
+    });
+    try std.testing.expect(dict.get("removable") != null);
+
+    try std.testing.expect(dict.remove("removable"));
+    try std.testing.expectEqual(null, dict.get("removable"));
+
+    try std.testing.expect(!dict.remove("nonexistent"));
 }
 
 test "parse_time flag defaults to false" {

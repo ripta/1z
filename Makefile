@@ -1,4 +1,4 @@
-.PHONY: all build release run fmt test unit-test integration-test eager-test fmt-test lsp-test update-golden update-fmt-golden benchmark build-example clean help docs
+.PHONY: all build release run fmt test unit-test integration-test eager-test fmt-test lsp-test aot-test update-golden update-fmt-golden update-aot-golden update-lsp-golden benchmark build-example clean help docs docker-build docker-test
 
 export DEVELOPER_DIR := /Library/Developer/CommandLineTools
 SHELL := /bin/bash
@@ -26,69 +26,100 @@ export ONEZ_HOST_DEVELOPER_DIR := $(if $(MACOS_SDK),$(DEVELOPER_DIR),)
 # execs its argument directly and cannot parse an assignment.
 ZIG = $(if $(MACOS_SDK),env DEVELOPER_DIR=$(CURDIR)/.no-macos-sdk ,)zig
 
-ONE_Z_FILES := $(shell find . -name '*.1z' -not -path './.zig-cache/*' -not -path './zig-out/*')
-TIMEOUT := 30
+TARGET_TIMEOUT ?= 60
+TEST_CASE_TIMEOUT ?= 10
+ZIG_PREFIX ?= zig-out
+DOCKER_IMAGE ?= gcr.io/$(GCP_PROJECT_ID)/zag:v0.15.2
+TEST_FILTER_ARG = $(if $(TEST_FILTER),-Dtest-filter=$(TEST_FILTER))
+
+# Within each zig build invocation, the build runner parallelizes independent
+# test steps automatically. JOBS controls the zig build runner thread count.
+# Tests marked .serial=true in their .zon metadata, e.g., HTTP server tests,
+# are chained to avoid port conflicts.
+JOBS ?= $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
+ZIG_JOBS_ARG = -j$(JOBS)
 
 all: build test
 
 build: ## Build the project (default)
-	( time $(ZIG) build )
+	$(ZIG) build --prefix $(ZIG_PREFIX)
 
 release: ## Build with optimizations
-	$(ZIG) build --release
+	$(ZIG) build --release --prefix $(ZIG_PREFIX)
 
 run: build ## Build and run the 1z interpreter
-	./zig-out/bin/1z
+	./$(ZIG_PREFIX)/bin/1z $(ARGS)
 
 fmt: build ## Format zig and 1z source files
-	$(ZIG) fmt src/ build.zig
-	./zig-out/bin/1z fmt $(ONE_Z_FILES)
+	timeout $(TARGET_TIMEOUT) $(ZIG) fmt src/ build.zig
+	timeout $(TARGET_TIMEOUT) ./$(ZIG_PREFIX)/bin/1z fmt $$(find . \( -path './.zig-cache' -o -path './$(ZIG_PREFIX)' \) -prune -o -name '*.1z' -print)
 
-test: unit-test integration-test fmt-test eager-test lsp-test ## Run all tests
+test: ## Run all tests
+	timeout $(TARGET_TIMEOUT) $(ZIG) build test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT)
+	timeout $(TARGET_TIMEOUT) $(ZIG) build integration-test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT) $(TEST_FILTER_ARG)
+	timeout $(TARGET_TIMEOUT) $(ZIG) build fmt-test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT) $(TEST_FILTER_ARG)
+	timeout $(TARGET_TIMEOUT) $(ZIG) build eager-integration-test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT) $(TEST_FILTER_ARG)
+	timeout $(TARGET_TIMEOUT) $(ZIG) build lsp-test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT) $(TEST_FILTER_ARG)
+	timeout $(TARGET_TIMEOUT) $(ZIG) build aot-test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT) $(TEST_FILTER_ARG)
 
 unit-test: ## Run unit tests
-	( time timeout $(TIMEOUT) $(ZIG) build test $(if $(VERBOSE),--summary all,) )
+	timeout $(TARGET_TIMEOUT) $(ZIG) build test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT)
 
 integration-test: ## Run integration tests
-	( time timeout $(TIMEOUT) $(ZIG) build integration-test $(if $(VERBOSE),--summary all,) )
+	timeout $(TARGET_TIMEOUT) $(ZIG) build integration-test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT) $(TEST_FILTER_ARG)
 
 jit-build: ## Build only the 1z-jit binary
-	( time timeout $(TIMEOUT) $(ZIG) build jit-build )
+	timeout $(TIMEOUT) $(ZIG) build jit-build --prefix $(ZIG_PREFIX)
 
 jit-test: ## Run integration tests with JIT auto-compilation
-	( time timeout $(TIMEOUT) $(ZIG) build jit-integration-test $(if $(VERBOSE),--summary all,) )
+	timeout $(TARGET_TIMEOUT) $(ZIG) build integration-test --prefix $(ZIG_PREFIX) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT)
 
 eager-test: ## Run integration tests with eager compilation
-	( time timeout $(TIMEOUT) $(ZIG) build eager-integration-test $(if $(VERBOSE),--summary all,) )
+	timeout $(TARGET_TIMEOUT) $(ZIG) build eager-integration-test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT) $(TEST_FILTER_ARG)
 
 fmt-test: ## Run formatter tests
-	( time timeout $(TIMEOUT) $(ZIG) build fmt-test $(if $(VERBOSE),--summary all,) )
+	timeout $(TARGET_TIMEOUT) $(ZIG) build fmt-test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT) $(TEST_FILTER_ARG)
 
 lint: ## Check src/ and lib/ comments for em-dash and prose double-dash usage
 	./scripts/lint-dashes.sh
 
-lsp-test: build ## Run LSP server tests
-	@for f in tests/lsp/test_*.sh; do echo "--- $$f ---"; bash "$$f"; done
+aot-test: ## Run AOT build integration tests
+	timeout $(TARGET_TIMEOUT) $(ZIG) build aot-test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT) $(TEST_FILTER_ARG)
+
+lsp-test: ## Run LSP server tests
+	timeout $(TARGET_TIMEOUT) $(ZIG) build lsp-test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT) $(TEST_FILTER_ARG)
+
+update-aot-golden: ## Update AOT test golden files
+	timeout $(TARGET_TIMEOUT) $(ZIG) build update-aot-golden --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) $(TEST_FILTER_ARG)
+
+update-lsp-golden: ## Update LSP test golden files
+	timeout $(TARGET_TIMEOUT) $(ZIG) build update-lsp-golden --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) $(TEST_FILTER_ARG)
 
 update-golden: ## Update integration test golden files
-	( time timeout $(TIMEOUT) $(ZIG) build update-golden )
+	timeout $(TARGET_TIMEOUT) $(ZIG) build update-golden --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) $(TEST_FILTER_ARG)
 
 update-fmt-golden: ## Update formatter test golden files
-	( time timeout $(TIMEOUT) $(ZIG) build update-fmt-golden )
+	timeout $(TARGET_TIMEOUT) $(ZIG) build update-fmt-golden --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) $(TEST_FILTER_ARG)
 
 BENCHMARK_FILES := $(wildcard tests/benchmark/*.1z)
 
 benchmark: build ## Run benchmarks
-	@for f in $(BENCHMARK_FILES); do echo "--- $$f ---"; ./zig-out/bin/1z "$$f"; echo; done
+	@for f in $(BENCHMARK_FILES); do echo "--- $$f ---"; ./$(ZIG_PREFIX)/bin/1z "$$f"; echo; done
 
 build-example: build ## Build the C embedding example
-	zig cc -o zig-out/embed examples/embed.c -Iinclude zig-out/clib/lib1z.a -lffi
+	zig cc -o $(ZIG_PREFIX)/embed examples/embed.c -Iinclude $(ZIG_PREFIX)/clib/lib1z.a -lffi
 
 clean: ## Remove build artifacts
-	rm -rf zig-out .zig-cache
+	rm -rf $(ZIG_PREFIX) .zig-cache
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-20s %s\n", $$1, $$2}'
 
 docs: build ## Generate API reference documentation
-	./zig-out/bin/1z tools/gen-docs.1z
+	./$(ZIG_PREFIX)/bin/1z tools/gen-docs.1z
+
+docker-build: ## Build the project inside Docker (Linux)
+	docker build --build-arg GCP_PROJECT_ID=$(GCP_PROJECT_ID) -t gcr.io/$(GCP_PROJECT_ID)/1z .
+
+docker-test: ## Run integration tests inside a Docker container
+	docker run --rm gcr.io/$(GCP_PROJECT_ID)/1z make integration-test

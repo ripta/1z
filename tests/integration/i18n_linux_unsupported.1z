@@ -1,0 +1,9 @@
+\ Loading i18n on Linux fails with an icu-error, not an unresolved symbol. The test prints
+\ nothing when it passes; any output fails it.
+
+[
+  "i18n/icu" load drop
+  "FAIL: loading i18n/icu did not throw" print-line
+] [
+  error-type: @get icu-error: = not [ "FAIL: loading i18n/icu threw the wrong error type" print-line ] when
+] recover

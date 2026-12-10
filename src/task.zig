@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Context = @import("context.zig").Context;
 const value_mod = @import("value.zig");
 const Value = value_mod.Value;
 const Quotation = value_mod.Quotation;
@@ -36,30 +37,31 @@ pub fn taskEntryPoint() callconv(.c) void {
     pending_entry_task = null;
 
     task.ctx.executeQuotation(task.quotation) catch {
-        if (task.ctx.thrown_error) |thrown| {
+        if (task.ctx.error_details.items.len > 0) {
+            const detail = task.ctx.error_details.items[0];
+            task.error_obj = .{
+                .error_type = detail.error_type,
+                .message = detail.message,
+            };
+            if (task.cancellation_phase != .none and std.mem.eql(u8, detail.error_type, "task-cancelled")) {
+                task.setStatus(.cancelled);
+            } else {
+                task.setStatus(.failed);
+            }
+        } else if (task.ctx.thrown_error) |thrown| {
             task.error_obj = thrown;
             if (task.cancellation_phase != .none and std.mem.eql(u8, thrown.error_type, "task-cancelled")) {
                 task.setStatus(.cancelled);
             } else {
                 task.setStatus(.failed);
             }
-        } else if (task.ctx.error_details.items.len > 0) {
-            const detail = task.ctx.error_details.items[0];
-            task.error_obj = .{
-                .error_type = detail.error_type,
-                .message = detail.message,
-            };
-            task.setStatus(.failed);
         } else {
             task.setStatus(.failed);
         }
         return;
     };
 
-    if (task.ctx.stack.depth() > 0) {
-        task.result = task.ctx.stack.pop() catch null;
-    }
-    task.setStatus(.completed);
+    publishTaskResult(task);
 }
 
 /// Status of a green thread task.
@@ -99,11 +101,13 @@ pub const Task = struct {
     error_obj: ?ErrorObject = null,
     uctx: std.c.ucontext_t = undefined,
     stack_mem: ?[]align(std.heap.page_size_min) u8 = null,
-    ctx: *@import("context.zig").Context,
+    ctx: *Context,
     scope: *TaskScope,
     cancellation_phase: CancellationPhase = .none,
     blocked_on_channel: ?*anyopaque = null,
     blocked_on_io_fd: ?std.posix.fd_t = null,
+    blocked_on_process_pid: ?std.posix.pid_t = null,
+    blocked_on_process_key: ?u64 = null,
     blocked_on_scope: ?*TaskScope = null,
     /// Set by a sender when it delivers a value directly to this receiver's
     /// stack. The receiver checks and clears this on resume so it can
@@ -122,6 +126,25 @@ pub const Task = struct {
         self.status.store(s, .release);
     }
 };
+
+pub fn publishTaskResult(task: *Task) void {
+    if (task.ctx.stack.depth() > 0) {
+        const result = task.ctx.stack.pop() catch null;
+        if (result) |val| {
+            if (value_mod.valueContainsBorrowedBuffer(val)) {
+                task.error_obj = .{
+                    .error_type = "borrowed-buffer-escape",
+                    .message = "borrowed buffer cannot cross task boundary via task result; call >byte-array first",
+                };
+                task.result = null;
+                task.setStatus(.failed);
+                return;
+            }
+            task.result = val;
+        }
+    }
+    task.setStatus(.completed);
+}
 
 /// TaskScope tracks children and completion for structured concurrency.
 pub const TaskScope = struct {
@@ -257,4 +280,34 @@ test "cancellation requested flag" {
 
     scope.cancellation_requested.store(true, .release);
     try std.testing.expect(scope.cancellation_requested.load(.acquire));
+}
+
+test "publishTaskResult rejects borrowed buffer results" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var scope = TaskScope.init(std.testing.allocator);
+    defer scope.deinit();
+
+    var bytes = [_]u8{ 1, 2, 3 };
+    const ba = try value_mod.makeBorrowedByteArray(std.testing.allocator, bytes[0..]);
+    defer std.testing.allocator.destroy(ba);
+
+    try ctx.stack.push(.{ .byte_array = ba });
+
+    var task = Task{
+        .id = 1,
+        .name = null,
+        .status = std.atomic.Value(TaskStatus).init(.running),
+        .ctx = &ctx,
+        .scope = &scope,
+        .quotation = .{ .instructions = &.{}, .effect = null },
+    };
+
+    publishTaskResult(&task);
+
+    try std.testing.expectEqual(TaskStatus.failed, task.getStatus());
+    try std.testing.expect(task.result == null);
+    try std.testing.expect(task.error_obj != null);
+    try std.testing.expectEqualStrings("borrowed-buffer-escape", task.error_obj.?.error_type);
 }

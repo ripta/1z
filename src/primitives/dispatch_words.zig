@@ -6,8 +6,6 @@ const MutableMap = value_mod.MutableMap;
 const dispatch_mod = @import("../dispatch.zig");
 const DispatchKey = dispatch_mod.DispatchKey;
 const DispatchEntry = dispatch_mod.DispatchEntry;
-const any_sentinel = dispatch_mod.any_sentinel;
-const unary_sentinel = dispatch_mod.unary_sentinel;
 
 const helpers = @import("helpers.zig");
 const markers_mod = @import("markers.zig");
@@ -93,7 +91,7 @@ fn nativeDefineMethod(ctx: *Context) anyerror!void {
         },
     };
 
-    const word_def = ctx.lookupWord(word_name) orelse {
+    const resolved = resolveWordForDispatch(ctx, word_name) orelse {
         helpers.setErrorContext(ctx, "cannot register method for unknown word '{s}'", .{word_name});
         return error.WordNotFound;
     };
@@ -118,11 +116,11 @@ fn nativeDefineMethod(ctx: *Context) anyerror!void {
     // the manual boilerplate and ensuring the flag and behavior stay in
     // sync. Until then, each type-switching native is responsible for
     // calling tryDispatchBinary or tryDispatchUnary itself.
-    switch (word_def.action) {
-        .native => {},
+    switch (resolved.action) {
+        .native, .host_callback => {},
         .compound => {
             var has_generic = false;
-            for (word_def.markers) |mk| {
+            for (resolved.markers) |mk| {
                 if (markers_mod.isGenericMarker(mk)) {
                     has_generic = true;
                     break;
@@ -135,19 +133,20 @@ fn nativeDefineMethod(ctx: *Context) anyerror!void {
         },
     }
 
-    var type_a: []const u8 = undefined;
-    var type_b: []const u8 = unary_sentinel;
+    var type_a: *const value_mod.TypeValue = undefined;
+    var type_b: *const value_mod.TypeValue = ctx.getDispatchUnarySentinel();
 
-    type_a = try extractTypeName(ctx, types_array[0]);
+    type_a = try extractTypeValue(ctx, types_array[0]);
 
     if (types_array.len == 2) {
-        type_b = try extractTypeName(ctx, types_array[1]);
+        type_b = try extractTypeValue(ctx, types_array[1]);
     }
 
+    const dispatch_id = resolved.dispatch_id;
     const key = DispatchKey{
-        .word_name = word_name,
-        .type_a = type_a,
-        .type_b = type_b,
+        .dispatch_id = dispatch_id,
+        .type_a = type_a.descriptor.?,
+        .type_b = type_b.descriptor.?,
     };
     const entry = DispatchEntry{
         .body = .{ .quotation = body.instructions },
@@ -167,25 +166,124 @@ fn nativeDefineMethod(ctx: *Context) anyerror!void {
                     }
                 }
             }
-            helpers.setErrorContext(ctx, "method for '{s}' with types ({s}, {s}) already registered (use `mutable` to overwrite)", .{ word_name, type_a, type_b });
+            helpers.setErrorContext(ctx, "method for '{s}' with types ({s}, {s}) already registered (use `mutable` to overwrite)", .{ word_name, type_a.name, type_b.name });
             return error.DuplicateMethod;
         }
         return err;
     };
 }
 
-fn extractTypeName(ctx: *Context, val: value_mod.Value) ![]const u8 {
+fn extractTypeValue(ctx: *Context, val: value_mod.Value) !*const value_mod.TypeValue {
     return switch (val) {
-        .type_val => |tv| tv.name,
+        .type_val => |tv| tv,
         .marker => |mk| {
-            if (markers_mod.isAnyMarker(mk)) return any_sentinel;
+            if (markers_mod.isAnyMarker(mk)) return ctx.getDispatchAnySentinel();
             helpers.setErrorContext(ctx, "invalid marker in method type position; only `any` is allowed", .{});
             return error.InvalidArgument;
         },
-        .string => |s| s,
+        .string => |s| {
+            if (ctx.lookupTypeValueByName(s)) |tv| return tv;
+
+            // Try qualified name resolution: "module.typename"
+            if (std.mem.indexOfScalar(u8, s, '.') != null) {
+                if (resolveQualifiedTypeValue(ctx, s)) |tv| return tv;
+            }
+
+            helpers.setErrorContext(ctx, "unknown type name '{s}' in method type position", .{s});
+            return error.TypeMismatch;
+        },
         else => {
             helpers.setTypeMismatchError(ctx, "type, `any` marker, or string", val);
             return error.TypeMismatch;
         },
+    };
+}
+
+const ResolvedWord = struct {
+    dispatch_id: u32,
+    markers: []const *value_mod.Marker,
+    action: union(enum) {
+        native,
+        host_callback,
+        compound,
+    },
+};
+
+/// Resolve a word name (bare or dot-qualified) to dispatch-relevant fields.
+fn resolveWordForDispatch(ctx: *Context, name: []const u8) ?ResolvedWord {
+    if (ctx.lookupWord(name)) |wd| {
+        return .{
+            .dispatch_id = wd.dispatch_id,
+            .markers = wd.markers,
+            .action = switch (wd.action) {
+                .native => .native,
+                .host_callback => .host_callback,
+                .compound => .compound,
+            },
+        };
+    }
+
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
+    const module_path = name[0..dot];
+    const word_name = name[dot + 1 ..];
+    if (module_path.len == 0 or word_name.len == 0) return null;
+
+    const module = resolveModuleLiteral(ctx, module_path) orelse return null;
+    const mod_word = module.words.get(word_name) orelse return null;
+    return .{
+        .dispatch_id = mod_word.dispatch_id,
+        .markers = mod_word.markers,
+        .action = switch (mod_word.action) {
+            .native => .native,
+            .host_callback => .host_callback,
+            .compound => .compound,
+        },
+    };
+}
+
+/// Resolve a dot-qualified type name (e.g., "ea.color") to a TypeValue by
+/// inspecting the module word's literal and looking up the type in that module.
+fn resolveQualifiedTypeValue(ctx: *Context, name: []const u8) ?*const value_mod.TypeValue {
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
+    const module_path = name[0..dot];
+    const type_name = name[dot + 1 ..];
+    if (module_path.len == 0 or type_name.len == 0) return null;
+
+    const module = resolveModuleLiteral(ctx, module_path) orelse return null;
+    const mod_word = module.words.get(type_name) orelse return null;
+    switch (mod_word.action) {
+        .compound => |instrs| {
+            if (instrs.len == 1) {
+                switch (instrs[0].op) {
+                    .push_literal => |val| switch (val) {
+                        .type_val => |tv| return tv,
+                        .tagged => |t| return t.tag.type_val,
+                        else => return null,
+                    },
+                    else => return null,
+                }
+            }
+            return null;
+        },
+        .native, .host_callback => return null,
+    }
+}
+
+/// Resolve a module path to a Module by inspecting the word's literal value.
+/// Only accepts single-instruction compound words that push a module literal,
+/// matching the pattern produced by `load`. Does not execute any code.
+fn resolveModuleLiteral(ctx: *Context, module_path: []const u8) ?*const value_mod.Module {
+    const module_word = ctx.lookupWord(module_path) orelse return null;
+    const instrs = switch (module_word.action) {
+        .compound => |i| i,
+        .native, .host_callback => return null,
+    };
+    if (instrs.len != 1) return null;
+    return switch (instrs[0].op) {
+        .push_literal => |val| switch (val) {
+            .module => |m| m,
+            else => null,
+        },
+        else => null,
     };
 }

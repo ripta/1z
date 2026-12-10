@@ -1,14 +1,27 @@
 const std = @import("std");
+
+const context_mod = @import("context.zig");
+const Context = context_mod.Context;
+
 const StackEffect = @import("stack_effect.zig").StackEffect;
-const BenchmarkReport = @import("benchmark.zig").BenchmarkReport;
+const StackEffectParam = @import("stack_effect.zig").StackEffectParam;
+
+const BenchmarkReportHandle = @import("benchmark_report.zig").BenchmarkReportHandle;
 const Task = @import("task.zig").Task;
 const Iterator = @import("iterator.zig").Iterator;
+const Channel = @import("channel.zig").Channel;
+
 const dictionary_mod = @import("dictionary.zig");
+const HostCallback = dictionary_mod.HostCallback;
 const NativeFn = dictionary_mod.NativeFn;
 const WordProvenance = dictionary_mod.WordProvenance;
+
 const FfiSignature = @import("ffi/signature.zig").FfiSignature;
 const simd = @import("simd.zig");
-pub const SandboxSpec = @import("primitives/types.zig").SandboxSpec;
+
+const types_mod = @import("primitives/types.zig");
+const Capability = types_mod.Capability;
+pub const SandboxSpec = types_mod.SandboxSpec;
 
 pub const BigIntManaged = std.math.big.int.Managed;
 
@@ -31,7 +44,161 @@ pub const HashTable = std.StringHashMapUnmanaged(Value);
 pub const Vector = std.ArrayListUnmanaged(Value);
 
 /// ByteArray type for B{ } literals - mutable, dynamically-sized byte sequences.
-pub const ByteArray = std.ArrayListUnmanaged(u8);
+pub const ByteArray = struct {
+    items: []u8 = &.{},
+    owned_items: std.ArrayListUnmanaged(u8) = .{},
+    storage: union(enum) {
+        owned,
+        borrowed: []u8,
+    } = .owned,
+
+    pub fn slice(self: ByteArray) []u8 {
+        return self.items;
+    }
+
+    pub fn isBorrowed(self: ByteArray) bool {
+        return switch (self.storage) {
+            .owned => false,
+            .borrowed => true,
+        };
+    }
+
+    pub fn syncOwnedView(self: *ByteArray) void {
+        if (self.storage == .owned) {
+            self.owned_items.items = self.items;
+        }
+    }
+
+    pub fn refreshOwnedView(self: *ByteArray) void {
+        if (self.storage == .owned) {
+            self.items = self.owned_items.items[0..self.owned_items.items.len];
+        }
+    }
+
+    pub fn ensureTotalCapacity(self: *ByteArray, allocator: std.mem.Allocator, n: usize) error{OutOfMemory}!void {
+        switch (self.storage) {
+            .owned => {
+                self.syncOwnedView();
+                try self.owned_items.ensureTotalCapacity(allocator, n);
+                self.refreshOwnedView();
+            },
+            .borrowed => return error.OutOfMemory,
+        }
+    }
+
+    pub fn append(self: *ByteArray, allocator: std.mem.Allocator, item: u8) error{OutOfMemory}!void {
+        switch (self.storage) {
+            .owned => {
+                self.syncOwnedView();
+                try self.owned_items.append(allocator, item);
+                self.refreshOwnedView();
+            },
+            .borrowed => return error.OutOfMemory,
+        }
+    }
+
+    pub fn appendAssumeCapacity(self: *ByteArray, item: u8) void {
+        std.debug.assert(self.storage == .owned);
+        self.syncOwnedView();
+        self.owned_items.appendAssumeCapacity(item);
+        self.refreshOwnedView();
+    }
+
+    pub fn appendSliceAssumeCapacity(self: *ByteArray, items: []const u8) void {
+        std.debug.assert(self.storage == .owned);
+        self.syncOwnedView();
+        self.owned_items.appendSliceAssumeCapacity(items);
+        self.refreshOwnedView();
+    }
+
+    pub fn deinit(self: *ByteArray, allocator: std.mem.Allocator) void {
+        if (self.storage == .owned) {
+            self.syncOwnedView();
+            self.owned_items.deinit(allocator);
+        }
+    }
+};
+
+pub fn makeBorrowedByteArray(allocator: std.mem.Allocator, bytes: []u8) !*ByteArray {
+    const ba = try allocator.create(ByteArray);
+    ba.* = .{
+        .items = bytes,
+        .storage = .{ .borrowed = bytes },
+    };
+    return ba;
+}
+
+pub fn valueContainsBorrowedBuffer(val: Value) bool {
+    return switch (val) {
+        .byte_array => |ba| ba.isBorrowed(),
+        .array => |items| containsBorrowedInSlice(items),
+        .quotation => |quot| blk: {
+            for (quot.instructions) |instr| {
+                switch (instr.op) {
+                    .push_literal => |literal| {
+                        if (valueContainsBorrowedBuffer(literal)) break :blk true;
+                    },
+                    .call_word => {},
+                }
+            }
+            break :blk false;
+        },
+        .hash => |h| blk: {
+            var iter = h.iterator();
+            while (iter.next()) |entry| {
+                if (valueContainsBorrowedBuffer(entry.value_ptr.*)) break :blk true;
+            }
+            break :blk false;
+        },
+        .vector => |v| containsBorrowedInSlice(v.items),
+        .set => |s| blk: {
+            for (s.keys()) |key| {
+                if (valueContainsBorrowedBuffer(key)) break :blk true;
+            }
+            break :blk false;
+        },
+        .mutable_map => |m| blk: {
+            var iter = m.iterator();
+            while (iter.next()) |entry| {
+                if (valueContainsBorrowedBuffer(entry.value_ptr.*)) break :blk true;
+            }
+            break :blk false;
+        },
+        .struct_instance => |si| containsBorrowedInSlice(si.fields),
+        .tagged => |t| valueContainsBorrowedBuffer(t.inner.*),
+        .error_value => |err| if (err.data) |data| valueContainsBorrowedBuffer(data.*) else false,
+        .fixnum,
+        .float,
+        .boolean,
+        .unit,
+        .bignum,
+        .string,
+        .symbol,
+        .stream,
+        .parameter,
+        .marker,
+        .type_val,
+        .resource,
+        .task,
+        .iterator,
+        .channel,
+        .stack_effect,
+        .struct_type,
+        .template,
+        .doc_string,
+        .benchmark_report,
+        .module,
+        .sandbox_spec,
+        => false,
+    };
+}
+
+fn containsBorrowedInSlice(items: []const Value) bool {
+    for (items) |item| {
+        if (valueContainsBorrowedBuffer(item)) return true;
+    }
+    return false;
+}
 
 /// Context for hashing and comparing Values in hash-based containers.
 pub const ValueContext = struct {
@@ -89,8 +256,8 @@ pub const BufferingMode = enum {
 
 /// VTable for stream I/O dispatch. Each wrapper layer provides its own vtable.
 pub const StreamVTable = struct {
-    read: *const fn (*Stream, []u8, *@import("context.zig").Context) anyerror!usize,
-    write: *const fn (*Stream, []const u8, *@import("context.zig").Context) anyerror!usize,
+    read: *const fn (*Stream, []u8, *Context) anyerror!usize,
+    write: *const fn (*Stream, []const u8, *Context) anyerror!usize,
     close: *const fn (*Stream) void,
     flush: *const fn (*Stream) anyerror!void,
 };
@@ -198,8 +365,12 @@ pub const VirtualType = struct {
 /// StructType represents the definition of a struct type.
 /// Created by `struct{ field1 field2 ... }` syntax.
 pub const StructType = struct {
-    name: []const u8, // Type name (e.g., "point")
-    fields: []const []const u8, // Field names in order (e.g., ["x", "y"])
+    // Type name, e.g., "point"
+    name: []const u8,
+    // Field names in order, e.g., ["x", "y"]
+    fields: []const []const u8,
+    // Optional field type annotations for validation
+    field_types: []const ?*const TypeValue = &.{},
     // First-class type value for this struct type, set during type registration
     type_val: ?*TypeValue = null,
 };
@@ -230,7 +401,46 @@ pub const TemplateSegment = union(enum) {
 pub const TypeValue = struct {
     name: []const u8,
     descriptor: ?*HashTable,
+    generated_words: ?[]Value = null,
+    member_types: ?[]const *const TypeValue = null,
 };
+
+pub const DescriptorFlags = struct {
+    numeric: bool = false,
+    exact: bool = false,
+    integer: bool = false,
+    mutable: bool = false,
+};
+
+/// Allocate a normalized descriptor with the shared boolean property schema.
+pub fn createTypeDescriptor(
+    allocator: std.mem.Allocator,
+    category: []const u8,
+    flags: DescriptorFlags,
+) !*MutableMap {
+    const desc = try allocator.create(MutableMap);
+    desc.* = MutableMap{};
+    try desc.put(allocator, "type", .{ .symbol = category });
+    try desc.put(allocator, "numeric", .{ .boolean = flags.numeric });
+    try desc.put(allocator, "exact", .{ .boolean = flags.exact });
+    try desc.put(allocator, "integer", .{ .boolean = flags.integer });
+    try desc.put(allocator, "mutable", .{ .boolean = flags.mutable });
+
+    return desc;
+}
+
+pub fn createBuiltinTypeDescriptor(allocator: std.mem.Allocator, flags: DescriptorFlags) !*MutableMap {
+    return createTypeDescriptor(allocator, "builtin-type:", flags);
+}
+
+pub fn createSentinelTypeDescriptor(allocator: std.mem.Allocator) !*MutableMap {
+    return createTypeDescriptor(allocator, "sentinel:", .{});
+}
+
+pub fn destroyTypeDescriptor(allocator: std.mem.Allocator, desc: *MutableMap) void {
+    desc.deinit(allocator);
+    allocator.destroy(desc);
+}
 
 /// StructInstance represents an instance of a struct type.
 /// Created by make-NAME or >NAME words.
@@ -238,6 +448,11 @@ pub const StructInstance = struct {
     struct_type: *const StructType, // Reference to the type definition
     fields: []Value, // Field values in order (mutable for setter support)
 };
+
+fn structTypeDescriptor(st: *const StructType) ?*const HashTable {
+    const tv = st.type_val orelse return null;
+    return tv.descriptor;
+}
 
 /// ModuleWord represents a word definition captured from a loaded file
 /// or registered in a virtual module.
@@ -251,11 +466,24 @@ pub const ModuleWord = struct {
     source_line: usize = 0,
     source_column: usize = 0,
     provenance: ?WordProvenance = null,
-    capability: @import("primitives/types.zig").Capability = .none,
+    capability: Capability = .none,
+    dispatch_id: u32 = 0,
     action: union(enum) {
         compound: []const Instruction,
         native: NativeFn,
+        host_callback: HostCallback,
     },
+
+    pub fn invoke(self: ModuleWord, ctx: *Context) anyerror!void {
+        switch (self.action) {
+            .native => |func| try func(ctx),
+            .host_callback => |host| {
+                const rc = host.callback(host.handle, host.user_data);
+                if (rc != 0) return error.HostCallbackFailed;
+            },
+            .compound => unreachable,
+        }
+    }
 };
 
 /// Module represents a collection of word definitions loaded from a file.
@@ -453,11 +681,11 @@ pub const Value = union(enum) {
     struct_instance: *StructInstance,
     tagged: struct { tag: *const VirtualType, inner: *const Value },
     template: []const TemplateSegment,
-    benchmark_report: *BenchmarkReport,
+    benchmark_report: *BenchmarkReportHandle,
     stack_effect: StackEffect,
     error_value: ErrorObject,
     task: *Task,
-    channel: *@import("channel.zig").Channel,
+    channel: *Channel,
     iterator: *Iterator,
     doc_string: []const u8,
     type_val: *TypeValue,
@@ -533,7 +761,7 @@ pub const Value = union(enum) {
             },
             .byte_array => |b| {
                 try writer.writeAll("B{ ");
-                for (b.items) |byte| {
+                for (b.slice()) |byte| {
                     try writer.print("0x{X:0>2} ", .{byte});
                 }
                 try writer.writeAll("}");
@@ -612,9 +840,7 @@ pub const Value = union(enum) {
                 }
                 try writer.writeByte('"');
             },
-            .benchmark_report => |br| {
-                try writer.print("<benchmark-report ({d} entries)>", .{br.entries.items.len});
-            },
+            .benchmark_report => try writer.writeAll("<benchmark-report>"),
             .stack_effect => |effect| try effect.write(writer),
             .error_value => |err| try err.write(writer),
             .task => |t| {
@@ -699,7 +925,7 @@ pub const Value = union(enum) {
             },
             .byte_array => |a| {
                 const b = other.byte_array;
-                return simd.eqlBytes(a.items, b.items);
+                return simd.eqlBytes(a.slice(), b.slice());
             },
             // Sets use order-independent equality: two sets are equal if they
             // contain the same elements regardless of iteration order.
@@ -743,7 +969,10 @@ pub const Value = union(enum) {
             // Struct instances are equal if same type and all fields equal
             .struct_instance => |a| {
                 const b = other.struct_instance;
-                if (a.struct_type != b.struct_type) return false;
+                if (structTypeDescriptor(a.struct_type)) |a_desc| {
+                    const b_desc = structTypeDescriptor(b.struct_type) orelse return false;
+                    if (a_desc != b_desc) return false;
+                } else if (a.struct_type != b.struct_type) return false;
                 for (a.fields, b.fields) |af, bf| {
                     if (!af.eql(bf)) return false;
                 }
@@ -771,7 +1000,13 @@ pub const Value = union(enum) {
             .channel => |a| a == other.channel,
             .iterator => |a| a == other.iterator,
             .doc_string => |a| std.mem.eql(u8, a, other.doc_string),
-            .type_val => |a| a == other.type_val,
+            .type_val => |a| {
+                const b = other.type_val;
+                if (a.descriptor) |a_desc| {
+                    return b.descriptor != null and a_desc == b.descriptor.?;
+                }
+                return b.descriptor == null and a == b;
+            },
             .sandbox_spec => |a| a == other.sandbox_spec,
             .unit => true,
         };
@@ -842,7 +1077,7 @@ pub const Value = union(enum) {
                     hasher.update(std.mem.asBytes(&elem_hash));
                 }
             },
-            .byte_array => |b| hasher.update(b.items),
+            .byte_array => |b| hasher.update(b.slice()),
             .set => |s| {
                 // Order-independent hash using XOR
                 var combined: u64 = 0;
@@ -1075,7 +1310,6 @@ test "float vs fixnum not equal" {
 }
 
 test "stack effect format" {
-    const StackEffectParam = @import("stack_effect.zig").StackEffectParam;
     const val = Value{ .stack_effect = StackEffect{
         .inputs = &[_]StackEffectParam{.{ .name = "n" }},
         .outputs = &[_]StackEffectParam{.{ .name = "n" }},
@@ -1087,7 +1321,6 @@ test "stack effect format" {
 }
 
 test "stack effect equality" {
-    const StackEffectParam = @import("stack_effect.zig").StackEffectParam;
     const a = Value{ .stack_effect = StackEffect{
         .inputs = &[_]StackEffectParam{.{ .name = "n" }},
         .outputs = &[_]StackEffectParam{.{ .name = "n" }},
@@ -1106,7 +1339,6 @@ test "stack effect equality" {
 }
 
 test "stack effect not equal to other types" {
-    const StackEffectParam = @import("stack_effect.zig").StackEffectParam;
     const effect = Value{ .stack_effect = StackEffect{
         .inputs = &[_]StackEffectParam{.{ .name = "n" }},
         .outputs = &[_]StackEffectParam{.{ .name = "n" }},
@@ -1178,6 +1410,127 @@ test "symbol equality" {
 
     try std.testing.expect(a.eql(b));
     try std.testing.expect(!a.eql(c));
+}
+
+test "byte array slice owned" {
+    var items = [_]u8{ 0x01, 0x7F, 0xFF };
+    const backing = std.ArrayListUnmanaged(u8){
+        .items = items[0..],
+        .capacity = items.len,
+    };
+    const ba = ByteArray{
+        .items = items[0..],
+        .owned_items = backing,
+        .storage = .owned,
+    };
+
+    try std.testing.expectEqualSlices(u8, items[0..], ba.slice());
+}
+
+test "byte array slice borrowed" {
+    var items = [_]u8{ 0x10, 0x20, 0x30 };
+    const ba = ByteArray{
+        .items = items[0..],
+        .storage = .{ .borrowed = items[0..] },
+    };
+
+    try std.testing.expectEqualSlices(u8, items[0..], ba.slice());
+}
+
+test "makeBorrowedByteArray constructs borrowed storage" {
+    var items = [_]u8{ 0xAA, 0xBB, 0xCC };
+    const ba = try makeBorrowedByteArray(std.testing.allocator, items[0..]);
+    defer std.testing.allocator.destroy(ba);
+
+    try std.testing.expect(ba.isBorrowed());
+    try std.testing.expectEqualSlices(u8, items[0..], ba.slice());
+    try std.testing.expectEqual(@intFromPtr(items[0..].ptr), @intFromPtr(ba.slice().ptr));
+}
+
+test "byte array value uses slice for equality write and hash" {
+    var owned_items = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF };
+    const owned_list = std.ArrayListUnmanaged(u8){
+        .items = owned_items[0..],
+        .capacity = owned_items.len,
+    };
+    var borrowed_items = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF };
+
+    var owned = ByteArray{
+        .items = owned_items[0..],
+        .owned_items = owned_list,
+        .storage = .owned,
+    };
+    var borrowed = ByteArray{
+        .items = borrowed_items[0..],
+        .storage = .{ .borrowed = borrowed_items[0..] },
+    };
+    const a = Value{ .byte_array = &owned };
+    const b = Value{ .byte_array = &borrowed };
+
+    var buf: [64]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try a.write(fbs.writer());
+    try std.testing.expectEqualStrings("B{ 0xDE 0xAD 0xBE 0xEF }", fbs.getWritten());
+
+    try std.testing.expect(a.eql(b));
+    try std.testing.expectEqual(a.hashValue(), b.hashValue());
+}
+
+test "valueContainsBorrowedBuffer detects direct packed and nested borrowed buffers" {
+    var owned_items = [_]u8{ 1, 2, 3 };
+    var borrowed_items = [_]u8{ 4, 5, 6 };
+
+    var owned_ba = ByteArray{
+        .items = owned_items[0..],
+        .owned_items = .{
+            .items = owned_items[0..],
+            .capacity = owned_items.len,
+        },
+        .storage = .owned,
+    };
+    var borrowed_ba = ByteArray{
+        .items = borrowed_items[0..],
+        .storage = .{ .borrowed = borrowed_items[0..] },
+    };
+
+    const packed_type = VirtualType{
+        .name = "packed-u8",
+        .inner_type = "byte-array",
+    };
+    const borrowed_inner = Value{ .byte_array = &borrowed_ba };
+    const packed_borrowed = Value{ .tagged = .{ .tag = &packed_type, .inner = &borrowed_inner } };
+
+    var nested_array = [_]Value{
+        .{ .fixnum = 1 },
+        .{ .byte_array = &borrowed_ba },
+    };
+    var nested_struct_fields = [_]Value{
+        .{ .fixnum = 99 },
+        packed_borrowed,
+    };
+    var struct_type = StructType{
+        .name = "borrowed-holder",
+        .fields = &.{ "id", "payload" },
+    };
+    var struct_instance = StructInstance{
+        .struct_type = &struct_type,
+        .fields = nested_struct_fields[0..],
+    };
+
+    var err_data = borrowed_inner;
+    const err_obj = ErrorObject{
+        .error_type = "borrowed-buffer-escape",
+        .message = "test",
+        .data = &err_data,
+    };
+
+    try std.testing.expect(!valueContainsBorrowedBuffer(.{ .byte_array = &owned_ba }));
+    try std.testing.expect(valueContainsBorrowedBuffer(.{ .byte_array = &borrowed_ba }));
+    try std.testing.expect(valueContainsBorrowedBuffer(packed_borrowed));
+    try std.testing.expect(valueContainsBorrowedBuffer(.{ .array = nested_array[0..] }));
+    try std.testing.expect(valueContainsBorrowedBuffer(.{ .struct_instance = &struct_instance }));
+    try std.testing.expect(valueContainsBorrowedBuffer(.{ .error_value = err_obj }));
+    try std.testing.expect(!valueContainsBorrowedBuffer(.{ .fixnum = 42 }));
 }
 
 test "array equality" {

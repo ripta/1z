@@ -31,7 +31,98 @@ pub const primitives = [_]Primitive{
 
 pub const registry_entries = [_]RegistryEntry{
     .{ .name = "enum-aggregate-predicate", .func = enumAggregatePredicateHelper, .stack_effect = "val enum-type-val -- ?" },
+    .{ .name = "enum-from-symbol", .func = enumFromSymbolHelper, .stack_effect = "symbol enum-type-val -- enum-variant" },
 };
+
+fn enumVariantToSymbol(ctx: *Context) anyerror!void {
+    const val = try ctx.stack.pop();
+    switch (val) {
+        .tagged => |t| {
+            if (t.tag.parent_type == null) {
+                helpers.setErrorContext(ctx, ">symbol requires an enum variant", .{});
+                return error.TypeMismatch;
+            }
+            try ctx.stack.push(t.inner.*);
+        },
+        else => {
+            helpers.setErrorContext(ctx, ">symbol requires an enum variant", .{});
+            return error.TypeMismatch;
+        },
+    }
+}
+
+fn enumDataVariantToSymbol(ctx: *Context) anyerror!void {
+    const val = try ctx.stack.pop();
+    switch (val) {
+        .tagged => |t| {
+            helpers.setErrorContext(ctx, "cannot convert data-carrying enum variant '{s}' to symbol", .{t.tag.name});
+            return error.TypeMismatch;
+        },
+        else => {
+            helpers.setErrorContext(ctx, ">symbol requires an enum variant", .{});
+            return error.TypeMismatch;
+        },
+    }
+}
+
+fn enumVariantShortName(full_name: []const u8) []const u8 {
+    const idx = std.mem.lastIndexOfScalar(u8, full_name, ':') orelse return full_name;
+    return full_name[idx + 1 ..];
+}
+
+fn stripTrailingColon(name: []const u8) []const u8 {
+    if (name.len > 0 and name[name.len - 1] == ':') return name[0 .. name.len - 1];
+    return name;
+}
+
+fn enumFromSymbolHelper(ctx: *Context) anyerror!void {
+    const tv_val = try ctx.stack.pop();
+    const enum_tv = switch (tv_val) {
+        .type_val => |tv| tv,
+        else => {
+            helpers.setTypeMismatchError(ctx, "type", tv_val);
+            return error.TypeMismatch;
+        },
+    };
+
+    const symbol_val = try ctx.stack.pop();
+    const variant_name = switch (symbol_val) {
+        .symbol => |s| s,
+        else => {
+            helpers.setTypeMismatchError(ctx, "symbol", symbol_val);
+            return error.TypeMismatch;
+        },
+    };
+
+    const vtypes = ctx.lookupEnumVariants(enum_tv) orelse {
+        helpers.setErrorContext(ctx, "unknown enum '{s}'", .{enum_tv.name});
+        return error.NameError;
+    };
+
+    for (vtypes) |vtype| {
+        const short_name = enumVariantShortName(vtype.name);
+        if (!std.mem.eql(u8, short_name, variant_name)) continue;
+
+        if (vtype.anon_struct != null) {
+            const enum_display_name = stripTrailingColon(enum_tv.name);
+            helpers.setErrorContext(
+                ctx,
+                "variant '{s}' of enum '{s}' carries data; use >{s} instead",
+                .{ variant_name, enum_display_name, vtype.name },
+            );
+            return error.TypeMismatch;
+        }
+
+        const alloc = ctx.quotationAllocator();
+        const inner = try alloc.create(Value);
+        inner.* = .{ .symbol = short_name };
+        try ctx.stack.push(.{ .tagged = .{ .tag = vtype, .inner = inner } });
+        return;
+    }
+
+    helpers.setErrorContext(ctx, "unknown variant '{s}' for enum '{s}'", .{ variant_name, stripTrailingColon(enum_tv.name) });
+    return error.NameError;
+}
 
 /// define-enum ( name: descriptor markers -- )
 ///
@@ -41,6 +132,7 @@ pub const registry_entries = [_]RegistryEntry{
 /// any variant of the enum.
 fn nativeDefineEnum(ctx: *Context) anyerror!void {
     const alloc = ctx.quotationAllocator();
+    const unary = ctx.getDispatchUnarySentinel();
 
     const markers_val = try ctx.stack.pop();
     const markers_array = switch (markers_val) {
@@ -92,9 +184,13 @@ fn nativeDefineEnum(ctx: *Context) anyerror!void {
         },
     };
 
+    const enum_desc_map = try value_mod.createTypeDescriptor(alloc, "enum-descriptor:", .{});
+    try enum_desc_map.put(alloc, "variants", variants_val);
+    const enum_desc: *value_mod.HashTable = @ptrCast(enum_desc_map);
+
     // Create a TypeValue for the enum type itself
     const enum_tv = try alloc.create(value_mod.TypeValue);
-    enum_tv.* = .{ .name = enum_name, .descriptor = null };
+    enum_tv.* = .{ .name = enum_name, .descriptor = enum_desc };
 
     // NAME: ( -- type ) - the enum type pushing a TypeValue
     const type_markers = try alloc.alloc(*Marker, 3);
@@ -163,7 +259,10 @@ fn nativeDefineEnum(ctx: *Context) anyerror!void {
             ctx.virtual_type_count += 1;
 
             const variant_tv = try alloc.create(value_mod.TypeValue);
-            variant_tv.* = .{ .name = full_name, .descriptor = null };
+            const variant_desc_map = try value_mod.createTypeDescriptor(alloc, "enum-variant:", .{});
+            try variant_desc_map.put(alloc, "parent", .{ .type_val = enum_tv });
+            try variant_desc_map.put(alloc, "inner-type", .{ .type_val = tv });
+            variant_tv.* = .{ .name = full_name, .descriptor = @ptrCast(variant_desc_map) };
             vtype.type_val = variant_tv;
 
             try vtype_list.append(alloc, vtype);
@@ -185,6 +284,7 @@ fn nativeDefineEnum(ctx: *Context) anyerror!void {
 
             const pred_name = try std.fmt.allocPrint(alloc, "{s}:{s}?", .{ enum_name, variant_sym });
             try virtual.definePredicate(ctx, pred_name, vtype, markers_slice);
+            try ctx.dispatch.registerNative(ctx.resolveDispatchId(">symbol").?, variant_tv, unary, enumVariantToSymbol);
 
             try generated_words.append(alloc, .{ .string = full_name });
             try generated_words.append(alloc, .{ .string = pred_name });
@@ -206,7 +306,10 @@ fn nativeDefineEnum(ctx: *Context) anyerror!void {
             ctx.virtual_type_count += 1;
 
             const variant_tv = try alloc.create(value_mod.TypeValue);
-            variant_tv.* = .{ .name = full_name, .descriptor = null };
+            const variant_desc_map = try value_mod.createTypeDescriptor(alloc, "enum-variant:", .{});
+            try variant_desc_map.put(alloc, "parent", .{ .type_val = enum_tv });
+            try variant_desc_map.put(alloc, "inner-type", .{ .type_val = tv });
+            variant_tv.* = .{ .name = full_name, .descriptor = @ptrCast(variant_desc_map) };
             vtype.type_val = variant_tv;
 
             try vtype_list.append(alloc, vtype);
@@ -229,10 +332,11 @@ fn nativeDefineEnum(ctx: *Context) anyerror!void {
             const hash_instrs = try alloc.alloc(Instruction, 2);
             hash_instrs[0] = .{ .op = .{ .push_literal = .{ .fixnum = @intCast(@intFromPtr(vtype)) } }, .line = 0 };
             hash_instrs[1] = .{ .op = .{ .call_word = "native.virtual-struct-to-hash" }, .line = 0 };
-            try virtual.registerHashDispatch(ctx, full_name, hash_instrs);
+            try virtual.registerHashDispatch(ctx, vtype.type_val.?, hash_instrs);
 
             const pred_name = try std.fmt.allocPrint(alloc, "{s}?", .{full_name});
             try virtual.definePredicate(ctx, pred_name, vtype, markers_slice);
+            try ctx.dispatch.registerNative(ctx.resolveDispatchId(">symbol").?, variant_tv, unary, enumDataVariantToSymbol);
 
             try generated_words.append(alloc, .{ .string = wrap_name });
             try generated_words.append(alloc, .{ .string = make_name_word });
@@ -257,16 +361,43 @@ fn nativeDefineEnum(ctx: *Context) anyerror!void {
         .action = .{ .compound = agg_instrs },
     });
 
+    const enum_display_name = stripTrailingColon(enum_name);
+    const convert_name = try std.fmt.allocPrint(alloc, ">{s}", .{enum_display_name});
+    const convert_effect = try std.fmt.allocPrint(alloc, "symbol -- {s}", .{enum_display_name});
+    const convert_instrs = try alloc.alloc(Instruction, 2);
+    convert_instrs[0] = .{ .op = .{ .push_literal = .{ .type_val = enum_tv } }, .line = 0 };
+    convert_instrs[1] = .{ .op = .{ .call_word = "native.enum-from-symbol" }, .line = 0 };
+
+    const convert_markers = try alloc.alloc(*Marker, markers_slice.len + 1);
+    for (markers_slice, 0..) |mk, mi| convert_markers[mi] = mk;
+    convert_markers[markers_slice.len] = @constCast(&markers_mod.generic_marker);
+
+    try ctx.defineWord(convert_name, .{
+        .name = convert_name,
+        .stack_effect = try helpers.makeSimpleEffect(alloc, convert_effect),
+        .markers = convert_markers,
+        .provenance = .{ .generator = "enum", .parent = enum_name, .role = "conversion" },
+        .action = .{ .compound = convert_instrs },
+    });
+
+    if (ctx.lookupBuiltinTypeValue("symbol")) |symbol_tv| {
+        const did = ctx.lookupWord(convert_name).?.dispatch_id;
+        try ctx.registerDispatch(.{
+            .dispatch_id = did,
+            .type_a = symbol_tv.descriptor.?,
+            .type_b = ctx.getDispatchUnarySentinel().descriptor.?,
+        }, .{ .body = .{ .quotation = convert_instrs } }, true);
+    }
+
     try generated_words.append(alloc, .{ .string = agg_pred_name });
+    try generated_words.append(alloc, .{ .string = convert_name });
     try generated_words.append(alloc, .{ .string = try alloc.dupe(u8, enum_name) });
     const gw_slice = try generated_words.toOwnedSlice(alloc);
-    try desc_map.put(alloc, "generated-words", .{ .array = gw_slice });
-    const frozen_desc: *value_mod.HashTable = @ptrCast(desc_map);
-    try ctx.registerTypeDescriptor(enum_name, frozen_desc);
-    enum_tv.descriptor = frozen_desc;
+    enum_tv.generated_words = gw_slice;
+    try ctx.registerTypeDescriptor(enum_name, enum_desc);
 
     const vtypes_slice = try vtype_list.toOwnedSlice(alloc);
-    try ctx.registerEnumVariants(enum_name, vtypes_slice);
+    try ctx.registerEnumVariants(enum_tv, vtypes_slice);
 }
 
 /// Trampoline helper ( value enum-type-val -- bool )
@@ -323,7 +454,11 @@ fn nativeEnumVariants(ctx: *Context) anyerror!void {
         },
     };
 
-    const vtypes = ctx.lookupEnumVariants(enum_name) orelse {
+    const enum_tv = ctx.lookupTypeValueByName(enum_name) orelse {
+        helpers.setErrorContext(ctx, "unknown enum '{s}'", .{enum_name});
+        return error.NameError;
+    };
+    const vtypes = ctx.lookupEnumVariants(enum_tv) orelse {
         helpers.setErrorContext(ctx, "unknown enum '{s}'", .{enum_name});
         return error.NameError;
     };
@@ -372,7 +507,7 @@ fn nativeMatch(ctx: *Context) anyerror!void {
         return error.ParseError;
     }
 
-    const vtypes = ctx.lookupEnumVariants(parent_tv.name) orelse {
+    const vtypes = ctx.lookupEnumVariants(parent_tv) orelse {
         helpers.setErrorContext(ctx, "unknown enum '{s}'", .{parent_tv.name});
         return error.NameError;
     };
@@ -477,8 +612,12 @@ fn nativeMatch(ctx: *Context) anyerror!void {
 }
 
 const EnumInfo = struct {
-    name: []const u8,
+    enum_tv: *const value_mod.TypeValue,
     variants: []const *const VirtualType,
+
+    fn name(self: EnumInfo) []const u8 {
+        return self.enum_tv.name;
+    }
 };
 
 /// Look up which enum a variant belongs to by searching the enum registry.
@@ -495,7 +634,7 @@ fn lookupVariantEnum(ctx: *const Context, variant_name: []const u8) ?EnumInfo {
             while (it.next()) |entry| {
                 for (entry.value_ptr.*) |vt| {
                     if (std.mem.eql(u8, vt.name, variant_name)) {
-                        return .{ .name = entry.key_ptr.*, .variants = entry.value_ptr.* };
+                        return .{ .enum_tv = entry.key_ptr.*, .variants = entry.value_ptr.* };
                     }
                 }
             }
@@ -590,7 +729,7 @@ fn nativeValidateMatchBlock(ctx: *Context) anyerror!void {
                 }
             }
             if (!found) {
-                helpers.setErrorContext(ctx, "match: '{s}' is not a variant of enum '{s}'", .{ key, info.name });
+                helpers.setErrorContext(ctx, "match: '{s}' is not a variant of enum '{s}'", .{ key, info.name() });
                 return error.NameError;
             }
         }
@@ -614,7 +753,7 @@ fn nativeValidateMatchBlock(ctx: *Context) anyerror!void {
             if (missing.items.len > 0) {
                 var msg = std.ArrayListUnmanaged(u8){};
                 try msg.appendSlice(alloc, "match: non-exhaustive for enum '");
-                try msg.appendSlice(alloc, info.name);
+                try msg.appendSlice(alloc, info.name());
                 try msg.appendSlice(alloc, "', missing: ");
                 for (missing.items, 0..) |name, j| {
                     if (j > 0) try msg.appendSlice(alloc, ", ");

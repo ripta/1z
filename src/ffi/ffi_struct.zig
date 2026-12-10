@@ -74,17 +74,12 @@ fn nativeDefineFfiStruct(ctx: *Context) anyerror!void {
         },
     };
 
-    const desc_map = try alloc.create(value_mod.MutableMap);
-    desc_map.* = value_mod.MutableMap{};
-    var src_iter = src_map.iterator();
-    while (src_iter.next()) |entry| {
-        try desc_map.put(alloc, entry.key_ptr.*, entry.value_ptr.*);
-    }
-
-    const fields_val = desc_map.get("fields") orelse {
+    const desc_map = try value_mod.createTypeDescriptor(alloc, "ffi-struct-type:", .{ .mutable = true });
+    const fields_val = src_map.get("fields") orelse {
         helpers.setErrorContext(ctx, "ffi-struct{{ descriptor missing 'fields' key", .{});
         return error.MissingField;
     };
+    try desc_map.put(alloc, "fields", fields_val);
     const fields_array = switch (fields_val) {
         .array => |arr| arr,
         else => {
@@ -233,7 +228,7 @@ fn nativeDefineFfiStruct(ctx: *Context) anyerror!void {
     layout.vtype = vtype;
 
     const tv = try alloc.create(value_mod.TypeValue);
-    tv.* = .{ .name = name, .descriptor = null };
+    tv.* = .{ .name = name, .descriptor = @ptrCast(desc_map) };
     vtype.type_val = tv;
 
     // Define NAME as parse-time const pushing TypeValue
@@ -313,9 +308,9 @@ fn nativeDefineFfiStruct(ctx: *Context) anyerror!void {
         }
 
         try ctx.registerDispatch(.{
-            .word_name = getter_name,
-            .type_a = name,
-            .type_b = dispatch_mod.unary_sentinel,
+            .dispatch_id = ctx.lookupWord(getter_name).?.dispatch_id,
+            .type_a = vtype.type_val.?.descriptor.?,
+            .type_b = ctx.getDispatchUnarySentinel().descriptor.?,
         }, .{
             .body = .{ .quotation = getter_instrs },
             .provenance = .{ .generator = "ffi-struct", .parent = name, .role = "getter", .field = field.name },
@@ -359,9 +354,9 @@ fn nativeDefineFfiStruct(ctx: *Context) anyerror!void {
             }
 
             try ctx.registerDispatch(.{
-                .word_name = setter_name,
-                .type_a = name,
-                .type_b = dispatch_mod.any_sentinel,
+                .dispatch_id = ctx.lookupWord(setter_name).?.dispatch_id,
+                .type_a = vtype.type_val.?.descriptor.?,
+                .type_b = ctx.getDispatchAnySentinel().descriptor.?,
             }, .{
                 .body = .{ .quotation = setter_instrs },
                 .provenance = .{ .generator = "ffi-struct", .parent = name, .role = "setter", .field = field.name },
@@ -383,13 +378,12 @@ fn nativeDefineFfiStruct(ctx: *Context) anyerror!void {
         }
     }
     const gw_slice = try generated_words.toOwnedSlice(alloc);
-    try desc_map.put(alloc, "generated-words", .{ .array = gw_slice });
+    tv.generated_words = gw_slice;
 
     try desc_map.put(alloc, "ffi-layout", .{ .fixnum = @intCast(@intFromPtr(layout)) });
 
     const frozen_desc: *value_mod.HashTable = @ptrCast(desc_map);
     try ctx.registerTypeDescriptor(name, frozen_desc);
-    vtype.type_val.?.descriptor = frozen_desc;
 }
 
 /// ffi-struct-make ( field1..fieldN layout-ptr vtype-ptr -- tagged )
@@ -441,11 +435,12 @@ fn nativeFfiStructMake(ctx: *Context) anyerror!void {
                     return error.TypeMismatch;
                 },
             };
-            if (inner_ba.items.len != field.size) {
-                helpers.setErrorContext(ctx, "{s}: field '{s}' size mismatch: expected {d}, got {d}", .{ make_caller, field.name, field.size, inner_ba.items.len });
+            const inner_bytes = inner_ba.slice();
+            if (inner_bytes.len != field.size) {
+                helpers.setErrorContext(ctx, "{s}: field '{s}' size mismatch: expected {d}, got {d}", .{ make_caller, field.name, field.size, inner_bytes.len });
                 return error.FFITypeMismatch;
             }
-            @memcpy(buf, inner_ba.items[0..field.size]);
+            @memcpy(buf, inner_bytes[0..field.size]);
         } else if (field.ffi_tag) |tag| {
             try marshalFieldValue(ctx, make_caller, field.name, tag, val, buf);
         }
@@ -718,11 +713,12 @@ fn nativeFfiStructFieldSet(ctx: *Context) anyerror!void {
                 return error.TypeMismatch;
             },
         };
-        if (inner_ba.items.len != field.size) {
-            helpers.setErrorContext(ctx, "{s}: size mismatch: expected {d}, got {d}", .{ caller, field.size, inner_ba.items.len });
+        const inner_bytes = inner_ba.slice();
+        if (inner_bytes.len != field.size) {
+            helpers.setErrorContext(ctx, "{s}: size mismatch: expected {d}, got {d}", .{ caller, field.size, inner_bytes.len });
             return error.FFITypeMismatch;
         }
-        @memcpy(buf, inner_ba.items[0..field.size]);
+        @memcpy(buf, inner_bytes[0..field.size]);
     } else if (field.ffi_tag) |tag| {
         try marshalFieldValue(ctx, caller, field.name, tag, new_val, buf);
     }

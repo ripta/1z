@@ -1,12 +1,18 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+
 const Dictionary = @import("dictionary.zig").Dictionary;
 const WordDefinition = @import("dictionary.zig").WordDefinition;
-const DispatchTable = @import("dispatch.zig").DispatchTable;
+const Context = @import("context.zig").Context;
+
+const dispatch_mod = @import("dispatch.zig");
+const DispatchTable = dispatch_mod.DispatchTable;
+
 const value_mod = @import("value.zig");
 const Instruction = value_mod.Instruction;
 const Value = value_mod.Value;
 const Marker = value_mod.Marker;
+
 const markers = @import("primitives/markers.zig");
 const stack_effect_mod = @import("stack_effect.zig");
 
@@ -37,9 +43,9 @@ pub fn build(dictionary: *const Dictionary, dispatch_table: *const DispatchTable
     return graph;
 }
 
-fn buildEntry(word_name: []const u8, word_def: *const WordDefinition, dispatch_table: *const DispatchTable, allocator: Allocator) !CallGraphEntry {
+fn buildEntry(_: []const u8, word_def: *const WordDefinition, dispatch_table: *const DispatchTable, allocator: Allocator) !CallGraphEntry {
     switch (word_def.action) {
-        .native => return .{ .callees = &.{}, .has_opaque = false },
+        .native, .host_callback => return .{ .callees = &.{}, .has_opaque = false },
         .compound => |instructions| {
             var callee_set: std.StringHashMapUnmanaged(void) = .{};
             defer callee_set.deinit(allocator);
@@ -48,12 +54,12 @@ fn buildEntry(word_name: []const u8, word_def: *const WordDefinition, dispatch_t
             try collectCallees(instructions, &callee_set, &has_opaque, allocator);
 
             if (isGeneric(word_def)) {
-                const dispatch_entries = try dispatch_table.entriesForWord(word_name, allocator);
+                const dispatch_entries = try dispatch_table.entriesForDispatchId(word_def.dispatch_id, allocator);
                 defer allocator.free(dispatch_entries);
                 for (dispatch_entries) |pair| {
                     switch (pair.entry.body) {
                         .quotation => |instrs| try collectCallees(instrs, &callee_set, &has_opaque, allocator),
-                        .native_fn => {},
+                        .native_fn, .host_callback => {},
                     }
                 }
             }
@@ -301,7 +307,7 @@ pub const MutualTcoGroups = struct {
 /// An unknown stack effect means we cannot verify the arity requirement for trampoline groups.
 fn isCompilable(word_def: *const WordDefinition) bool {
     switch (word_def.action) {
-        .native => return false,
+        .native, .host_callback => return false,
         .compound => {},
     }
     const effect = word_def.stack_effect orelse return false;
@@ -396,7 +402,7 @@ fn isSccEligible(
         // Every inter-member callee edge must be a tail call
         const instructions = switch (word_def.action) {
             .compound => |i| i,
-            .native => return false,
+            .native, .host_callback => return false,
         };
         for (graph_entry.callees) |callee| {
             if (member_set.contains(callee)) {
@@ -549,13 +555,19 @@ test "generic word includes dispatch entry callees" {
         .name = "my-generic",
         .action = .{ .compound = body_instrs },
         .markers = &.{@constCast(&markers.generic_marker)},
+        .dispatch_id = 42,
     });
 
     const dispatch_body = &[_]Instruction{
         .{ .op = .{ .call_word = "dispatch-call" }, .line = 1 },
     };
+
+    const duration_desc = try value_mod.createTypeDescriptor(std.testing.allocator, "test:", .{});
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, duration_desc);
+    const unary_desc = try value_mod.createTypeDescriptor(std.testing.allocator, "test:", .{});
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, unary_desc);
     try dispatch.register(
-        .{ .word_name = "my-generic", .type_a = "duration", .type_b = "" },
+        .{ .dispatch_id = 42, .type_a = duration_desc, .type_b = unary_desc },
         .{ .body = .{ .quotation = dispatch_body } },
         false,
     );
@@ -570,7 +582,7 @@ test "generic word includes dispatch entry callees" {
     try std.testing.expect(!entry.has_opaque);
 }
 
-fn dummyNative(_: *@import("context.zig").Context) anyerror!void {}
+fn dummyNative(_: *Context) anyerror!void {}
 
 fn deinitGraph(graph: *CallGraph, allocator: Allocator) void {
     var iter = graph.iterator();

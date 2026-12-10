@@ -32,6 +32,7 @@ const SandboxSpec = types_mod.SandboxSpec;
 const primitives = @import("primitives.zig");
 const parser = @import("parser.zig");
 const BenchmarkStats = @import("benchmark.zig").BenchmarkStats;
+const StatementProcessor = @import("statement.zig").StatementProcessor;
 
 const trace_mod = @import("trace.zig");
 const TraceConfig = trace_mod.TraceConfig;
@@ -48,6 +49,9 @@ const lock_order = @import("lock_order.zig");
 const LockOrderTracker = lock_order.LockOrderTracker;
 
 const signal = @import("signal.zig");
+const control = @import("primitives/control.zig");
+const nativeSuppressChecksValidator = @import("effect_inference.zig").nativeSuppressChecksValidator;
+const helpers = @import("primitives/helpers.zig");
 
 /// Embedded prelude source code
 const prelude_source = @embedFile("prelude.1z");
@@ -83,6 +87,18 @@ pub const ParameterFrame = std.StringHashMapUnmanaged(Value);
 pub const LocalFrame = std.StringHashMapUnmanaged(WordDefinition);
 const WordDefinition = @import("dictionary.zig").WordDefinition;
 
+fn shouldSkipTypeAnnotationValidation(word: WordDefinition) bool {
+    const has_generic = for (word.markers) |mk| {
+        if (markers_mod.isGenericMarker(mk)) break true;
+    } else false;
+    if (!has_generic) return false;
+
+    return switch (word.action) {
+        .compound => |instrs| instrs.len == 0,
+        .native, .host_callback => false,
+    };
+}
+
 /// PragmaRegistration holds metadata for a registered pragma key.
 /// If both validators are null, the pragma accepts only boolean values.
 /// If validator is a quotation, it is called with the value on the stack
@@ -102,11 +118,90 @@ pub const PragmaFrame = std.StringHashMapUnmanaged(Value);
 /// of type registrations.
 pub const TypeRegistryFrame = struct {
     type_descriptors: std.StringHashMapUnmanaged(*value_mod.HashTable) = .{},
-    enum_registry: std.StringHashMapUnmanaged([]const *const value_mod.VirtualType) = .{},
+    enum_registry: std.AutoHashMapUnmanaged(*const value_mod.TypeValue, []const *const value_mod.VirtualType) = .{},
 
     pub fn deinit(self: *TypeRegistryFrame, allocator: Allocator) void {
         self.type_descriptors.deinit(allocator);
         self.enum_registry.deinit(allocator);
+    }
+};
+
+pub const ParameterizedTypeKey = struct {
+    base: *const value_mod.TypeValue,
+    element: *const value_mod.TypeValue,
+};
+
+pub const ParameterizedTypeKeyContext = struct {
+    pub fn hash(_: @This(), key: ParameterizedTypeKey) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(std.mem.asBytes(&@intFromPtr(key.base)));
+        h.update(std.mem.asBytes(&@intFromPtr(key.element)));
+        return h.final();
+    }
+
+    pub fn eql(_: @This(), a: ParameterizedTypeKey, b: ParameterizedTypeKey) bool {
+        return a.base == b.base and a.element == b.element;
+    }
+};
+
+pub const StructDescriptorKey = struct {
+    fields: []const []const u8,
+    field_types: []const ?*const value_mod.TypeValue = &.{},
+    mutable: bool,
+};
+
+pub const StructDescriptorKeyContext = struct {
+    pub fn hash(_: @This(), key: StructDescriptorKey) u64 {
+        var h = std.hash.Wyhash.init(0);
+        const mutable_byte: u8 = if (key.mutable) 1 else 0;
+        h.update(&[_]u8{mutable_byte});
+        for (key.fields) |field| {
+            h.update(field);
+            h.update(&[_]u8{0});
+        }
+        h.update(std.mem.asBytes(&key.field_types.len));
+        for (key.field_types) |field_type| {
+            const ptr_value: usize = if (field_type) |tv| @intFromPtr(tv) else 0;
+            h.update(std.mem.asBytes(&ptr_value));
+        }
+        return h.final();
+    }
+
+    pub fn eql(_: @This(), a: StructDescriptorKey, b: StructDescriptorKey) bool {
+        if (a.mutable != b.mutable or a.fields.len != b.fields.len or a.field_types.len != b.field_types.len) return false;
+        for (a.fields, b.fields) |a_field, b_field| {
+            if (!std.mem.eql(u8, a_field, b_field)) return false;
+        }
+        for (a.field_types, b.field_types) |a_field_type, b_field_type| {
+            if (a_field_type != b_field_type) return false;
+        }
+        return true;
+    }
+};
+
+/// Key for anonymous union interning, represented by the sorted unique member set.
+pub const AnonymousUnionKey = struct {
+    members: []const *const value_mod.TypeValue,
+};
+
+/// Context for anonymous union interning keys.
+pub const AnonymousUnionKeyContext = struct {
+    pub fn hash(_: @This(), key: AnonymousUnionKey) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(std.mem.asBytes(&key.members.len));
+        for (key.members) |member| {
+            const ptr_value = @intFromPtr(member);
+            h.update(std.mem.asBytes(&ptr_value));
+        }
+        return h.final();
+    }
+
+    pub fn eql(_: @This(), a: AnonymousUnionKey, b: AnonymousUnionKey) bool {
+        if (a.members.len != b.members.len) return false;
+        for (a.members, b.members) |a_member, b_member| {
+            if (a_member != b_member) return false;
+        }
+        return true;
     }
 };
 
@@ -180,6 +275,10 @@ pub const Context = struct {
     stdlib_path: ?[]const u8 = null,
     /// Program arguments passed after the file path on the command line
     program_args: []const []const u8 = &.{},
+    /// Library names registered as statically linked into the executable.
+    /// When lib-open encounters one of these names, it uses dlopen(NULL)
+    /// instead of loading a shared library.
+    static_ffi_libs: []const []const u8 = &.{},
     /// Target frame index for `import` to write definitions into.
     /// Set by `load` to its local frame index so that `import` (which may run
     /// inside combinator frames like `if`) writes to the load frame, not to
@@ -231,6 +330,9 @@ pub const Context = struct {
     trace: TraceConfig = .{},
     /// Wall-clock stall detection threshold in nanoseconds, parsed from --deadlock-detect[=N].
     deadlock_detect_ns: ?i128 = null,
+    /// Monotonic counter for assigning unique dispatch IDs to word definitions.
+    /// Atomic for future thread-safety requirements.
+    next_dispatch_id: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// Dispatch table for user-defined operator/method dispatch.
     dispatch: DispatchTable,
     /// JIT dispatch table mapping word IDs to compiled code pointers.
@@ -261,9 +363,44 @@ pub const Context = struct {
     /// Mapping from type name to registered TypeValue for built-in types.
     /// Populated by `define-builtin-type`; used by `type-of` for lookup.
     builtin_type_values: std.StringHashMapUnmanaged(*value_mod.TypeValue) = .{},
+    /// O(1) lookup of builtin TypeValue by Value discriminant index.
+    /// Populated at init time for all discriminants. The three dynamic
+    /// variants (.tagged, .struct_instance, .resource) have entries here
+    /// but callers should prefer the TypeValue embedded in those values.
+    builtin_type_array: []?*value_mod.TypeValue = &.{},
+    /// Runtime-initialized dispatch wildcard TypeValue.
+    dispatch_any_sentinel: ?*value_mod.TypeValue = null,
+    /// Runtime-initialized unary dispatch sentinel TypeValue.
+    dispatch_unary_sentinel: ?*value_mod.TypeValue = null,
+    /// Runtime-initialized protocol `self` type sentinel.
+    self_type_sentinel: ?*value_mod.TypeValue = null,
+    /// Runtime-initialized protocol `any` type sentinel.
+    any_type_sentinel: ?*value_mod.TypeValue = null,
     /// Cache of TypeValues for resource types, keyed by resource type name.
     /// Lazily populated by `type-of` when encountering a resource.
     resource_type_values: std.StringHashMapUnmanaged(*value_mod.TypeValue) = .{},
+    /// Interned descriptors for parameterized types, keyed by
+    /// (base TypeValue pointer, element TypeValue pointer).
+    parameterized_type_descriptors: std.HashMapUnmanaged(
+        ParameterizedTypeKey,
+        *value_mod.HashTable,
+        ParameterizedTypeKeyContext,
+        80,
+    ) = .{},
+    /// Interned descriptors for bare structs, keyde by ordered field names and by mutability.
+    struct_descriptors: std.HashMapUnmanaged(
+        StructDescriptorKey,
+        *value_mod.HashTable,
+        StructDescriptorKeyContext,
+        80,
+    ) = .{},
+    /// Interned anonymous union TypeValues keyed by sorted unique member pointers.
+    anonymous_union_type_values: std.HashMapUnmanaged(
+        AnonymousUnionKey,
+        *value_mod.TypeValue,
+        AnonymousUnionKeyContext,
+        80,
+    ) = .{},
     /// Registry of known pragma keys and their validation rules.
     pragma_registry: std.StringHashMapUnmanaged(PragmaRegistration) = .{},
     /// Stack of pragma frames for file-scoped pragma values.
@@ -314,6 +451,65 @@ pub const Context = struct {
             .call_word => |name| std.mem.eql(u8, name, ";"),
             .push_literal => false,
         };
+    }
+
+    fn builtinDescriptorFlags(comptime tag: std.meta.Tag(value_mod.Value)) value_mod.DescriptorFlags {
+        return switch (tag) {
+            .fixnum, .bignum => .{ .numeric = true, .exact = true, .integer = true },
+            .float => .{ .numeric = true },
+            .vector, .byte_array, .mutable_map, .stream, .channel => .{ .mutable = true },
+            else => .{},
+        };
+    }
+
+    fn initSentinelTypeValues(self: *Context) !void {
+        const alloc = self.arena.allocator();
+
+        const dispatch_any_desc: *value_mod.HashTable = @ptrCast(try value_mod.createSentinelTypeDescriptor(alloc));
+        const dispatch_any = try alloc.create(value_mod.TypeValue);
+        dispatch_any.* = .{ .name = "*", .descriptor = dispatch_any_desc };
+        self.dispatch_any_sentinel = dispatch_any;
+
+        const dispatch_unary_desc: *value_mod.HashTable = @ptrCast(try value_mod.createSentinelTypeDescriptor(alloc));
+        const dispatch_unary = try alloc.create(value_mod.TypeValue);
+        dispatch_unary.* = .{ .name = "", .descriptor = dispatch_unary_desc };
+        self.dispatch_unary_sentinel = dispatch_unary;
+
+        const type_sentinel_desc: *value_mod.HashTable = @ptrCast(try value_mod.createSentinelTypeDescriptor(alloc));
+
+        const self_sentinel = try alloc.create(value_mod.TypeValue);
+        self_sentinel.* = .{ .name = "self", .descriptor = type_sentinel_desc };
+        self.self_type_sentinel = self_sentinel;
+
+        const any_sentinel = try alloc.create(value_mod.TypeValue);
+        any_sentinel.* = .{ .name = "any", .descriptor = type_sentinel_desc };
+        self.any_type_sentinel = any_sentinel;
+    }
+
+    /// Pre-create TypeValue objects for all builtin Value discriminants.
+    /// Called during init() before registerNativeDispatch().
+    fn initBuiltinTypeValues(self: *Context) !void {
+        const alloc = self.arena.allocator();
+        const num_variants = comptime @typeInfo(value_mod.Value).@"union".fields.len;
+
+        const arr = try alloc.alloc(?*value_mod.TypeValue, num_variants);
+        @memset(arr, null);
+        self.builtin_type_array = arr;
+
+        inline for (0..num_variants) |i| {
+            const tag: std.meta.Tag(value_mod.Value) = @enumFromInt(i);
+            const name = dispatch_mod.builtinTypeName(tag);
+            const desc: *value_mod.HashTable = @ptrCast(try value_mod.createBuiltinTypeDescriptor(
+                alloc,
+                builtinDescriptorFlags(tag),
+            ));
+
+            const tv = try alloc.create(value_mod.TypeValue);
+            tv.* = .{ .name = name, .descriptor = desc };
+
+            self.builtin_type_array[i] = tv;
+            try self.builtin_type_values.put(self.allocator, name, tv);
+        }
     }
 
     /// Initialize a new interpreter context with an empty stack and primitives.
@@ -372,15 +568,23 @@ pub const Context = struct {
             std.debug.panic("Failed to push base type registry frame: {any}", .{err});
         };
 
-        primitives.registerPrimitives(&ctx.dictionary, ctx.arena.allocator()) catch |err| {
+        ctx.initSentinelTypeValues() catch |err| {
+            std.debug.panic("Failed to init sentinel type values: {any}", .{err});
+        };
+
+        ctx.initBuiltinTypeValues() catch |err| {
+            std.debug.panic("Failed to init builtin type values: {any}", .{err});
+        };
+
+        primitives.registerPrimitives(&ctx.dictionary, ctx.arena.allocator(), &ctx.next_dispatch_id) catch |err| {
             std.debug.panic("Failed to register primitives: {any}", .{err});
         };
 
-        primitives.createNativeModule(&ctx.dictionary, ctx.arena.allocator()) catch |err| {
+        primitives.createNativeModule(&ctx.dictionary, ctx.arena.allocator(), &ctx.next_dispatch_id) catch |err| {
             std.debug.panic("Failed to create native module: {any}", .{err});
         };
 
-        primitives.registerNativeDispatch(&ctx.dispatch) catch |err| {
+        primitives.registerNativeDispatch(&ctx.dispatch, &ctx) catch |err| {
             std.debug.panic("Failed to register native dispatch: {any}", .{err});
         };
 
@@ -427,6 +631,12 @@ pub const Context = struct {
             .load_paths = parent.load_paths,
             .stdlib_path = parent.stdlib_path,
             .program_args = parent.program_args,
+            .static_ffi_libs = parent.static_ffi_libs,
+            .builtin_type_array = parent.builtin_type_array,
+            .dispatch_any_sentinel = parent.dispatch_any_sentinel,
+            .dispatch_unary_sentinel = parent.dispatch_unary_sentinel,
+            .self_type_sentinel = parent.self_type_sentinel,
+            .any_type_sentinel = parent.any_type_sentinel,
         };
 
         // Share the parent's lock so all tasks use the same RwLock.
@@ -460,10 +670,29 @@ pub const Context = struct {
         return ctx;
     }
 
+    pub fn getDispatchAnySentinel(self: *const Context) *const value_mod.TypeValue {
+        if (self.dispatch_any_sentinel) |tv| return tv;
+        return self.parent_context.?.getDispatchAnySentinel();
+    }
+
+    pub fn getDispatchUnarySentinel(self: *const Context) *const value_mod.TypeValue {
+        if (self.dispatch_unary_sentinel) |tv| return tv;
+        return self.parent_context.?.getDispatchUnarySentinel();
+    }
+
+    pub fn getSelfTypeSentinel(self: *const Context) *const value_mod.TypeValue {
+        if (self.self_type_sentinel) |tv| return tv;
+        return self.parent_context.?.getSelfTypeSentinel();
+    }
+
+    pub fn getAnyTypeSentinel(self: *const Context) *const value_mod.TypeValue {
+        if (self.any_type_sentinel) |tv| return tv;
+        return self.parent_context.?.getAnyTypeSentinel();
+    }
+
     /// Load the prelude source. When external_source is non-null, it is used
     /// instead of the compiled-in embedded prelude.
     pub fn loadPrelude(self: *Context, external_source: ?[]const u8) !void {
-        const StatementProcessor = @import("statement.zig").StatementProcessor;
         var processor: StatementProcessor = .{};
 
         // Push an initial frame so that the prelude definitions land in a local
@@ -476,13 +705,12 @@ pub const Context = struct {
 
         // Register require-doc pragma with a native validator so enforcement
         // does not depend on prelude definitions.
-        const control = @import("primitives/control.zig");
         try self.pragma_registry.put(self.allocator, "require-doc", .{
             .native_validator = &control.nativeRequireDocValidator,
         });
 
         try self.pragma_registry.put(self.allocator, "suppress-checks", .{
-            .native_validator = &@import("effect_inference.zig").nativeSuppressChecksValidator,
+            .native_validator = &nativeSuppressChecksValidator,
         });
 
         try self.pragma_registry.put(self.allocator, "suppress-undeclared", .{});
@@ -566,6 +794,9 @@ pub const Context = struct {
         self.dispatch_frames.deinit(self.allocator);
         self.builtin_type_values.deinit(self.allocator);
         self.resource_type_values.deinit(self.allocator);
+        self.parameterized_type_descriptors.deinit(self.allocator);
+        self.struct_descriptors.deinit(self.allocator);
+        self.anonymous_union_type_values.deinit(self.allocator);
         self.dispatch.deinit();
         self.jit_dispatch.deinit();
         var pic_iter = self.pic_cache.iterator();
@@ -602,6 +833,10 @@ pub const Context = struct {
         self.call_stack.clearRetainingCapacity();
         self.pending_error_message = null;
         self.pending_error_hint = null;
+    }
+
+    pub fn ownedCurrentSource(self: *Context) []const u8 {
+        return self.arena.allocator().dupe(u8, self.current_source) catch self.current_source;
     }
 
     /// Get the current binding for a parameter by name.
@@ -679,9 +914,11 @@ pub const Context = struct {
                 .markers = entry.value_ptr.*.markers,
                 .source_module = entry.value_ptr.*.source_module orelse module,
                 .capability = entry.value_ptr.*.capability,
+                .dispatch_id = entry.value_ptr.*.dispatch_id,
                 .action = switch (entry.value_ptr.*.action) {
                     .compound => |instrs| .{ .compound = instrs },
                     .native => |func| .{ .native = func },
+                    .host_callback => |host| .{ .host_callback = host },
                 },
             });
         }
@@ -694,9 +931,11 @@ pub const Context = struct {
                 .markers = entry.value_ptr.*.markers,
                 .source_module = entry.value_ptr.*.source_module orelse module,
                 .capability = entry.value_ptr.*.capability,
+                .dispatch_id = entry.value_ptr.*.dispatch_id,
                 .action = switch (entry.value_ptr.*.action) {
                     .compound => |instrs| .{ .compound = instrs },
                     .native => |func| .{ .native = func },
+                    .host_callback => |host| .{ .host_callback = host },
                 },
             });
         }
@@ -836,6 +1075,13 @@ pub const Context = struct {
         }
     }
 
+    /// Remove a word from the top-level dictionary under the shared write lock.
+    pub fn removeWord(self: *Context, name: []const u8) bool {
+        self.acquireSharedWrite();
+        defer self.releaseSharedWrite();
+        return self.dictionary.remove(name);
+    }
+
     fn defineWordLocked(self: *Context, name: []const u8, definition: WordDefinition) !void {
         if (self.lookupWordLocked(name)) |existing| {
             for (existing.markers) |mk| {
@@ -897,6 +1143,7 @@ pub const Context = struct {
         }
 
         var def = definition;
+        def.dispatch_id = self.next_dispatch_id.fetchAdd(1, .monotonic);
         if (def.source_file == null) {
             def.source_file = self.current_source;
             if (self.call_stack.items.len > 0) {
@@ -919,7 +1166,7 @@ pub const Context = struct {
     fn tryAutoCompile(self: *Context, name: []const u8, def: WordDefinition) void {
         const instrs = switch (def.action) {
             .compound => |i| i,
-            .native => return,
+            .native, .host_callback => return,
         };
 
         const effect = def.stack_effect orelse return;
@@ -977,7 +1224,7 @@ pub const Context = struct {
     fn tryAssignWordId(self: *Context, name: []const u8, def: WordDefinition) void {
         switch (def.action) {
             .compound => {},
-            .native => return,
+            .native, .host_callback => return,
         }
 
         if (def.stack_effect == null) return;
@@ -1313,30 +1560,31 @@ pub const Context = struct {
 
     /// Look up a binary dispatch entry by walking dispatch frames (top to
     /// bottom), then the base dispatch table, then the parent context chain.
-    pub fn lookupBinaryDispatch(self: *const Context, word_name: []const u8, type_a: []const u8, type_b: []const u8) ?DispatchEntry {
+    pub fn lookupBinaryDispatch(self: *const Context, dispatch_id: u32, type_a: *const value_mod.HashTable, type_b: *const value_mod.HashTable) ?DispatchEntry {
         self.acquireSharedRead();
         defer self.releaseSharedRead();
-        return self.lookupBinaryDispatchLocked(word_name, type_a, type_b);
+        return self.lookupBinaryDispatchLocked(dispatch_id, type_a, type_b);
     }
 
-    fn lookupBinaryDispatchLocked(self: *const Context, word_name: []const u8, type_a: []const u8, type_b: []const u8) ?DispatchEntry {
+    fn lookupBinaryDispatchLocked(self: *const Context, dispatch_id: u32, type_a: *const value_mod.HashTable, type_b: *const value_mod.HashTable) ?DispatchEntry {
+        const any_sentinel = self.getDispatchAnySentinel().descriptor.?;
         // Walk dispatch frames top-to-bottom
         var i = self.dispatch_frames.items.len;
         while (i > 0) {
             i -= 1;
-            if (dispatch_mod.lookupBinaryInEntries(&self.dispatch_frames.items[i].entries, word_name, type_a, type_b)) |entry| return entry;
+            if (dispatch_mod.lookupBinaryInEntries(&self.dispatch_frames.items[i].entries, dispatch_id, type_a, type_b, any_sentinel)) |entry| return entry;
         }
         // Base dispatch table
-        if (self.dispatch.lookupBinary(word_name, type_a, type_b)) |entry| return entry;
+        if (self.dispatch.lookupBinary(dispatch_id, type_a, type_b, any_sentinel)) |entry| return entry;
 
         var ancestor = self.parent_context;
         while (ancestor) |ctx| {
             var j = ctx.dispatch_frames.items.len;
             while (j > 0) {
                 j -= 1;
-                if (dispatch_mod.lookupBinaryInEntries(&ctx.dispatch_frames.items[j].entries, word_name, type_a, type_b)) |entry| return entry;
+                if (dispatch_mod.lookupBinaryInEntries(&ctx.dispatch_frames.items[j].entries, dispatch_id, type_a, type_b, ctx.getDispatchAnySentinel().descriptor.?)) |entry| return entry;
             }
-            if (ctx.dispatch.lookupBinary(word_name, type_a, type_b)) |entry| return entry;
+            if (ctx.dispatch.lookupBinary(dispatch_id, type_a, type_b, ctx.getDispatchAnySentinel().descriptor.?)) |entry| return entry;
             ancestor = ctx.parent_context;
         }
 
@@ -1345,50 +1593,58 @@ pub const Context = struct {
 
     /// Look up a unary dispatch entry by walking dispatch frames (top to
     /// bottom), then the base dispatch table, then the parent context chain.
-    pub fn lookupUnaryDispatch(self: *const Context, word_name: []const u8, type_a: []const u8) ?DispatchEntry {
+    pub fn lookupUnaryDispatch(self: *const Context, dispatch_id: u32, type_a: *const value_mod.HashTable) ?DispatchEntry {
         self.acquireSharedRead();
         defer self.releaseSharedRead();
-        return self.lookupUnaryDispatchLocked(word_name, type_a);
+        return self.lookupUnaryDispatchLocked(dispatch_id, type_a);
     }
 
-    fn lookupUnaryDispatchLocked(self: *const Context, word_name: []const u8, type_a: []const u8) ?DispatchEntry {
+    fn lookupUnaryDispatchLocked(self: *const Context, dispatch_id: u32, type_a: *const value_mod.HashTable) ?DispatchEntry {
+        const any_sentinel = self.getDispatchAnySentinel().descriptor.?;
+        const unary_sentinel = self.getDispatchUnarySentinel().descriptor.?;
         // Walk dispatch frames top-to-bottom
         var i = self.dispatch_frames.items.len;
         while (i > 0) {
             i -= 1;
-            if (dispatch_mod.lookupUnaryInEntries(&self.dispatch_frames.items[i].entries, word_name, type_a)) |entry| return entry;
+            if (dispatch_mod.lookupUnaryInEntries(&self.dispatch_frames.items[i].entries, dispatch_id, type_a, any_sentinel, unary_sentinel)) |entry| return entry;
         }
         // Base dispatch table
-        if (self.dispatch.lookupUnary(word_name, type_a)) |entry| return entry;
+        if (self.dispatch.lookupUnary(dispatch_id, type_a, any_sentinel, unary_sentinel)) |entry| return entry;
 
         var ancestor = self.parent_context;
         while (ancestor) |ctx| {
             var j = ctx.dispatch_frames.items.len;
             while (j > 0) {
                 j -= 1;
-                if (dispatch_mod.lookupUnaryInEntries(&ctx.dispatch_frames.items[j].entries, word_name, type_a)) |entry| return entry;
+                if (dispatch_mod.lookupUnaryInEntries(&ctx.dispatch_frames.items[j].entries, dispatch_id, type_a, ctx.getDispatchAnySentinel().descriptor.?, ctx.getDispatchUnarySentinel().descriptor.?)) |entry| return entry;
             }
-            if (ctx.dispatch.lookupUnary(word_name, type_a)) |entry| return entry;
+            if (ctx.dispatch.lookupUnary(dispatch_id, type_a, ctx.getDispatchAnySentinel().descriptor.?, ctx.getDispatchUnarySentinel().descriptor.?)) |entry| return entry;
             ancestor = ctx.parent_context;
         }
 
         return null;
     }
 
-    /// Look up a binary dispatch entry in the native-only shadow table,
-    /// walking the parent context chain.
-    pub fn lookupNativeBinaryDispatch(self: *const Context, word_name: []const u8, type_a: []const u8, type_b: []const u8) ?DispatchEntry {
-        self.acquireSharedRead();
-        defer self.releaseSharedRead();
-        return self.lookupNativeBinaryDispatchLocked(word_name, type_a, type_b);
+    /// Resolve a word name to its dispatch ID by looking up the word definition.
+    pub fn resolveDispatchId(self: *const Context, word_name: []const u8) ?u32 {
+        if (self.lookupWord(word_name)) |def| return def.dispatch_id;
+        return null;
     }
 
-    fn lookupNativeBinaryDispatchLocked(self: *const Context, word_name: []const u8, type_a: []const u8, type_b: []const u8) ?DispatchEntry {
-        if (self.dispatch.lookupNativeBinary(word_name, type_a, type_b)) |entry| return entry;
+    /// Look up a binary dispatch entry in the native-only shadow table,
+    /// walking the parent context chain.
+    pub fn lookupNativeBinaryDispatch(self: *const Context, dispatch_id: u32, type_a: *const value_mod.HashTable, type_b: *const value_mod.HashTable) ?DispatchEntry {
+        self.acquireSharedRead();
+        defer self.releaseSharedRead();
+        return self.lookupNativeBinaryDispatchLocked(dispatch_id, type_a, type_b);
+    }
+
+    fn lookupNativeBinaryDispatchLocked(self: *const Context, dispatch_id: u32, type_a: *const value_mod.HashTable, type_b: *const value_mod.HashTable) ?DispatchEntry {
+        if (self.dispatch.lookupNativeBinary(dispatch_id, type_a, type_b, self.getDispatchAnySentinel().descriptor.?)) |entry| return entry;
 
         var ancestor = self.parent_context;
         while (ancestor) |ctx| {
-            if (ctx.dispatch.lookupNativeBinary(word_name, type_a, type_b)) |entry| return entry;
+            if (ctx.dispatch.lookupNativeBinary(dispatch_id, type_a, type_b, ctx.getDispatchAnySentinel().descriptor.?)) |entry| return entry;
             ancestor = ctx.parent_context;
         }
 
@@ -1397,18 +1653,18 @@ pub const Context = struct {
 
     /// Look up a unary dispatch entry in the native-only shadow table,
     /// walking the parent context chain.
-    pub fn lookupNativeUnaryDispatch(self: *const Context, word_name: []const u8, type_a: []const u8) ?DispatchEntry {
+    pub fn lookupNativeUnaryDispatch(self: *const Context, dispatch_id: u32, type_a: *const value_mod.HashTable) ?DispatchEntry {
         self.acquireSharedRead();
         defer self.releaseSharedRead();
-        return self.lookupNativeUnaryDispatchLocked(word_name, type_a);
+        return self.lookupNativeUnaryDispatchLocked(dispatch_id, type_a);
     }
 
-    fn lookupNativeUnaryDispatchLocked(self: *const Context, word_name: []const u8, type_a: []const u8) ?DispatchEntry {
-        if (self.dispatch.lookupNativeUnary(word_name, type_a)) |entry| return entry;
+    fn lookupNativeUnaryDispatchLocked(self: *const Context, dispatch_id: u32, type_a: *const value_mod.HashTable) ?DispatchEntry {
+        if (self.dispatch.lookupNativeUnary(dispatch_id, type_a, self.getDispatchAnySentinel().descriptor.?, self.getDispatchUnarySentinel().descriptor.?)) |entry| return entry;
 
         var ancestor = self.parent_context;
         while (ancestor) |ctx| {
-            if (ctx.dispatch.lookupNativeUnary(word_name, type_a)) |entry| return entry;
+            if (ctx.dispatch.lookupNativeUnary(dispatch_id, type_a, ctx.getDispatchAnySentinel().descriptor.?, ctx.getDispatchUnarySentinel().descriptor.?)) |entry| return entry;
             ancestor = ctx.parent_context;
         }
 
@@ -1417,17 +1673,17 @@ pub const Context = struct {
 
     /// Look up enum variant types by enum name, walking type registry frames
     /// (top to bottom), then the parent context chain.
-    pub fn lookupEnumVariants(self: *const Context, enum_name: []const u8) ?[]const *const value_mod.VirtualType {
+    pub fn lookupEnumVariants(self: *const Context, enum_tv: *const value_mod.TypeValue) ?[]const *const value_mod.VirtualType {
         self.acquireSharedRead();
         defer self.releaseSharedRead();
-        return self.lookupEnumVariantsLocked(enum_name);
+        return self.lookupEnumVariantsLocked(enum_tv);
     }
 
-    fn lookupEnumVariantsLocked(self: *const Context, enum_name: []const u8) ?[]const *const value_mod.VirtualType {
+    fn lookupEnumVariantsLocked(self: *const Context, enum_tv: *const value_mod.TypeValue) ?[]const *const value_mod.VirtualType {
         var i = self.type_registry_frames.items.len;
         while (i > 0) {
             i -= 1;
-            if (self.type_registry_frames.items[i].enum_registry.get(enum_name)) |variants| return variants;
+            if (self.type_registry_frames.items[i].enum_registry.get(enum_tv)) |variants| return variants;
         }
 
         var ancestor = self.parent_context;
@@ -1435,7 +1691,7 @@ pub const Context = struct {
             var j = ctx.type_registry_frames.items.len;
             while (j > 0) {
                 j -= 1;
-                if (ctx.type_registry_frames.items[j].enum_registry.get(enum_name)) |variants| return variants;
+                if (ctx.type_registry_frames.items[j].enum_registry.get(enum_tv)) |variants| return variants;
             }
             ancestor = ctx.parent_context;
         }
@@ -1490,11 +1746,150 @@ pub const Context = struct {
         return null;
     }
 
+    /// Look up a builtin TypeValue by Value discriminant tag, O(1) array index.
+    /// Walks the parent context chain if the local array is unpopulated,
+    /// e.g., on task contexts.
+    pub fn lookupBuiltinTypeValueByTag(self: *const Context, tag: std.meta.Tag(value_mod.Value)) ?*value_mod.TypeValue {
+        const idx = @intFromEnum(tag);
+        if (idx < self.builtin_type_array.len) {
+            if (self.builtin_type_array[idx]) |tv| return tv;
+        }
+
+        var ancestor = self.parent_context;
+        while (ancestor) |ctx| {
+            if (idx < ctx.builtin_type_array.len) {
+                if (ctx.builtin_type_array[idx]) |tv| return tv;
+            }
+            ancestor = ctx.parent_context;
+        }
+
+        return null;
+    }
+
     /// Look up a resource type value by type name, walking the parent context chain.
     pub fn lookupResourceTypeValue(self: *const Context, name: []const u8) ?*value_mod.TypeValue {
         self.acquireSharedRead();
         defer self.releaseSharedRead();
         return self.lookupResourceTypeValueLocked(name);
+    }
+
+    /// Look up a TypeValue by name, searching builtins, resources, and type words.
+    /// This is the general-purpose lookup for resolving a type name string to a
+    /// TypeValue pointer, covering both builtin and user-defined types.
+    pub fn lookupTypeValueByName(self: *const Context, name: []const u8) ?*value_mod.TypeValue {
+        self.acquireSharedRead();
+        defer self.releaseSharedRead();
+        if (self.lookupBuiltinTypeValueLocked(name)) |tv| return tv;
+        if (self.lookupResourceTypeValueLocked(name)) |tv| return tv;
+        // Fall back to dictionary: type words push a single .type_val literal,
+        // and enum variant constructors push a single .tagged literal whose
+        // VirtualType carries a .type_val.
+        const word = self.lookupWordLocked(name) orelse return null;
+        switch (word.action) {
+            .compound => |instrs| {
+                if (instrs.len == 1) {
+                    switch (instrs[0].op) {
+                        .push_literal => |val| switch (val) {
+                            .type_val => |tv| return tv,
+                            .tagged => |t| return t.tag.type_val,
+                            else => return null,
+                        },
+                        else => return null,
+                    }
+                }
+                return null;
+            },
+            .native, .host_callback => return null,
+        }
+    }
+
+    pub fn lookupTypeNameByDescriptor(self: *const Context, desc: *const value_mod.HashTable) ?[]const u8 {
+        self.acquireSharedRead();
+        defer self.releaseSharedRead();
+        return self.lookupTypeNameByDescriptorLocked(desc);
+    }
+
+    fn lookupTypeNameByDescriptorLocked(self: *const Context, desc: *const value_mod.HashTable) ?[]const u8 {
+        const sentinels = [_]*const value_mod.TypeValue{
+            self.dispatch_any_sentinel orelse unreachable,
+            self.dispatch_unary_sentinel orelse unreachable,
+            self.self_type_sentinel orelse unreachable,
+            self.any_type_sentinel orelse unreachable,
+        };
+        for (sentinels) |tv| {
+            if (tv.descriptor) |tv_desc| {
+                if (tv_desc == desc) return tv.name;
+            }
+        }
+
+        var builtin_iter = self.builtin_type_values.iterator();
+        while (builtin_iter.next()) |entry| {
+            if (entry.value_ptr.*.descriptor) |tv_desc| {
+                if (tv_desc == desc) return entry.key_ptr.*;
+            }
+        }
+
+        var resource_iter = self.resource_type_values.iterator();
+        while (resource_iter.next()) |entry| {
+            if (entry.value_ptr.*.descriptor) |tv_desc| {
+                if (tv_desc == desc) return entry.key_ptr.*;
+            }
+        }
+
+        var ancestor = self;
+        while (true) {
+            var frame_idx = ancestor.local_frames.items.len;
+            while (frame_idx > 0) {
+                frame_idx -= 1;
+                var frame_iter = ancestor.local_frames.items[frame_idx].iterator();
+                while (frame_iter.next()) |entry| {
+                    switch (entry.value_ptr.action) {
+                        .compound => |instrs| {
+                            if (instrs.len != 1 or instrs[0].op != .push_literal) continue;
+                            switch (instrs[0].op.push_literal) {
+                                .type_val => |tv| if (tv.descriptor) |tv_desc| {
+                                    if (tv_desc == desc) return tv.name;
+                                },
+                                .tagged => |t| {
+                                    const tv = t.tag.type_val orelse continue;
+                                    if (tv.descriptor) |tv_desc| {
+                                        if (tv_desc == desc) return tv.name;
+                                    }
+                                },
+                                else => {},
+                            }
+                        },
+                        .native, .host_callback => {},
+                    }
+                }
+            }
+
+            var dict_iter = ancestor.dictionary.entries.iterator();
+            while (dict_iter.next()) |entry| {
+                switch (entry.value_ptr.action) {
+                    .compound => |instrs| {
+                        if (instrs.len != 1 or instrs[0].op != .push_literal) continue;
+                        switch (instrs[0].op.push_literal) {
+                            .type_val => |tv| if (tv.descriptor) |tv_desc| {
+                                if (tv_desc == desc) return tv.name;
+                            },
+                            .tagged => |t| {
+                                const tv = t.tag.type_val orelse continue;
+                                if (tv.descriptor) |tv_desc| {
+                                    if (tv_desc == desc) return tv.name;
+                                }
+                            },
+                            else => {},
+                        }
+                    },
+                    .native, .host_callback => {},
+                }
+            }
+
+            ancestor = ancestor.parent_context orelse break;
+        }
+
+        return null;
     }
 
     fn lookupResourceTypeValueLocked(self: *const Context, name: []const u8) ?*value_mod.TypeValue {
@@ -1503,6 +1898,88 @@ pub const Context = struct {
         var ancestor = self.parent_context;
         while (ancestor) |ctx| {
             if (ctx.resource_type_values.get(name)) |tv| return tv;
+            ancestor = ctx.parent_context;
+        }
+
+        return null;
+    }
+
+    pub fn lookupParameterizedTypeDescriptor(
+        self: *const Context,
+        base: *const value_mod.TypeValue,
+        element: *const value_mod.TypeValue,
+    ) ?*value_mod.HashTable {
+        self.acquireSharedRead();
+        defer self.releaseSharedRead();
+        return self.lookupParameterizedTypeDescriptorLocked(base, element);
+    }
+
+    fn lookupParameterizedTypeDescriptorLocked(
+        self: *const Context,
+        base: *const value_mod.TypeValue,
+        element: *const value_mod.TypeValue,
+    ) ?*value_mod.HashTable {
+        const key = ParameterizedTypeKey{ .base = base, .element = element };
+        if (self.parameterized_type_descriptors.get(key)) |desc| return desc;
+
+        var ancestor = self.parent_context;
+        while (ancestor) |ctx| {
+            if (ctx.parameterized_type_descriptors.get(key)) |desc| return desc;
+            ancestor = ctx.parent_context;
+        }
+
+        return null;
+    }
+
+    pub fn lookupStructDescriptor(
+        self: *const Context,
+        fields: []const []const u8,
+        field_types: []const ?*const value_mod.TypeValue,
+        mutable: bool,
+    ) ?*value_mod.HashTable {
+        self.acquireSharedRead();
+        defer self.releaseSharedRead();
+        return self.lookupStructDescriptorLocked(fields, field_types, mutable);
+    }
+
+    fn lookupStructDescriptorLocked(
+        self: *const Context,
+        fields: []const []const u8,
+        field_types: []const ?*const value_mod.TypeValue,
+        mutable: bool,
+    ) ?*value_mod.HashTable {
+        const key = StructDescriptorKey{ .fields = fields, .field_types = field_types, .mutable = mutable };
+        if (self.struct_descriptors.get(key)) |desc| return desc;
+
+        var ancestor = self.parent_context;
+        while (ancestor) |ctx| {
+            if (ctx.struct_descriptors.get(key)) |desc| return desc;
+            ancestor = ctx.parent_context;
+        }
+
+        return null;
+    }
+
+    /// Look up an interned anonymous union type value by its sorted unique members.
+    pub fn lookupAnonymousUnionTypeValue(
+        self: *const Context,
+        members: []const *const value_mod.TypeValue,
+    ) ?*value_mod.TypeValue {
+        self.acquireSharedRead();
+        defer self.releaseSharedRead();
+        return self.lookupAnonymousUnionTypeValueLocked(members);
+    }
+
+    fn lookupAnonymousUnionTypeValueLocked(
+        self: *const Context,
+        members: []const *const value_mod.TypeValue,
+    ) ?*value_mod.TypeValue {
+        const key = AnonymousUnionKey{ .members = members };
+        if (self.anonymous_union_type_values.get(key)) |tv| return tv;
+
+        var ancestor = self.parent_context;
+        while (ancestor) |ctx| {
+            if (ctx.anonymous_union_type_values.get(key)) |tv| return tv;
             ancestor = ctx.parent_context;
         }
 
@@ -1521,6 +1998,199 @@ pub const Context = struct {
         self.acquireSharedWrite();
         defer self.releaseSharedWrite();
         try self.resource_type_values.put(self.allocator, name, tv);
+    }
+
+    /// Look up a resource TypeValue by name, creating and registering one if it does not exist yet.
+    /// This centralizes the lazy-creation pattern used by `type-of` and `dispatchTypeValue`.
+    pub fn getOrCreateResourceTypeValue(self: *Context, name: []const u8) !*value_mod.TypeValue {
+        if (self.lookupResourceTypeValue(name)) |tv| return tv;
+
+        const alloc = self.quotationAllocator();
+        const desc_map = try value_mod.createTypeDescriptor(
+            alloc,
+            "resource-type:",
+            .{ .mutable = true },
+        );
+        try desc_map.put(alloc, "resource-kind", .{ .string = name });
+        // TODO(ripta): investigate per-resource mutability instead of assuming all resources are mutable.
+        const tv = try alloc.create(value_mod.TypeValue);
+        tv.* = .{ .name = name, .descriptor = @ptrCast(desc_map) };
+
+        try self.registerResourceTypeValue(name, tv);
+        return tv;
+    }
+
+    pub fn getOrCreateParameterizedTypeDescriptor(
+        self: *Context,
+        base: *const value_mod.TypeValue,
+        element: *const value_mod.TypeValue,
+    ) !*value_mod.HashTable {
+        self.acquireSharedWrite();
+        defer self.releaseSharedWrite();
+
+        if (self.lookupParameterizedTypeDescriptorLocked(base, element)) |desc| return desc;
+
+        const alloc = self.quotationAllocator();
+        const desc_map = try value_mod.createTypeDescriptor(alloc, "virtual:", .{});
+        try desc_map.put(alloc, "inner-type", .{ .type_val = @constCast(base) });
+        try desc_map.put(alloc, "element-type", .{ .type_val = @constCast(element) });
+
+        try self.parameterized_type_descriptors.put(
+            self.allocator,
+            .{ .base = base, .element = element },
+            @ptrCast(desc_map),
+        );
+        return @ptrCast(desc_map);
+    }
+
+    pub fn getOrCreateStructDescriptor(
+        self: *Context,
+        fields: []const []const u8,
+        field_types: []const ?*const value_mod.TypeValue,
+        mutable: bool,
+    ) !*value_mod.HashTable {
+        self.acquireSharedWrite();
+        defer self.releaseSharedWrite();
+
+        if (self.lookupStructDescriptorLocked(fields, field_types, mutable)) |desc| return desc;
+
+        const alloc = self.quotationAllocator();
+        const desc_map = try value_mod.createTypeDescriptor(
+            alloc,
+            "struct-descriptor:",
+            .{ .mutable = mutable },
+        );
+        const desc_fields = try alloc.alloc(value_mod.Value, fields.len);
+        for (fields, 0..) |field, i| {
+            desc_fields[i] = .{ .string = field };
+        }
+        try desc_map.put(alloc, "fields", .{ .array = desc_fields });
+        if (field_types.len != 0) {
+            const desc_field_types = try alloc.alloc(value_mod.Value, field_types.len);
+            for (field_types, 0..) |field_type, i| {
+                desc_field_types[i] = .{ .type_val = @constCast(field_type orelse unreachable) };
+            }
+            try desc_map.put(alloc, "field-types", .{ .array = desc_field_types });
+        }
+
+        try self.struct_descriptors.put(
+            self.allocator,
+            .{ .fields = fields, .field_types = field_types, .mutable = mutable },
+            @ptrCast(desc_map),
+        );
+        return @ptrCast(desc_map);
+    }
+
+    fn lessThanTypeValuePtr(_: void, a: *const value_mod.TypeValue, b: *const value_mod.TypeValue) bool {
+        return @intFromPtr(a) < @intFromPtr(b);
+    }
+
+    fn lessThanTypeValueName(_: void, a: *const value_mod.TypeValue, b: *const value_mod.TypeValue) bool {
+        return std.mem.order(u8, a.name, b.name) == .lt;
+    }
+
+    fn inferUnionDescriptorFlags(members: []const *const value_mod.TypeValue) value_mod.DescriptorFlags {
+        std.debug.assert(members.len != 0);
+
+        var flags = value_mod.DescriptorFlags{
+            .numeric = true,
+            .exact = true,
+            .integer = true,
+            .mutable = true,
+        };
+
+        for (members) |member| {
+            const desc = member.descriptor orelse {
+                flags = .{};
+                break;
+            };
+
+            flags.numeric = flags.numeric and descriptorBooleanFlag(desc, "numeric");
+            flags.exact = flags.exact and descriptorBooleanFlag(desc, "exact");
+            flags.integer = flags.integer and descriptorBooleanFlag(desc, "integer");
+            flags.mutable = flags.mutable and descriptorBooleanFlag(desc, "mutable");
+        }
+
+        return flags;
+    }
+
+    fn descriptorBooleanFlag(desc: *const value_mod.HashTable, key: []const u8) bool {
+        const val = desc.get(key) orelse return false;
+        return switch (val) {
+            .boolean => |b| b,
+            else => false,
+        };
+    }
+
+    /// Return the canonical type value for an anonymous union member set.
+    /// Member order does not matter; duplicates are removed before interning.
+    pub fn getOrCreateAnonymousUnionTypeValue(
+        self: *Context,
+        members: []const *const value_mod.TypeValue,
+    ) !*value_mod.TypeValue {
+        std.debug.assert(members.len != 0);
+
+        self.acquireSharedWrite();
+        defer self.releaseSharedWrite();
+
+        const alloc = self.quotationAllocator();
+        var sorted_members = try alloc.alloc(*const value_mod.TypeValue, members.len);
+        @memcpy(sorted_members, members);
+        std.sort.pdq(*const value_mod.TypeValue, sorted_members, {}, lessThanTypeValuePtr);
+
+        var unique_len: usize = 0;
+        for (sorted_members) |member| {
+            if (unique_len == 0 or sorted_members[unique_len - 1] != member) {
+                sorted_members[unique_len] = member;
+                unique_len += 1;
+            }
+        }
+        sorted_members = sorted_members[0..unique_len];
+
+        if (sorted_members.len == 1) {
+            return @constCast(sorted_members[0]);
+        }
+
+        if (self.lookupAnonymousUnionTypeValueLocked(sorted_members)) |tv| return tv;
+
+        const display_members = try alloc.alloc(*const value_mod.TypeValue, sorted_members.len);
+        @memcpy(display_members, sorted_members);
+        std.sort.pdq(*const value_mod.TypeValue, display_members, {}, lessThanTypeValueName);
+
+        var name_len: usize = 0;
+        for (display_members, 0..) |member, i| {
+            name_len += member.name.len;
+            if (i + 1 < display_members.len) name_len += 1;
+        }
+        const union_name = try alloc.alloc(u8, name_len);
+        var cursor: usize = 0;
+        for (display_members, 0..) |member, i| {
+            @memcpy(union_name[cursor .. cursor + member.name.len], member.name);
+            cursor += member.name.len;
+            if (i + 1 < display_members.len) {
+                union_name[cursor] = '|';
+                cursor += 1;
+            }
+        }
+
+        const desc_map = try value_mod.createTypeDescriptor(
+            alloc,
+            "union-type:",
+            inferUnionDescriptorFlags(sorted_members),
+        );
+        const tv = try alloc.create(value_mod.TypeValue);
+        tv.* = .{
+            .name = union_name,
+            .descriptor = @ptrCast(desc_map),
+            .member_types = sorted_members,
+        };
+
+        try self.anonymous_union_type_values.put(
+            self.allocator,
+            .{ .members = sorted_members },
+            tv,
+        );
+        return tv;
     }
 
     // =========================================================================
@@ -1567,16 +2237,16 @@ pub const Context = struct {
     }
 
     /// Register enum variants into the topmost type registry frame.
-    pub fn registerEnumVariants(self: *Context, name: []const u8, variants: []const *const value_mod.VirtualType) !void {
+    pub fn registerEnumVariants(self: *Context, enum_tv: *const value_mod.TypeValue, variants: []const *const value_mod.VirtualType) !void {
         self.acquireSharedWrite();
         defer self.releaseSharedWrite();
-        return self.registerEnumVariantsLocked(name, variants);
+        return self.registerEnumVariantsLocked(enum_tv, variants);
     }
 
-    fn registerEnumVariantsLocked(self: *Context, name: []const u8, variants: []const *const value_mod.VirtualType) !void {
+    fn registerEnumVariantsLocked(self: *Context, enum_tv: *const value_mod.TypeValue, variants: []const *const value_mod.VirtualType) !void {
         if (self.type_registry_frames.items.len == 0) return error.OutOfMemory;
         const top = self.type_registry_frames.items.len - 1;
-        try self.type_registry_frames.items[top].enum_registry.put(self.allocator, name, variants);
+        try self.type_registry_frames.items[top].enum_registry.put(self.allocator, enum_tv, variants);
     }
 
     // =========================================================================
@@ -1652,68 +2322,107 @@ pub const Context = struct {
         return self.dispatch.entries.get(key);
     }
 
-    /// Collect all dispatch key-entry pairs for a given word name, including
+    /// Collect all dispatch key-entry pairs for a given dispatch ID, including
     /// entries from all frames, the base table, and parent contexts.
-    pub fn dispatchEntriesForWord(self: *const Context, word_name: []const u8, alloc: Allocator) ![]DispatchTable.KeyEntryPair {
+    pub fn dispatchEntriesForId(self: *const Context, dispatch_id: u32, alloc: Allocator) ![]DispatchTable.KeyEntryPair {
         self.acquireSharedRead();
         defer self.releaseSharedRead();
-        return self.dispatchEntriesForWordLocked(word_name, alloc);
+        return self.dispatchEntriesForIdLocked(dispatch_id, alloc);
     }
 
-    fn dispatchEntriesForWordLocked(self: *const Context, word_name: []const u8, alloc: Allocator) ![]DispatchTable.KeyEntryPair {
+    /// Convenience wrapper: resolve word name to dispatch ID, then collect entries.
+    pub fn dispatchEntriesForWord(self: *const Context, word_name: []const u8, alloc: Allocator) ![]DispatchTable.KeyEntryPair {
+        const did = self.resolveDispatchId(word_name) orelse return &.{};
+        return self.dispatchEntriesForId(did, alloc);
+    }
+
+    fn dispatchEntriesForIdLocked(self: *const Context, dispatch_id: u32, alloc: Allocator) ![]DispatchTable.KeyEntryPair {
         var results: std.ArrayListUnmanaged(DispatchTable.KeyEntryPair) = .{};
         // Walk dispatch frames top-to-bottom
         var i = self.dispatch_frames.items.len;
         while (i > 0) {
             i -= 1;
-            try dispatch_mod.collectEntriesForWord(&self.dispatch_frames.items[i].entries, word_name, &results, alloc);
+            try dispatch_mod.collectEntriesForDispatchId(&self.dispatch_frames.items[i].entries, dispatch_id, &results, alloc);
         }
         // Base dispatch table
-        try dispatch_mod.collectEntriesForWord(&self.dispatch.entries, word_name, &results, alloc);
+        try dispatch_mod.collectEntriesForDispatchId(&self.dispatch.entries, dispatch_id, &results, alloc);
 
         var ancestor = self.parent_context;
         while (ancestor) |ctx| {
             var j = ctx.dispatch_frames.items.len;
             while (j > 0) {
                 j -= 1;
-                try dispatch_mod.collectEntriesForWord(&ctx.dispatch_frames.items[j].entries, word_name, &results, alloc);
+                try dispatch_mod.collectEntriesForDispatchId(&ctx.dispatch_frames.items[j].entries, dispatch_id, &results, alloc);
             }
-            try dispatch_mod.collectEntriesForWord(&ctx.dispatch.entries, word_name, &results, alloc);
+            try dispatch_mod.collectEntriesForDispatchId(&ctx.dispatch.entries, dispatch_id, &results, alloc);
             ancestor = ctx.parent_context;
         }
-        return results.toOwnedSlice(alloc);
+        const slice = try results.toOwnedSlice(alloc);
+
+        // Word-definition hooks reach this on a task's stack reserve. std.mem.sort keeps a
+        // 512-element buffer on the stack, about 60 KiB for this type, which overflows there.
+        std.sort.insertion(DispatchTable.KeyEntryPair, slice, self, struct {
+            fn lessThan(ctx: *const Context, a: DispatchTable.KeyEntryPair, b: DispatchTable.KeyEntryPair) bool {
+                const a_name = ctx.lookupTypeNameByDescriptorLocked(a.key.type_a) orelse "";
+                const b_name = ctx.lookupTypeNameByDescriptorLocked(b.key.type_a) orelse "";
+                const cmp_a = std.mem.order(u8, a_name, b_name);
+                if (cmp_a != .eq) return cmp_a == .lt;
+                const a_b_name = ctx.lookupTypeNameByDescriptorLocked(a.key.type_b) orelse "";
+                const b_b_name = ctx.lookupTypeNameByDescriptorLocked(b.key.type_b) orelse "";
+                return std.mem.order(u8, a_b_name, b_b_name) == .lt;
+            }
+        }.lessThan);
+        return slice;
     }
 
-    /// Collect all dispatch keys for a given word name, including
+    /// Collect all dispatch keys for a given dispatch ID, including
     /// entries from all frames, the base table, and parent contexts.
-    pub fn dispatchKeysForWord(self: *const Context, word_name: []const u8, alloc: Allocator) ![]DispatchKey {
+    pub fn dispatchKeysForId(self: *const Context, dispatch_id: u32, alloc: Allocator) ![]DispatchKey {
         self.acquireSharedRead();
         defer self.releaseSharedRead();
-        return self.dispatchKeysForWordLocked(word_name, alloc);
+        return self.dispatchKeysForIdLocked(dispatch_id, alloc);
     }
 
-    fn dispatchKeysForWordLocked(self: *const Context, word_name: []const u8, alloc: Allocator) ![]DispatchKey {
+    /// Convenience wrapper: resolve word name to dispatch ID, then collect keys.
+    pub fn dispatchKeysForWord(self: *const Context, word_name: []const u8, alloc: Allocator) ![]DispatchKey {
+        const did = self.resolveDispatchId(word_name) orelse return &.{};
+        return self.dispatchKeysForId(did, alloc);
+    }
+
+    fn dispatchKeysForIdLocked(self: *const Context, dispatch_id: u32, alloc: Allocator) ![]DispatchKey {
         var results: std.ArrayListUnmanaged(DispatchKey) = .{};
         // Walk dispatch frames top-to-bottom
         var i = self.dispatch_frames.items.len;
         while (i > 0) {
             i -= 1;
-            try dispatch_mod.collectKeysForWord(&self.dispatch_frames.items[i].entries, word_name, &results, alloc);
+            try dispatch_mod.collectKeysForDispatchId(&self.dispatch_frames.items[i].entries, dispatch_id, &results, alloc);
         }
         // Base dispatch table
-        try dispatch_mod.collectKeysForWord(&self.dispatch.entries, word_name, &results, alloc);
+        try dispatch_mod.collectKeysForDispatchId(&self.dispatch.entries, dispatch_id, &results, alloc);
 
         var ancestor = self.parent_context;
         while (ancestor) |ctx| {
             var j = ctx.dispatch_frames.items.len;
             while (j > 0) {
                 j -= 1;
-                try dispatch_mod.collectKeysForWord(&ctx.dispatch_frames.items[j].entries, word_name, &results, alloc);
+                try dispatch_mod.collectKeysForDispatchId(&ctx.dispatch_frames.items[j].entries, dispatch_id, &results, alloc);
             }
-            try dispatch_mod.collectKeysForWord(&ctx.dispatch.entries, word_name, &results, alloc);
+            try dispatch_mod.collectKeysForDispatchId(&ctx.dispatch.entries, dispatch_id, &results, alloc);
             ancestor = ctx.parent_context;
         }
-        return results.toOwnedSlice(alloc);
+        const slice = try results.toOwnedSlice(alloc);
+        std.mem.sort(DispatchKey, slice, self, struct {
+            fn lessThan(ctx: *const Context, a: DispatchKey, b: DispatchKey) bool {
+                const a_name = ctx.lookupTypeNameByDescriptorLocked(a.type_a) orelse "";
+                const b_name = ctx.lookupTypeNameByDescriptorLocked(b.type_a) orelse "";
+                const cmp_a = std.mem.order(u8, a_name, b_name);
+                if (cmp_a != .eq) return cmp_a == .lt;
+                const a_b_name = ctx.lookupTypeNameByDescriptorLocked(a.type_b) orelse "";
+                const b_b_name = ctx.lookupTypeNameByDescriptorLocked(b.type_b) orelse "";
+                return std.mem.order(u8, a_b_name, b_b_name) == .lt;
+            }
+        }.lessThan);
+        return slice;
     }
 
     /// Check if a name is a qualified name (contains a dot).
@@ -1739,6 +2448,10 @@ pub const Context = struct {
 
             switch (module_word.action) {
                 .native => |func| try func(self),
+                .host_callback => |host| {
+                    const rc = host.callback(host.handle, host.user_data);
+                    if (rc != 0) return error.HostCallbackFailed;
+                },
                 .compound => |instrs| try self.executeInstructions(instrs, null),
             }
         } else {
@@ -1794,7 +2507,7 @@ pub const Context = struct {
                     } else false;
 
                     if (has_generic) {
-                        if (try dispatch_helpers.tryDispatchGeneric(self, word_name)) return;
+                        if (try dispatch_helpers.tryDispatchGenericById(self, mod_word.dispatch_id, null)) return;
 
                         if (instrs.len == 0) {
                             self.pending_error_message = "no method found for given argument types";
@@ -1805,6 +2518,10 @@ pub const Context = struct {
                     try self.executeInstructions(instrs, null);
                 },
                 .native => |func| try func(self),
+                .host_callback => |host| {
+                    const rc = host.callback(host.handle, host.user_data);
+                    if (rc != 0) return error.HostCallbackFailed;
+                },
             }
         } else {
             if (self.trace.trace_resolve and trace_mod.matchesPattern(name, self.trace.trace_resolve_pattern)) {
@@ -2110,10 +2827,9 @@ pub const Context = struct {
     }
 
     fn adjustShadowForTransparent(shadow: *std.ArrayListUnmanaged(SlotType), allocator: Allocator, effect: StackEffect, quot_delta: i64) void {
-        const StackEffectMod = @import("stack_effect.zig");
         const concrete_inputs = effect.concreteInputCount();
         const concrete_outputs = effect.concreteOutputCount();
-        const pass_throughs = StackEffectMod.passThroughParams(effect);
+        const pass_throughs = stack_effect_mod.passThroughParams(effect);
 
         if (pass_throughs.len == 0) {
             const total_delta = -@as(i64, @intCast(concrete_inputs)) + @as(i64, @intCast(concrete_outputs)) + quot_delta;
@@ -2291,7 +3007,7 @@ pub const Context = struct {
                 self.error_details.append(self.allocator, .{
                     .error_type = "stack-effect-mismatch",
                     .message = msg_copy,
-                    .source = self.current_source,
+                    .source = self.ownedCurrentSource(),
                     .line = 0,
                     .word_name = param_name,
                 }) catch {};
@@ -2330,7 +3046,7 @@ pub const Context = struct {
                 self.error_details.append(self.allocator, .{
                     .error_type = "stack-effect-mismatch",
                     .message = msg_copy,
-                    .source = self.current_source,
+                    .source = self.ownedCurrentSource(),
                     .line = 0,
                     .word_name = param_name,
                 }) catch {};
@@ -2353,7 +3069,7 @@ pub const Context = struct {
                 self.error_details.append(self.allocator, .{
                     .error_type = "stack-effect-mismatch",
                     .message = msg_copy,
-                    .source = self.current_source,
+                    .source = self.ownedCurrentSource(),
                     .line = 0,
                     .word_name = param_name,
                 }) catch {};
@@ -2465,39 +3181,19 @@ pub const Context = struct {
             defer concrete_index += 1;
 
             const expected_tv = param.type_annotation orelse continue;
+            if (self.any_type_sentinel) |any_tv| {
+                if (expected_tv == any_tv) continue;
+            }
 
             const offset_from_top = concrete_params - 1 - concrete_index;
             const stack_index = self.stack.depth() - 1 - offset_from_top;
             const val = self.stack.items.items[stack_index];
 
-            const val_tv: ?*const value_mod.TypeValue = blk: {
-                if (val == .tagged) break :blk val.tagged.tag.type_val;
-                if (val == .struct_instance) break :blk val.struct_instance.struct_type.type_val;
-                if (val == .resource) break :blk self.lookupResourceTypeValue(val.resource.type_name);
-                break :blk self.lookupBuiltinTypeValue(dispatch_mod.dispatchTypeName(val));
-            };
-
-            // Skip check if type values aren't registered yet, e.g., bootstrapping phase
-            if (val_tv == null) continue;
-
-            // Regular types: direct pointer match
-            if (val_tv.? == expected_tv) continue;
-
-            // Tagged values: check parent_type for parameterized types and base_type for enum variant matching
-            //
-            // TODO(ripta): This is a tad ad-hoc, but it allows us to support common patterns like `list of int` parameters,
-            //              and enum variants without requiring explicit type annotations on the tagged value itself.
-            if (val == .tagged) {
-                if (val.tagged.tag.parent_type) |pt| {
-                    if (pt == expected_tv) continue;
-                }
-                if (val.tagged.tag.base_type) |bt| {
-                    if (bt == expected_tv) continue;
-                }
-            }
+            const val_tv = helpers.resolveValueTypeValue(self, val) orelse continue;
+            if (helpers.valueMatchesType(self, val, expected_tv)) continue;
 
             // Type mismatch
-            const actual_name = if (val_tv) |vt| vt.name else "unknown";
+            const actual_name = val_tv.name;
             const msg = std.fmt.allocPrint(self.arena.allocator(), "type mismatch for parameter '{s}': expected {s}, got {s}", .{ param.name, expected_tv.name, actual_name }) catch "type mismatch";
 
             const is_warning = if (self.getPragma("type-check")) |pv2| switch (pv2) {
@@ -2525,7 +3221,9 @@ pub const Context = struct {
         // instead of the generic "user-thrown" Zig error name.
         const error_type: []const u8 = blk: {
             if (err == error.UserThrown) {
-                if (self.thrown_error) |thrown| break :blk thrown.error_type;
+                if (self.thrown_error) |thrown| {
+                    break :blk self.arena.allocator().dupe(u8, thrown.error_type) catch thrown.error_type;
+                }
             }
             var kebab_buf: [128]u8 = undefined;
             const kebab_name = pascalToKebabRuntime(@errorName(err), &kebab_buf);
@@ -2534,7 +3232,9 @@ pub const Context = struct {
 
         const thrown_msg: ?[]const u8 = blk: {
             if (err == error.UserThrown) {
-                if (self.thrown_error) |thrown| break :blk thrown.message;
+                if (self.thrown_error) |thrown| {
+                    break :blk self.arena.allocator().dupe(u8, thrown.message) catch thrown.message;
+                }
             }
             break :blk null;
         };
@@ -2575,7 +3275,7 @@ pub const Context = struct {
             self.error_details.append(self.allocator, .{
                 .error_type = error_type,
                 .message = message,
-                .source = self.current_source,
+                .source = self.ownedCurrentSource(),
                 .line = frame.line,
                 .word_name = frame.word_name,
                 .stack_effect_str = se_str,
@@ -2621,7 +3321,7 @@ pub const Context = struct {
         self.error_details.append(self.allocator, .{
             .error_type = "stack-effect-mismatch",
             .message = msg_copy,
-            .source = self.current_source,
+            .source = self.ownedCurrentSource(),
             .line = line,
             .word_name = word_name,
         }) catch {};
@@ -2902,10 +3602,12 @@ pub const Context = struct {
                                     self.pushCallFrame(name, instr.line, instr.column);
                                     return self.wordErrorCleanup(name, err);
                                 };
-                                self.validateTypeAnnotations(&effect) catch |err| {
-                                    self.pushCallFrame(name, instr.line, instr.column);
-                                    return self.wordErrorCleanup(name, err);
-                                };
+                                if (!shouldSkipTypeAnnotationValidation(word)) {
+                                    self.validateTypeAnnotations(&effect) catch |err| {
+                                        self.pushCallFrame(name, instr.line, instr.column);
+                                        return self.wordErrorCleanup(name, err);
+                                    };
+                                }
                             }
                             const jit_result = ir_codegen.executeCompiled(self, wid);
                             if (self.trace.trace_jit) {
@@ -2936,8 +3638,10 @@ pub const Context = struct {
                         if (word.stack_effect) |effect| {
                             self.validateParameterEffects(&effect) catch |err|
                                 return self.wordErrorCleanup(name, err);
-                            self.validateTypeAnnotations(&effect) catch |err|
-                                return self.wordErrorCleanup(name, err);
+                            if (!shouldSkipTypeAnnotationValidation(word)) {
+                                self.validateTypeAnnotations(&effect) catch |err|
+                                    return self.wordErrorCleanup(name, err);
+                            }
                         }
 
                         if (word.action == .compound) {
@@ -2950,7 +3654,7 @@ pub const Context = struct {
 
                             if (has_generic) {
                                 const pic_entry = if (pic_table) |pt| pt.get(idx) else null;
-                                const dispatched = dispatch_helpers.tryDispatchGenericWithPic(self, name, pic_entry) catch |err|
+                                const dispatched = dispatch_helpers.tryDispatchGenericById(self, word.dispatch_id, pic_entry) catch |err|
                                     return self.wordErrorCleanup(name, err);
 
                                 if (dispatched) {
@@ -3000,6 +3704,20 @@ pub const Context = struct {
                                         return self.wordErrorCleanup(name, err);
                                     }
                                 },
+                                .host_callback => |host| {
+                                    self.tail_call_instructions = null;
+                                    self.current_pic_entry = if (pic_table) |pt| pt.get(idx) else null;
+                                    defer self.current_pic_entry = null;
+                                    const result: anyerror!void = blk: {
+                                        const rc = host.callback(host.handle, host.user_data);
+                                        if (rc != 0) break :blk error.HostCallbackFailed;
+                                    };
+                                    if (result) |_| {
+                                        try self.wordSuccessCleanup(name, word.stack_effect);
+                                    } else |err| {
+                                        return self.wordErrorCleanup(name, err);
+                                    }
+                                },
                             }
                         } else {
                             if (self.stack_limit != 0) {
@@ -3026,7 +3744,7 @@ pub const Context = struct {
 
                             const callee_pic = if (word.action == .compound) self.getOrAllocPicTable(word.action.compound) else null;
 
-                            if (word.action == .native) {
+                            if (word.isNativeLike()) {
                                 self.current_pic_entry = if (pic_table) |pt| pt.get(idx) else null;
                             }
                             defer self.current_pic_entry = null;
@@ -3040,10 +3758,20 @@ pub const Context = struct {
                                             break :blk self.executeQuotationWithPic(.{ .instructions = instrs }, callee_pic);
                                         },
                                         .native => |func| break :blk func(self),
+                                        .host_callback => |host| break :blk host_result: {
+                                            const rc = host.callback(host.handle, host.user_data);
+                                            if (rc != 0) break :host_result error.HostCallbackFailed;
+                                            break :host_result;
+                                        },
                                     }
                                 } else {
                                     break :blk switch (word.action) {
                                         .native => |func| func(self),
+                                        .host_callback => |host| host_result: {
+                                            const rc = host.callback(host.handle, host.user_data);
+                                            if (rc != 0) break :host_result error.HostCallbackFailed;
+                                            break :host_result;
+                                        },
                                         .compound => |instrs| self.executeQuotationWithPic(.{ .instructions = instrs }, callee_pic),
                                     };
                                 }
@@ -3117,7 +3845,7 @@ pub const Context = struct {
         self.error_details.append(self.allocator, .{
             .error_type = "stack-effect-mismatch",
             .message = msg_copy,
-            .source = self.current_source,
+            .source = self.ownedCurrentSource(),
             .line = line,
             .word_name = "<quotation>",
         }) catch {};
@@ -3149,6 +3877,7 @@ fn resolveWordForDispatch(name: []const u8, user_data: *anyopaque) ?ir_codegen.R
                 .native_fn_ptr = @intFromPtr(func),
             };
         },
+        .host_callback => return null,
     }
 
     const effect = callee.stack_effect orelse return null;
@@ -3513,30 +4242,123 @@ test "type registry frame shadowing" {
     try std.testing.expectEqual(@as(i64, 1), found2.get("marker").?.fixnum);
 }
 
+test "parameterized type descriptor interning reuses descriptor for same key" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const array_tv = ctx.lookupBuiltinTypeValue("array").?;
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    const string_tv = ctx.lookupBuiltinTypeValue("string").?;
+
+    const desc1 = try ctx.getOrCreateParameterizedTypeDescriptor(array_tv, fixnum_tv);
+    const desc2 = try ctx.getOrCreateParameterizedTypeDescriptor(array_tv, fixnum_tv);
+    try std.testing.expect(desc1 == desc2);
+
+    const desc3 = try ctx.getOrCreateParameterizedTypeDescriptor(array_tv, string_tv);
+    try std.testing.expect(desc1 != desc3);
+}
+
+test "struct descriptor interning reuses descriptor for same shape" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const fields_xy = [_][]const u8{ "x", "y" };
+    const fields_yx = [_][]const u8{ "y", "x" };
+    const no_field_types = [_]?*const value_mod.TypeValue{};
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    const string_tv = ctx.lookupBuiltinTypeValue("string").?;
+    const typed_fixnum_fixnum = [_]?*const value_mod.TypeValue{ fixnum_tv, fixnum_tv };
+    const typed_fixnum_string = [_]?*const value_mod.TypeValue{ fixnum_tv, string_tv };
+
+    const desc1 = try ctx.getOrCreateStructDescriptor(&fields_xy, &no_field_types, false);
+    const desc2 = try ctx.getOrCreateStructDescriptor(&fields_xy, &no_field_types, false);
+    try std.testing.expect(desc1 == desc2);
+
+    const desc3 = try ctx.getOrCreateStructDescriptor(&fields_yx, &no_field_types, false);
+    try std.testing.expect(desc1 != desc3);
+
+    const desc4 = try ctx.getOrCreateStructDescriptor(&fields_xy, &no_field_types, true);
+    try std.testing.expect(desc1 != desc4);
+
+    const desc5 = try ctx.getOrCreateStructDescriptor(&fields_xy, &typed_fixnum_fixnum, false);
+    const desc6 = try ctx.getOrCreateStructDescriptor(&fields_xy, &typed_fixnum_fixnum, false);
+    try std.testing.expect(desc5 == desc6);
+    try std.testing.expect(desc1 != desc5);
+
+    const desc7 = try ctx.getOrCreateStructDescriptor(&fields_xy, &typed_fixnum_string, false);
+    try std.testing.expect(desc5 != desc7);
+}
+
+test "anonymous union interning reuses type value for same member set" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    const string_tv = ctx.lookupBuiltinTypeValue("string").?;
+    const bignum_tv = ctx.lookupBuiltinTypeValue("bignum").?;
+
+    const union1 = try ctx.getOrCreateAnonymousUnionTypeValue(&.{ fixnum_tv, string_tv, bignum_tv });
+    const union2 = try ctx.getOrCreateAnonymousUnionTypeValue(&.{ string_tv, bignum_tv, fixnum_tv });
+    const union3 = try ctx.getOrCreateAnonymousUnionTypeValue(&.{ string_tv, fixnum_tv, string_tv, bignum_tv });
+
+    try std.testing.expect(union1 == union2);
+    try std.testing.expect(union1 == union3);
+    try std.testing.expectEqualStrings("bignum|fixnum|string", union1.name);
+    try std.testing.expect(union1.member_types != null);
+    try std.testing.expectEqual(@as(usize, 3), union1.member_types.?.len);
+}
+
+test "anonymous union descriptor flags are inferred by intersection" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    const bignum_tv = ctx.lookupBuiltinTypeValue("bignum").?;
+    const float_tv = ctx.lookupBuiltinTypeValue("float").?;
+    const string_tv = ctx.lookupBuiltinTypeValue("string").?;
+
+    const numeric_union = try ctx.getOrCreateAnonymousUnionTypeValue(&.{ fixnum_tv, bignum_tv, float_tv });
+    const mixed_union = try ctx.getOrCreateAnonymousUnionTypeValue(&.{ fixnum_tv, string_tv });
+
+    const numeric_desc = numeric_union.descriptor.?;
+    try std.testing.expect(Context.descriptorBooleanFlag(numeric_desc, "numeric"));
+    try std.testing.expect(!Context.descriptorBooleanFlag(numeric_desc, "exact"));
+    try std.testing.expect(!Context.descriptorBooleanFlag(numeric_desc, "integer"));
+
+    const mixed_desc = mixed_union.descriptor.?;
+    try std.testing.expect(!Context.descriptorBooleanFlag(mixed_desc, "numeric"));
+    try std.testing.expect(!Context.descriptorBooleanFlag(mixed_desc, "exact"));
+    try std.testing.expect(!Context.descriptorBooleanFlag(mixed_desc, "integer"));
+}
+
 test "enum registry frame push/pop" {
     var ctx = Context.init(std.testing.allocator);
     defer ctx.deinit();
 
     const alloc = ctx.arena.allocator();
+    const color_tv = try alloc.create(value_mod.TypeValue);
+    color_tv.* = .{ .name = "color:", .descriptor = null };
     const vt = try alloc.create(value_mod.VirtualType);
     vt.* = .{ .name = "red", .inner_type = "symbol" };
     const variants: []const *const value_mod.VirtualType = &.{vt};
-    try ctx.registerEnumVariants("color", variants);
+    try ctx.registerEnumVariants(color_tv, variants);
 
-    try std.testing.expect(ctx.lookupEnumVariants("color") != null);
+    try std.testing.expect(ctx.lookupEnumVariants(color_tv) != null);
 
     try ctx.pushTypeRegistryFrame();
+    const size_tv = try alloc.create(value_mod.TypeValue);
+    size_tv.* = .{ .name = "size:", .descriptor = null };
     const vt2 = try alloc.create(value_mod.VirtualType);
     vt2.* = .{ .name = "small", .inner_type = "symbol" };
     const variants2: []const *const value_mod.VirtualType = &.{vt2};
-    try ctx.registerEnumVariants("size", variants2);
+    try ctx.registerEnumVariants(size_tv, variants2);
 
-    try std.testing.expect(ctx.lookupEnumVariants("size") != null);
-    try std.testing.expect(ctx.lookupEnumVariants("color") != null);
+    try std.testing.expect(ctx.lookupEnumVariants(size_tv) != null);
+    try std.testing.expect(ctx.lookupEnumVariants(color_tv) != null);
 
     ctx.popTypeRegistryFrame();
-    try std.testing.expect(ctx.lookupEnumVariants("size") == null);
-    try std.testing.expect(ctx.lookupEnumVariants("color") != null);
+    try std.testing.expect(ctx.lookupEnumVariants(size_tv) == null);
+    try std.testing.expect(ctx.lookupEnumVariants(color_tv) != null);
 }
 
 // =============================================================================
@@ -3547,45 +4369,87 @@ test "dispatch frame push/pop with lookup visibility" {
     var ctx = Context.init(std.testing.allocator);
     defer ctx.deinit();
 
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    const string_tv = ctx.lookupBuiltinTypeValue("string").?;
+    const did: u32 = 1000;
+
     const body = &[_]Instruction{.{ .op = .{ .push_literal = .{ .fixnum = 42 } }, .line = 0 }};
 
     // Register in base dispatch table
     try ctx.dispatch.register(
-        .{ .word_name = "show", .type_a = "fixnum", .type_b = dispatch_mod.unary_sentinel },
+        .{ .dispatch_id = did, .type_a = fixnum_tv.descriptor.?, .type_b = ctx.getDispatchUnarySentinel().descriptor.? },
         .{ .body = .{ .quotation = body } },
         false,
     );
 
-    try std.testing.expect(ctx.lookupUnaryDispatch("show", "fixnum") != null);
+    try std.testing.expect(ctx.lookupUnaryDispatch(did, fixnum_tv.descriptor.?) != null);
 
     // Push a frame and register a new entry
     try ctx.pushDispatchFrame();
     const body2 = &[_]Instruction{.{ .op = .{ .push_literal = .{ .fixnum = 99 } }, .line = 0 }};
     try ctx.registerDispatch(
-        .{ .word_name = "show", .type_a = "string", .type_b = dispatch_mod.unary_sentinel },
+        .{ .dispatch_id = did, .type_a = string_tv.descriptor.?, .type_b = ctx.getDispatchUnarySentinel().descriptor.? },
         .{ .body = .{ .quotation = body2 } },
         false,
     );
 
-    try std.testing.expect(ctx.lookupUnaryDispatch("show", "string") != null);
-    try std.testing.expect(ctx.lookupUnaryDispatch("show", "fixnum") != null);
+    try std.testing.expect(ctx.lookupUnaryDispatch(did, string_tv.descriptor.?) != null);
+    try std.testing.expect(ctx.lookupUnaryDispatch(did, fixnum_tv.descriptor.?) != null);
 
     // Pop; string entry should vanish
     ctx.popDispatchFrame();
-    try std.testing.expect(ctx.lookupUnaryDispatch("show", "string") == null);
-    try std.testing.expect(ctx.lookupUnaryDispatch("show", "fixnum") != null);
+    try std.testing.expect(ctx.lookupUnaryDispatch(did, string_tv.descriptor.?) == null);
+    try std.testing.expect(ctx.lookupUnaryDispatch(did, fixnum_tv.descriptor.?) != null);
+}
+
+// Word-definition hooks list a word's methods on whatever stack is running, including a task's
+// 64 KiB reserve. A sort that keeps a large buffer on the stack overflows there.
+test "listing a word's dispatch entries fits in a small stack" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    const string_tv = ctx.lookupBuiltinTypeValue("string").?;
+    const unary = ctx.getDispatchUnarySentinel().descriptor.?;
+    const did: u32 = 1002;
+    const body = &[_]Instruction{.{ .op = .{ .push_literal = .{ .fixnum = 1 } }, .line = 0 }};
+
+    try ctx.dispatch.register(.{ .dispatch_id = did, .type_a = string_tv.descriptor.?, .type_b = unary }, .{ .body = .{ .quotation = body } }, false);
+    try ctx.dispatch.register(.{ .dispatch_id = did, .type_a = fixnum_tv.descriptor.?, .type_b = unary }, .{ .body = .{ .quotation = body } }, false);
+
+    const Listing = struct {
+        fn run(c: *const Context, id: u32, out: *?anyerror![]DispatchTable.KeyEntryPair) void {
+            out.* = c.dispatchEntriesForId(id, std.testing.allocator);
+        }
+    };
+
+    var result: ?anyerror![]DispatchTable.KeyEntryPair = null;
+    const thread = try std.Thread.spawn(.{ .stack_size = 48 * 1024 }, Listing.run, .{ &ctx, did, &result });
+    thread.join();
+
+    const pairs = try result.?;
+    defer std.testing.allocator.free(pairs);
+
+    try std.testing.expectEqual(@as(usize, 2), pairs.len);
+    try std.testing.expectEqual(fixnum_tv.descriptor.?, pairs[0].key.type_a);
+    try std.testing.expectEqual(string_tv.descriptor.?, pairs[1].key.type_a);
 }
 
 test "dispatch frame shadowing" {
     var ctx = Context.init(std.testing.allocator);
     defer ctx.deinit();
 
+    const duration_desc = try value_mod.createTypeDescriptor(std.testing.allocator, "test:", .{});
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, duration_desc);
+    const duration_tv = value_mod.TypeValue{ .name = "duration", .descriptor = @ptrCast(duration_desc) };
+    const did: u32 = 1001;
+
     const body1 = &[_]Instruction{.{ .op = .{ .push_literal = .{ .fixnum = 1 } }, .line = 0 }};
     const body2 = &[_]Instruction{.{ .op = .{ .push_literal = .{ .fixnum = 2 } }, .line = 0 }};
 
     // Register in base table
     try ctx.dispatch.register(
-        .{ .word_name = "+", .type_a = "duration", .type_b = "duration" },
+        .{ .dispatch_id = did, .type_a = duration_tv.descriptor.?, .type_b = duration_tv.descriptor.? },
         .{ .body = .{ .quotation = body1 } },
         false,
     );
@@ -3593,18 +4457,18 @@ test "dispatch frame shadowing" {
     // Push frame and shadow
     try ctx.pushDispatchFrame();
     try ctx.registerDispatch(
-        .{ .word_name = "+", .type_a = "duration", .type_b = "duration" },
+        .{ .dispatch_id = did, .type_a = duration_tv.descriptor.?, .type_b = duration_tv.descriptor.? },
         .{ .body = .{ .quotation = body2 } },
         false,
     );
 
     // Inner should win
-    const entry = ctx.lookupBinaryDispatch("+", "duration", "duration").?;
+    const entry = ctx.lookupBinaryDispatch(did, duration_tv.descriptor.?, duration_tv.descriptor.?).?;
     try std.testing.expectEqual(@as(i64, 2), entry.body.quotation[0].op.push_literal.fixnum);
 
     // Pop; outer visible again
     ctx.popDispatchFrame();
-    const entry2 = ctx.lookupBinaryDispatch("+", "duration", "duration").?;
+    const entry2 = ctx.lookupBinaryDispatch(did, duration_tv.descriptor.?, duration_tv.descriptor.?).?;
     try std.testing.expectEqual(@as(i64, 1), entry2.body.quotation[0].op.push_literal.fixnum);
 }
 
@@ -3622,15 +4486,69 @@ test "base behavior with no extra frames matches original" {
     var ctx = Context.init(std.testing.allocator);
     defer ctx.deinit();
 
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+
     // No extra frames pushed, so registerDispatch goes to base dispatch table
+    const did: u32 = 1002;
     const body = &[_]Instruction{.{ .op = .{ .push_literal = .{ .fixnum = 7 } }, .line = 0 }};
     try ctx.registerDispatch(
-        .{ .word_name = "test-op", .type_a = "fixnum", .type_b = dispatch_mod.unary_sentinel },
+        .{ .dispatch_id = did, .type_a = fixnum_tv.descriptor.?, .type_b = ctx.getDispatchUnarySentinel().descriptor.? },
         .{ .body = .{ .quotation = body } },
         false,
     );
 
     // Should be findable via both the new API and the raw dispatch table
-    try std.testing.expect(ctx.lookupUnaryDispatch("test-op", "fixnum") != null);
-    try std.testing.expect(ctx.dispatch.lookupUnary("test-op", "fixnum") != null);
+    try std.testing.expect(ctx.lookupUnaryDispatch(did, fixnum_tv.descriptor.?) != null);
+    try std.testing.expect(ctx.dispatch.lookupUnary(did, fixnum_tv.descriptor.?, ctx.getDispatchAnySentinel().descriptor.?, ctx.getDispatchUnarySentinel().descriptor.?) != null);
+}
+
+test "initBuiltinTypeValues populates all array slots" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    for (ctx.builtin_type_array) |slot| {
+        try std.testing.expect(slot != null);
+    }
+}
+
+test "initBuiltinTypeValues names match builtinTypeName" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const num_variants = comptime @typeInfo(value_mod.Value).@"union".fields.len;
+    inline for (0..num_variants) |i| {
+        const tag: std.meta.Tag(value_mod.Value) = @enumFromInt(i);
+        const expected = dispatch_mod.builtinTypeName(tag);
+        const tv = ctx.builtin_type_array[i].?;
+        try std.testing.expectEqualStrings(expected, tv.name);
+    }
+}
+
+test "lookupBuiltinTypeValueByTag returns same pointer as name lookup" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const num_variants = comptime @typeInfo(value_mod.Value).@"union".fields.len;
+    inline for (0..num_variants) |i| {
+        const tag: std.meta.Tag(value_mod.Value) = @enumFromInt(i);
+        const by_tag = ctx.lookupBuiltinTypeValueByTag(tag);
+        const by_name = ctx.lookupBuiltinTypeValue(dispatch_mod.builtinTypeName(tag));
+        try std.testing.expect(by_tag != null);
+        try std.testing.expect(by_name != null);
+        try std.testing.expect(by_tag.? == by_name.?);
+    }
+}
+
+test "initBuiltinTypeValues creates TypeValues with normalized descriptors" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const tv = ctx.lookupBuiltinTypeValue("fixnum");
+    try std.testing.expect(tv != null);
+    const desc = tv.?.descriptor orelse unreachable;
+    try std.testing.expectEqualStrings("builtin-type:", desc.get("type").?.symbol);
+    try std.testing.expect(desc.get("numeric").?.boolean);
+    try std.testing.expect(desc.get("exact").?.boolean);
+    try std.testing.expect(desc.get("integer").?.boolean);
+    try std.testing.expect(!desc.get("mutable").?.boolean);
 }

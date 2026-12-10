@@ -10,7 +10,6 @@ const RegistryEntry = @import("types.zig").RegistryEntry;
 const dispatch_helpers = @import("dispatch_helpers.zig");
 const dispatch_mod = @import("../dispatch.zig");
 const DispatchTable = dispatch_mod.DispatchTable;
-const unary_sentinel = dispatch_mod.unary_sentinel;
 const markers_mod = @import("markers.zig");
 
 const popFixnum = helpers.popFixnum;
@@ -507,7 +506,7 @@ const ByteType = enum { string, byte_array };
 fn extractBytes(comptime bt: ByteType, val: Value) []const u8 {
     return switch (bt) {
         .string => val.string,
-        .byte_array => val.byte_array.items,
+        .byte_array => val.byte_array.slice(),
     };
 }
 
@@ -548,77 +547,98 @@ fn byteTypeName(comptime bt: ByteType) []const u8 {
 // Registration of all native dispatch entries
 // =============================================================================
 
-pub fn registerNativeDispatch(dispatch: *DispatchTable) !void {
+pub fn registerNativeDispatch(dispatch: *DispatchTable, ctx: *Context) !void {
+    const unary = ctx.getDispatchUnarySentinel();
+
+    // Look up builtin TypeValue pointers
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    const bignum_tv = ctx.lookupBuiltinTypeValue("bignum").?;
+    const float_tv = ctx.lookupBuiltinTypeValue("float").?;
+    const string_tv = ctx.lookupBuiltinTypeValue("string").?;
+    const byte_array_tv = ctx.lookupBuiltinTypeValue("byte-array").?;
+
+    const num_tvs = [_]*const value_mod.TypeValue{ fixnum_tv, bignum_tv, float_tv };
+    const byte_tvs = [_]*const value_mod.TypeValue{ string_tv, byte_array_tv };
+
     // +, -, * : 9 entries each (3x3 numeric matrix)
     inline for ([_]struct { op: ArithOp, name: []const u8 }{
         .{ .op = .add, .name = "+" },
         .{ .op = .sub, .name = "-" },
         .{ .op = .mul, .name = "*" },
     }) |item| {
+        const did = ctx.resolveDispatchId(item.name).?;
         inline for (num_types) |ta| {
             inline for (num_types) |tb| {
-                try dispatch.registerNative(item.name, numTypeName(ta), numTypeName(tb), makeBinaryArithEntry(item.op, ta, tb));
+                try dispatch.registerNative(did, num_tvs[@intFromEnum(ta)].descriptor.?, num_tvs[@intFromEnum(tb)].descriptor.?, makeBinaryArithEntry(item.op, ta, tb));
             }
         }
     }
 
     // / : 9 entries
+    const div_did = ctx.resolveDispatchId("/").?;
     inline for (num_types) |ta| {
         inline for (num_types) |tb| {
-            try dispatch.registerNative("/", numTypeName(ta), numTypeName(tb), makeDivEntry(ta, tb));
+            try dispatch.registerNative(div_did, num_tvs[@intFromEnum(ta)].descriptor.?, num_tvs[@intFromEnum(tb)].descriptor.?, makeDivEntry(ta, tb));
         }
     }
 
     // % : 9 entries
+    const mod_did = ctx.resolveDispatchId("%").?;
     inline for (num_types) |ta| {
         inline for (num_types) |tb| {
-            try dispatch.registerNative("%", numTypeName(ta), numTypeName(tb), makeModEntry(ta, tb));
+            try dispatch.registerNative(mod_did, num_tvs[@intFromEnum(ta)].descriptor.?, num_tvs[@intFromEnum(tb)].descriptor.?, makeModEntry(ta, tb));
         }
     }
 
     // = : 6 cross-type entries only
+    const eq_did = ctx.resolveDispatchId("=").?;
     inline for (num_types) |ta| {
         inline for (num_types) |tb| {
             if (ta != tb) {
-                try dispatch.registerNative("=", numTypeName(ta), numTypeName(tb), makeEqCrossTypeEntry(ta, tb));
+                try dispatch.registerNative(eq_did, num_tvs[@intFromEnum(ta)], num_tvs[@intFromEnum(tb)], makeEqCrossTypeEntry(ta, tb));
             }
         }
     }
 
     // < : 9 entries
+    const lt_did = ctx.resolveDispatchId("<").?;
     inline for (num_types) |ta| {
         inline for (num_types) |tb| {
-            try dispatch.registerNative("<", numTypeName(ta), numTypeName(tb), makeLtEntry(ta, tb));
+            try dispatch.registerNative(lt_did, num_tvs[@intFromEnum(ta)], num_tvs[@intFromEnum(tb)], makeLtEntry(ta, tb));
         }
     }
 
     // > : 9 entries
+    const gt_did = ctx.resolveDispatchId(">").?;
     inline for (num_types) |ta| {
         inline for (num_types) |tb| {
-            try dispatch.registerNative(">", numTypeName(ta), numTypeName(tb), makeGtEntry(ta, tb));
+            try dispatch.registerNative(gt_did, num_tvs[@intFromEnum(ta)], num_tvs[@intFromEnum(tb)], makeGtEntry(ta, tb));
         }
     }
 
     // abs : 3 entries
-    try dispatch.registerNative("abs", "fixnum", unary_sentinel, nativeAbsFixnum);
-    try dispatch.registerNative("abs", "bignum", unary_sentinel, nativeAbsBignum);
-    try dispatch.registerNative("abs", "float", unary_sentinel, nativeAbsFloat);
+    const abs_did = ctx.resolveDispatchId("abs").?;
+    try dispatch.registerNative(abs_did, fixnum_tv, unary, nativeAbsFixnum);
+    try dispatch.registerNative(abs_did, bignum_tv, unary, nativeAbsBignum);
+    try dispatch.registerNative(abs_did, float_tv, unary, nativeAbsFloat);
 
     // >float : 4 entries
-    try dispatch.registerNative(">float", "fixnum", unary_sentinel, nativeToFloatFixnum);
-    try dispatch.registerNative(">float", "float", unary_sentinel, nativeToFloatPassthrough);
-    try dispatch.registerNative(">float", "bignum", unary_sentinel, nativeToFloatBignum);
-    try dispatch.registerNative(">float", "string", unary_sentinel, nativeToFloatString);
+    const to_float_did = ctx.resolveDispatchId(">float").?;
+    try dispatch.registerNative(to_float_did, fixnum_tv, unary, nativeToFloatFixnum);
+    try dispatch.registerNative(to_float_did, float_tv, unary, nativeToFloatPassthrough);
+    try dispatch.registerNative(to_float_did, bignum_tv, unary, nativeToFloatBignum);
+    try dispatch.registerNative(to_float_did, string_tv, unary, nativeToFloatString);
 
     // >integer : 2 entries
-    try dispatch.registerNative(">integer", "float", unary_sentinel, nativeToIntegerFloat);
-    try dispatch.registerNative(">integer", "fixnum", unary_sentinel, nativeToIntegerPassthrough);
+    const to_integer_did = ctx.resolveDispatchId(">integer").?;
+    try dispatch.registerNative(to_integer_did, float_tv, unary, nativeToIntegerFloat);
+    try dispatch.registerNative(to_integer_did, fixnum_tv, unary, nativeToIntegerPassthrough);
 
     // <, > for string/byte_array : 4 entries each (2x2 matrix)
     inline for (byte_types) |ta| {
         inline for (byte_types) |tb| {
-            try dispatch.registerNative("<", byteTypeName(ta), byteTypeName(tb), makeBytesLtEntry(ta, tb));
-            try dispatch.registerNative(">", byteTypeName(ta), byteTypeName(tb), makeBytesGtEntry(ta, tb));
+            try dispatch.registerNative(lt_did, byte_tvs[@intFromEnum(ta)], byte_tvs[@intFromEnum(tb)], makeBytesLtEntry(ta, tb));
+            try dispatch.registerNative(gt_did, byte_tvs[@intFromEnum(ta)], byte_tvs[@intFromEnum(tb)], makeBytesGtEntry(ta, tb));
         }
     }
 }
@@ -1075,7 +1095,7 @@ fn nativeCmp(ctx: *Context) anyerror!void {
                 .gt => @as(i64, 1),
                 .eq => @as(i64, 0),
             },
-            .byte_array => |bv| switch (std.mem.order(u8, av, bv.items)) {
+            .byte_array => |bv| switch (std.mem.order(u8, av, bv.slice())) {
                 .lt => @as(i64, -1),
                 .gt => @as(i64, 1),
                 .eq => @as(i64, 0),
@@ -1086,12 +1106,12 @@ fn nativeCmp(ctx: *Context) anyerror!void {
             },
         },
         .byte_array => |av| switch (b) {
-            .string => |bv| switch (std.mem.order(u8, av.items, bv)) {
+            .string => |bv| switch (std.mem.order(u8, av.slice(), bv)) {
                 .lt => @as(i64, -1),
                 .gt => @as(i64, 1),
                 .eq => @as(i64, 0),
             },
-            .byte_array => |bv| switch (std.mem.order(u8, av.items, bv.items)) {
+            .byte_array => |bv| switch (std.mem.order(u8, av.slice(), bv.slice())) {
                 .lt => @as(i64, -1),
                 .gt => @as(i64, 1),
                 .eq => @as(i64, 0),

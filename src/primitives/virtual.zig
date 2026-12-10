@@ -14,6 +14,7 @@ const Allocator = std.mem.Allocator;
 
 const helpers = @import("helpers.zig");
 const markers_mod = @import("markers.zig");
+const struct_field_spec = @import("struct_field_spec.zig");
 const dispatch_mod = @import("../dispatch.zig");
 
 const types_mod = @import("types.zig");
@@ -88,10 +89,35 @@ fn nativeDefineVirtual(ctx: *Context) anyerror!void {
             return error.TypeMismatch;
         },
     };
-    const desc_map = try alloc.create(MutableMap);
-    desc_map.* = MutableMap{};
+    const descriptor_flags = value_mod.DescriptorFlags{
+        .numeric = if (src_map.get("numeric")) |v| switch (v) {
+            .boolean => |b| b,
+            else => true,
+        } else false,
+        .exact = if (src_map.get("exact")) |v| switch (v) {
+            .boolean => |b| b,
+            else => true,
+        } else false,
+        .integer = if (src_map.get("integer")) |v| switch (v) {
+            .boolean => |b| b,
+            else => true,
+        } else false,
+        .mutable = if (src_map.get("mutable")) |v| switch (v) {
+            .boolean => |b| b,
+            else => true,
+        } else false,
+    };
+    const desc_map = try value_mod.createTypeDescriptor(alloc, "virtual:", descriptor_flags);
     var src_iter = src_map.iterator();
     while (src_iter.next()) |entry| {
+        if (std.mem.eql(u8, entry.key_ptr.*, "type") or
+            std.mem.eql(u8, entry.key_ptr.*, "numeric") or
+            std.mem.eql(u8, entry.key_ptr.*, "exact") or
+            std.mem.eql(u8, entry.key_ptr.*, "integer") or
+            std.mem.eql(u8, entry.key_ptr.*, "mutable"))
+        {
+            continue;
+        }
         try desc_map.put(alloc, entry.key_ptr.*, entry.value_ptr.*);
     }
     const inner_type_raw = desc_map.get("inner-type") orelse return error.MissingField;
@@ -128,7 +154,7 @@ fn nativeDefineVirtual(ctx: *Context) anyerror!void {
 
             // Create a TypeValue for type-of lookups
             const tv = try alloc.create(value_mod.TypeValue);
-            tv.* = .{ .name = name, .descriptor = null };
+            tv.* = .{ .name = name, .descriptor = @ptrCast(desc_map) };
             vtype.type_val = tv;
 
             // NAME: ( -- type ) - the virtual type itself pushing a TypeValue
@@ -171,10 +197,9 @@ fn nativeDefineVirtual(ctx: *Context) anyerror!void {
             try generated_words.append(alloc, .{ .string = unmake_name });
             try generated_words.append(alloc, .{ .string = pred_name });
             const gw_slice = try generated_words.toOwnedSlice(alloc);
-            try desc_map.put(alloc, "generated-words", .{ .array = gw_slice });
+            tv.generated_words = gw_slice;
             const frozen_desc: *value_mod.HashTable = @ptrCast(desc_map);
             try ctx.registerTypeDescriptor(name, frozen_desc);
-            vtype.type_val.?.descriptor = frozen_desc;
         },
         .mutable_map => |struct_desc| {
             const fields_val = struct_desc.get("fields") orelse return error.MissingField;
@@ -185,29 +210,23 @@ fn nativeDefineVirtual(ctx: *Context) anyerror!void {
                     return error.TypeMismatch;
                 },
             };
-
-            var fields_list = std.ArrayListUnmanaged([]const u8){};
-            for (fields_array) |f| {
-                const raw = switch (f) {
-                    .string => |s| s,
-                    .symbol => |s| s,
-                    else => {
-                        helpers.setErrorContext(ctx, "virtual{{ struct field name must be a string or symbol, got {s}", .{helpers.valueTypeName(f)});
-                        return error.TypeMismatch;
-                    },
-                };
-                const field_name = if (raw.len > 1 and raw[raw.len - 1] == ':')
-                    raw[0 .. raw.len - 1]
-                else
-                    raw;
-                try fields_list.append(alloc, field_name);
-            }
-            const fields_slice = try fields_list.toOwnedSlice(alloc);
+            const parsed_fields = try struct_field_spec.parse(alloc, ctx, fields_array, "virtual{");
+            const fields_slice = parsed_fields.names;
+            const field_types_slice = parsed_fields.types;
+            const inner_mutable = if (struct_desc.get("mutable")) |v| switch (v) {
+                .boolean => |b| b,
+                else => false,
+            } else false;
+            const frozen_inner_desc = try ctx.getOrCreateStructDescriptor(fields_slice, field_types_slice, inner_mutable);
+            const inner_type_values = try alloc.alloc(Value, 1);
+            inner_type_values[0] = .{ .hash = frozen_inner_desc };
+            try desc_map.put(alloc, "inner-type", .{ .array = inner_type_values });
 
             const anon_struct = try alloc.create(StructType);
             anon_struct.* = .{
                 .name = name,
                 .fields = fields_slice,
+                .field_types = field_types_slice,
             };
             ctx.struct_type_count += 1;
 
@@ -221,7 +240,7 @@ fn nativeDefineVirtual(ctx: *Context) anyerror!void {
 
             // Create a TypeValue for type-of lookups
             const tv = try alloc.create(value_mod.TypeValue);
-            tv.* = .{ .name = name, .descriptor = null };
+            tv.* = .{ .name = name, .descriptor = @ptrCast(desc_map) };
             vtype.type_val = tv;
 
             // NAME: ( -- type ) - the virtual type itself pushing a TypeValue
@@ -260,7 +279,7 @@ fn nativeDefineVirtual(ctx: *Context) anyerror!void {
             const hash_instrs = try alloc.alloc(Instruction, 2);
             hash_instrs[0] = .{ .op = .{ .push_literal = .{ .fixnum = @intCast(@intFromPtr(vtype)) } }, .line = 0 };
             hash_instrs[1] = .{ .op = .{ .call_word = "native.virtual-struct-to-hash" }, .line = 0 };
-            try registerHashDispatch(ctx, name, hash_instrs);
+            try registerHashDispatch(ctx, vtype.type_val.?, hash_instrs);
 
             const pred_name = try std.fmt.allocPrint(alloc, "{s}?", .{name});
             try definePredicate(ctx, pred_name, vtype, markers_slice);
@@ -273,10 +292,9 @@ fn nativeDefineVirtual(ctx: *Context) anyerror!void {
             try generated_words.append(alloc, .{ .string = to_hash_name });
             try generated_words.append(alloc, .{ .string = pred_name });
             const gw_slice = try generated_words.toOwnedSlice(alloc);
-            try desc_map.put(alloc, "generated-words", .{ .array = gw_slice });
+            tv.generated_words = gw_slice;
             const frozen_desc: *value_mod.HashTable = @ptrCast(desc_map);
             try ctx.registerTypeDescriptor(name, frozen_desc);
-            vtype.type_val.?.descriptor = frozen_desc;
         },
         else => {
             helpers.setErrorContext(ctx, "virtual{{ inner type must be a type value or struct descriptor, got {s}", .{helpers.valueTypeName(inner_type_val)});
@@ -360,7 +378,7 @@ fn vtypeProvenance(vtype: *const VirtualType, role: []const u8) WordProvenance {
     };
 }
 
-/// >NAME: ( value -- tagged ) - wrap a value as this virtual type
+/// >NAME: ( value -- tagged ) - wrap a value as this virtual type (generic, extensible via method{)
 pub fn defineWrap(ctx: *Context, name: []const u8, vtype: *const VirtualType, markers: []const *Marker) !void {
     const alloc = ctx.quotationAllocator();
 
@@ -368,14 +386,28 @@ pub fn defineWrap(ctx: *Context, name: []const u8, vtype: *const VirtualType, ma
     instrs[0] = .{ .op = .{ .push_literal = .{ .fixnum = @intCast(@intFromPtr(vtype)) } }, .line = 0 };
     instrs[1] = .{ .op = .{ .call_word = "native.virtual-wrap" }, .line = 0 };
 
+    const generic_markers = try alloc.alloc(*Marker, markers.len + 1);
+    for (markers, 0..) |mk, i| generic_markers[i] = mk;
+    generic_markers[markers.len] = @constCast(&markers_mod.generic_marker);
+
     const effect_str = try std.fmt.allocPrint(alloc, "value -- {s}", .{vtype.name});
     try ctx.defineWord(name, .{
         .name = name,
         .stack_effect = try helpers.makeSimpleEffect(alloc, effect_str),
-        .markers = markers,
+        .markers = generic_markers,
         .provenance = vtypeProvenance(vtype, "wrap"),
         .action = .{ .compound = instrs },
     });
+
+    if (ctx.lookupTypeValueByName(vtype.inner_type)) |inner_tv| {
+        if (inner_tv.descriptor) |desc| {
+            try ctx.registerDispatch(.{
+                .dispatch_id = ctx.lookupWord(name).?.dispatch_id,
+                .type_a = desc,
+                .type_b = ctx.getDispatchUnarySentinel().descriptor.?,
+            }, .{ .body = .{ .quotation = instrs } }, false);
+        }
+    }
 }
 
 /// NAME>: ( tagged -- value ) - unwrap a tagged value, validating the type
@@ -577,14 +609,25 @@ pub fn defineStructHashWrap(ctx: *Context, name: []const u8, vtype: *const Virtu
     instrs[0] = .{ .op = .{ .push_literal = .{ .fixnum = @intCast(@intFromPtr(vtype)) } }, .line = 0 };
     instrs[1] = .{ .op = .{ .call_word = "native.virtual-struct-hash-wrap" }, .line = 0 };
 
+    const generic_markers = try alloc.alloc(*Marker, markers.len + 1);
+    for (markers, 0..) |mk, i| generic_markers[i] = mk;
+    generic_markers[markers.len] = @constCast(&markers_mod.generic_marker);
+
     const effect_str = try std.fmt.allocPrint(alloc, "hash -- {s}", .{vtype.name});
     try ctx.defineWord(name, .{
         .name = name,
         .stack_effect = try helpers.makeSimpleEffect(alloc, effect_str),
-        .markers = markers,
+        .markers = generic_markers,
         .provenance = vtypeProvenance(vtype, "hash-wrap"),
         .action = .{ .compound = instrs },
     });
+
+    const hash_tv = ctx.lookupBuiltinTypeValue("hash") orelse return;
+    try ctx.registerDispatch(.{
+        .dispatch_id = ctx.lookupWord(name).?.dispatch_id,
+        .type_a = hash_tv.descriptor.?,
+        .type_b = ctx.getDispatchUnarySentinel().descriptor.?,
+    }, .{ .body = .{ .quotation = instrs } }, true);
 }
 
 /// >NAME: ( field1..fieldN -- tagged ) - struct-aware positional wrap
@@ -684,19 +727,19 @@ fn typedValidateAndPromote(ctx: *Context) anyerror!void {
         return;
     }
 
-    const expected = params[0].name;
-    const actual = dispatch_mod.dispatchTypeName(val);
-    if (std.mem.eql(u8, actual, expected)) {
+    const expected_tv = params[0];
+    const actual_tv = dispatch_mod.dispatchTypeValue(val, ctx);
+    if (actual_tv == expected_tv) {
         try ctx.stack.push(val);
         return;
     }
 
-    if (tryPromoteElement(alloc, val, expected)) |promoted| {
+    if (tryPromoteElement(alloc, val, expected_tv.name)) |promoted| {
         try ctx.stack.push(promoted);
         return;
     }
 
-    helpers.setErrorContext(ctx, "{s} element has type {s}, expected {s}", .{ vt.name, actual, expected });
+    helpers.setErrorContext(ctx, "{s} element has type {s}, expected {s}", .{ vt.name, actual_tv.name, expected_tv.name });
     return error.TypeMismatch;
 }
 
@@ -719,7 +762,7 @@ fn typedValidateSeqElements(ctx: *Context) anyerror!void {
         return;
     }
 
-    const expected = params[0].name;
+    const expected_tv = params[0];
     const items: []const Value = switch (seq) {
         .array => |arr| arr,
         .vector => |v| v.items,
@@ -731,9 +774,9 @@ fn typedValidateSeqElements(ctx: *Context) anyerror!void {
 
     var promoted_items: ?std.ArrayListUnmanaged(Value) = null;
     for (items, 0..) |elem, i| {
-        const actual = dispatch_mod.dispatchTypeName(elem);
-        if (!std.mem.eql(u8, actual, expected)) {
-            if (tryPromoteElement(alloc, elem, expected)) |promoted| {
+        const actual_tv = dispatch_mod.dispatchTypeValue(elem, ctx);
+        if (actual_tv != expected_tv) {
+            if (tryPromoteElement(alloc, elem, expected_tv.name)) |promoted| {
                 if (promoted_items == null) {
                     promoted_items = std.ArrayListUnmanaged(Value){};
                     promoted_items.?.ensureTotalCapacity(alloc, items.len) catch return error.OutOfMemory;
@@ -741,7 +784,7 @@ fn typedValidateSeqElements(ctx: *Context) anyerror!void {
                 }
                 promoted_items.?.append(alloc, promoted) catch return error.OutOfMemory;
             } else {
-                helpers.setErrorContext(ctx, "{s} element at index {d} has type {s}, expected {s}", .{ vt.name, i, actual, expected });
+                helpers.setErrorContext(ctx, "{s} element at index {d} has type {s}, expected {s}", .{ vt.name, i, actual_tv.name, expected_tv.name });
                 return error.TypeMismatch;
             }
         } else if (promoted_items) |*pi| {
@@ -781,13 +824,13 @@ fn typedNthMutDispatch(ctx: *Context) anyerror!void {
     // Validate and promote element
     if (vt.type_params) |params| {
         if (params.len > 0) {
-            const expected = params[0].name;
-            const actual = dispatch_mod.dispatchTypeName(elem);
-            if (!std.mem.eql(u8, actual, expected)) {
-                if (tryPromoteElement(alloc, elem, expected)) |promoted| {
+            const expected_tv = params[0];
+            const actual_tv = dispatch_mod.dispatchTypeValue(elem, ctx);
+            if (actual_tv != expected_tv) {
+                if (tryPromoteElement(alloc, elem, expected_tv.name)) |promoted| {
                     elem = promoted;
                 } else {
-                    helpers.setErrorContext(ctx, "{s} element has type {s}, expected {s}", .{ vt.name, actual, expected });
+                    helpers.setErrorContext(ctx, "{s} element has type {s}, expected {s}", .{ vt.name, actual_tv.name, expected_tv.name });
                     return error.TypeMismatch;
                 }
             }
@@ -802,7 +845,7 @@ fn typedNthMutDispatch(ctx: *Context) anyerror!void {
     // Delegate to the raw #nth!
     const nth_mut_word = ctx.lookupWord("#nth!") orelse return error.WordNotFound;
     switch (nth_mut_word.action) {
-        .native => |func| try func(ctx),
+        .native, .host_callback => try nth_mut_word.invoke(ctx),
         .compound => |instrs| try ctx.executeQuotation(.{ .instructions = instrs }),
     }
 
@@ -828,13 +871,13 @@ fn typedAtSetMutDispatch(ctx: *Context) anyerror!void {
     // Validate and promote value
     if (vt.type_params) |params| {
         if (params.len > 0) {
-            const expected = params[0].name;
-            const actual = dispatch_mod.dispatchTypeName(new_value);
-            if (!std.mem.eql(u8, actual, expected)) {
-                if (tryPromoteElement(alloc, new_value, expected)) |promoted| {
+            const expected_tv = params[0];
+            const actual_tv = dispatch_mod.dispatchTypeValue(new_value, ctx);
+            if (actual_tv != expected_tv) {
+                if (tryPromoteElement(alloc, new_value, expected_tv.name)) |promoted| {
                     new_value = promoted;
                 } else {
-                    helpers.setErrorContext(ctx, "{s} element has type {s}, expected {s}", .{ vt.name, actual, expected });
+                    helpers.setErrorContext(ctx, "{s} element has type {s}, expected {s}", .{ vt.name, actual_tv.name, expected_tv.name });
                     return error.TypeMismatch;
                 }
             }
@@ -849,7 +892,7 @@ fn typedAtSetMutDispatch(ctx: *Context) anyerror!void {
     // Delegate to the raw @set!
     const at_set_word = ctx.lookupWord("@set!") orelse return error.WordNotFound;
     switch (at_set_word.action) {
-        .native => |func| try func(ctx),
+        .native, .host_callback => try at_set_word.invoke(ctx),
         .compound => |instrs| try ctx.executeQuotation(.{ .instructions = instrs }),
     }
 
@@ -878,7 +921,7 @@ fn typedAtRemoveMutDispatch(ctx: *Context) anyerror!void {
     // Delegate to the raw @remove!
     const at_remove_word = ctx.lookupWord("@remove!") orelse return error.WordNotFound;
     switch (at_remove_word.action) {
-        .native => |func| try func(ctx),
+        .native, .host_callback => try at_remove_word.invoke(ctx),
         .compound => |instrs| try ctx.executeQuotation(.{ .instructions = instrs }),
     }
 
@@ -929,7 +972,7 @@ fn typedFreezeDispatch(ctx: *Context) anyerror!void {
     // Push raw array and execute the wrap word
     try ctx.stack.push(.{ .array = items });
     switch (wrap_word.action) {
-        .native => |func| try func(ctx),
+        .native, .host_callback => try wrap_word.invoke(ctx),
         .compound => |instrs| try ctx.executeQuotation(.{ .instructions = instrs }),
     }
 }
@@ -958,21 +1001,21 @@ fn virtualParameterizedWrapHelper(ctx: *Context) anyerror!void {
 
     if (vt.type_params) |params| {
         if (params.len > 0) {
-            const expected_elem_type = params[0].name;
+            const expected_tv = params[0];
             switch (val) {
                 .array => |arr| {
                     var promoted_arr: ?[]Value = null;
                     for (arr, 0..) |elem, i| {
-                        const elem_type = dispatch_mod.dispatchTypeName(elem);
-                        if (!std.mem.eql(u8, elem_type, expected_elem_type)) {
-                            if (tryPromoteElement(alloc, elem, expected_elem_type)) |promoted| {
+                        const elem_tv = dispatch_mod.dispatchTypeValue(elem, ctx);
+                        if (elem_tv != expected_tv) {
+                            if (tryPromoteElement(alloc, elem, expected_tv.name)) |promoted| {
                                 if (promoted_arr == null) {
                                     promoted_arr = try alloc.alloc(Value, arr.len);
                                     @memcpy(promoted_arr.?[0..i], arr[0..i]);
                                 }
                                 promoted_arr.?[i] = promoted;
                             } else {
-                                helpers.setErrorContext(ctx, ">{s} element at index {d} has type {s}, expected {s}", .{ vt.name, i, elem_type, expected_elem_type });
+                                helpers.setErrorContext(ctx, ">{s} element at index {d} has type {s}, expected {s}", .{ vt.name, i, elem_tv.name, expected_tv.name });
                                 return error.TypeMismatch;
                             }
                         } else if (promoted_arr) |pa| {
@@ -1059,8 +1102,10 @@ fn nativeDefineParameterizedType(ctx: *Context) anyerror!void {
     };
     ctx.virtual_type_count += 1;
 
+    const desc = try ctx.getOrCreateParameterizedTypeDescriptor(base_tv, elem_tv);
+
     const tv = try alloc.create(value_mod.TypeValue);
-    tv.* = .{ .name = name, .descriptor = null };
+    tv.* = .{ .name = name, .descriptor = desc };
     vtype.type_val = tv;
 
     // NAME: ( -- type ) - parse-time const pushing TypeValue
@@ -1097,12 +1142,6 @@ fn nativeDefineParameterizedType(ctx: *Context) anyerror!void {
     const pred_name = try std.fmt.allocPrint(alloc, "{s}?", .{name});
     try definePredicate(ctx, pred_name, vtype, &.{});
 
-    // Register type descriptor
-    const desc_map = try alloc.create(MutableMap);
-    desc_map.* = MutableMap{};
-    try desc_map.put(alloc, "inner-type", .{ .type_val = base_tv });
-    try desc_map.put(alloc, "element-type", .{ .type_val = elem_tv });
-
     var generated_words = std.ArrayListUnmanaged(Value){};
     try generated_words.append(alloc, .{ .string = name });
     try generated_words.append(alloc, .{ .string = wrap_name });
@@ -1120,11 +1159,9 @@ fn nativeDefineParameterizedType(ctx: *Context) anyerror!void {
     }
 
     const gw_slice = try generated_words.toOwnedSlice(alloc);
-    try desc_map.put(alloc, "generated-words", .{ .array = gw_slice });
+    tv.generated_words = gw_slice;
 
-    const frozen_desc: *value_mod.HashTable = @ptrCast(desc_map);
-    try ctx.registerTypeDescriptor(name, frozen_desc);
-    vtype.type_val.?.descriptor = frozen_desc;
+    try ctx.registerTypeDescriptor(name, desc);
 }
 
 /// Register dispatch entries for vector mutation ops on a parameterized vector type.
@@ -1132,10 +1169,11 @@ fn nativeDefineParameterizedType(ctx: *Context) anyerror!void {
 fn registerVectorMutationDispatches(
     ctx: *Context,
     alloc: Allocator,
-    type_name: []const u8,
+    _: []const u8,
     vtype: *const VirtualType,
     generated_words: *std.ArrayListUnmanaged(Value),
 ) !void {
+    const type_tv = vtype.type_val.?;
     const vtype_ptr: Value = .{ .fixnum = @intCast(@intFromPtr(vtype)) };
 
     // Element-adding ops: #push!, #unshift!
@@ -1155,9 +1193,9 @@ fn registerVectorMutationDispatches(
         instrs[8] = .{ .op = .{ .call_word = "native.virtual-wrap" }, .line = 0 };
 
         try ctx.registerDispatch(.{
-            .word_name = op_name,
-            .type_a = type_name,
-            .type_b = dispatch_mod.unary_sentinel,
+            .dispatch_id = ctx.lookupWord(op_name).?.dispatch_id,
+            .type_a = type_tv.descriptor.?,
+            .type_b = ctx.getDispatchUnarySentinel().descriptor.?,
         }, .{ .body = .{ .quotation = instrs } }, true);
 
         try generated_words.append(alloc, .{ .string = op_name });
@@ -1178,9 +1216,9 @@ fn registerVectorMutationDispatches(
         instrs[6] = .{ .op = .{ .call_word = "swap" }, .line = 0 };
 
         try ctx.registerDispatch(.{
-            .word_name = op_name,
-            .type_a = type_name,
-            .type_b = dispatch_mod.unary_sentinel,
+            .dispatch_id = ctx.lookupWord(op_name).?.dispatch_id,
+            .type_a = type_tv.descriptor.?,
+            .type_b = ctx.getDispatchUnarySentinel().descriptor.?,
         }, .{ .body = .{ .quotation = instrs } }, true);
 
         try generated_words.append(alloc, .{ .string = op_name });
@@ -1195,9 +1233,9 @@ fn registerVectorMutationDispatches(
         instrs[1] = .{ .op = .{ .call_word = "native.typed-nth-mut-dispatch" }, .line = 0 };
 
         try ctx.registerDispatch(.{
-            .word_name = "#nth!",
-            .type_a = type_name,
-            .type_b = dispatch_mod.unary_sentinel,
+            .dispatch_id = ctx.lookupWord("#nth!").?.dispatch_id,
+            .type_a = type_tv.descriptor.?,
+            .type_b = ctx.getDispatchUnarySentinel().descriptor.?,
         }, .{ .body = .{ .quotation = instrs } }, true);
 
         try generated_words.append(alloc, .{ .string = "#nth!" });
@@ -1218,9 +1256,9 @@ fn registerVectorMutationDispatches(
         instrs[8] = .{ .op = .{ .call_word = "native.virtual-wrap" }, .line = 0 };
 
         try ctx.registerDispatch(.{
-            .word_name = "#append!",
-            .type_a = type_name,
-            .type_b = dispatch_mod.unary_sentinel,
+            .dispatch_id = ctx.lookupWord("#append!").?.dispatch_id,
+            .type_a = type_tv.descriptor.?,
+            .type_b = ctx.getDispatchUnarySentinel().descriptor.?,
         }, .{ .body = .{ .quotation = instrs } }, true);
 
         try generated_words.append(alloc, .{ .string = "#append!" });
@@ -1233,9 +1271,9 @@ fn registerVectorMutationDispatches(
         instrs[1] = .{ .op = .{ .call_word = "native.typed-freeze-dispatch" }, .line = 0 };
 
         try ctx.registerDispatch(.{
-            .word_name = "freeze",
-            .type_a = type_name,
-            .type_b = dispatch_mod.unary_sentinel,
+            .dispatch_id = ctx.lookupWord("freeze").?.dispatch_id,
+            .type_a = type_tv.descriptor.?,
+            .type_b = ctx.getDispatchUnarySentinel().descriptor.?,
         }, .{ .body = .{ .quotation = instrs } }, true);
 
         try generated_words.append(alloc, .{ .string = "freeze" });
@@ -1247,10 +1285,11 @@ fn registerVectorMutationDispatches(
 fn registerMutableMapMutationDispatches(
     ctx: *Context,
     alloc: Allocator,
-    type_name: []const u8,
+    _: []const u8,
     vtype: *const VirtualType,
     generated_words: *std.ArrayListUnmanaged(Value),
 ) !void {
+    const type_tv = vtype.type_val.?;
     const vtype_ptr: Value = .{ .fixnum = @intCast(@intFromPtr(vtype)) };
 
     // @set! ( typed-mmap key value -- typed-mmap )
@@ -1260,9 +1299,9 @@ fn registerMutableMapMutationDispatches(
         instrs[1] = .{ .op = .{ .call_word = "native.typed-at-set-mut-dispatch" }, .line = 0 };
 
         try ctx.registerDispatch(.{
-            .word_name = "@set!",
-            .type_a = type_name,
-            .type_b = dispatch_mod.unary_sentinel,
+            .dispatch_id = ctx.lookupWord("@set!").?.dispatch_id,
+            .type_a = type_tv.descriptor.?,
+            .type_b = ctx.getDispatchUnarySentinel().descriptor.?,
         }, .{ .body = .{ .quotation = instrs } }, true);
 
         try generated_words.append(alloc, .{ .string = "@set!" });
@@ -1275,17 +1314,17 @@ fn registerMutableMapMutationDispatches(
         instrs[1] = .{ .op = .{ .call_word = "native.typed-at-remove-mut-dispatch" }, .line = 0 };
 
         try ctx.registerDispatch(.{
-            .word_name = "@remove!",
-            .type_a = type_name,
-            .type_b = dispatch_mod.unary_sentinel,
+            .dispatch_id = ctx.lookupWord("@remove!").?.dispatch_id,
+            .type_a = type_tv.descriptor.?,
+            .type_b = ctx.getDispatchUnarySentinel().descriptor.?,
         }, .{ .body = .{ .quotation = instrs } }, true);
 
         try generated_words.append(alloc, .{ .string = "@remove!" });
     }
 }
 
-/// Register a >hash dispatch entry for a type name, creating the generic `>hash` word if it doesn't exist yet.
-pub fn registerHashDispatch(ctx: *Context, type_name: []const u8, instrs: []const Instruction) !void {
+/// Register a >hash dispatch entry for a type, creating the generic `>hash` word if it doesn't exist yet.
+pub fn registerHashDispatch(ctx: *Context, type_tv: *const value_mod.TypeValue, instrs: []const Instruction) !void {
     const alloc = ctx.quotationAllocator();
 
     const is_generic = if (ctx.lookupWord(">hash")) |existing| blk: {
@@ -1308,8 +1347,8 @@ pub fn registerHashDispatch(ctx: *Context, type_name: []const u8, instrs: []cons
     }
 
     try ctx.registerDispatch(.{
-        .word_name = ">hash",
-        .type_a = type_name,
-        .type_b = dispatch_mod.unary_sentinel,
+        .dispatch_id = ctx.lookupWord(">hash").?.dispatch_id,
+        .type_a = type_tv.descriptor.?,
+        .type_b = ctx.getDispatchUnarySentinel().descriptor.?,
     }, .{ .body = .{ .quotation = instrs } }, true);
 }

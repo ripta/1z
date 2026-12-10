@@ -4,17 +4,22 @@ const Allocator = std.mem.Allocator;
 const dictionary_mod = @import("dictionary.zig");
 const Dictionary = dictionary_mod.Dictionary;
 const WordDefinition = dictionary_mod.WordDefinition;
+
 const LocalFrame = @import("context.zig").LocalFrame;
 const dispatch_mod = @import("dispatch.zig");
 const DispatchTable = dispatch_mod.DispatchTable;
+
 const value_mod = @import("value.zig");
 const Instruction = value_mod.Instruction;
 const Value = value_mod.Value;
 const Quotation = value_mod.Quotation;
+const TypeValue = value_mod.TypeValue;
+
 const stack_effect_mod = @import("stack_effect.zig");
 const StackEffect = stack_effect_mod.StackEffect;
 const StackEffectParam = stack_effect_mod.StackEffectParam;
-const TypeValue = value_mod.TypeValue;
+
+const helpers = @import("primitives/helpers.zig");
 const markers = @import("primitives/markers.zig");
 const Context = @import("context.zig").Context;
 
@@ -64,25 +69,129 @@ pub const Diagnostic = struct {
     message: []const u8,
 };
 
+/// Derived settings that control how `InferenceEngine` runs a static-analysis
+/// pass. Produced by `readCheckPragmas` from the current pragma stack so that
+/// both the CLI `--check` path and the `onez_check` C API honor pragmas
+/// identically.
+pub const CheckPragmaSettings = struct {
+    severity_override: ?Severity,
+    suppressed: bool,
+    suppress_undeclared: bool,
+    type_check_mode: InferenceEngine.TypeCheckMode,
+    arity_check_mode: InferenceEngine.ArityCheckMode,
+};
+
+/// Read the `suppress-checks`, `suppress-undeclared`, `type-check`, and
+/// `callsite-arity-mismatch` pragmas from the given context and translate
+/// them into the settings consumed by `InferenceEngine.init`.
+pub fn readCheckPragmas(ctx: *const Context) CheckPragmaSettings {
+    var settings: CheckPragmaSettings = .{
+        .severity_override = null,
+        .suppressed = false,
+        .suppress_undeclared = false,
+        .type_check_mode = .err,
+        .arity_check_mode = .err,
+    };
+
+    if (ctx.getPragma("suppress-checks")) |pragma_val| {
+        switch (pragma_val) {
+            .string => |s| {
+                if (std.mem.eql(u8, s, "warn-only")) {
+                    settings.severity_override = .warning;
+                } else if (std.mem.eql(u8, s, "all")) {
+                    settings.suppressed = true;
+                }
+            },
+            else => {},
+        }
+    }
+
+    if (ctx.getPragma("suppress-undeclared")) |pragma_val| {
+        switch (pragma_val) {
+            .boolean => |b| {
+                settings.suppress_undeclared = b;
+            },
+            else => {},
+        }
+    }
+
+    if (ctx.getPragma("type-check")) |pragma_val| {
+        switch (pragma_val) {
+            .string => |s| {
+                if (std.mem.eql(u8, s, "off")) {
+                    settings.type_check_mode = .off;
+                } else if (std.mem.eql(u8, s, "warning")) {
+                    settings.type_check_mode = .warning;
+                }
+            },
+            else => {},
+        }
+    }
+
+    if (ctx.getPragma("callsite-arity-mismatch")) |pragma_val| {
+        switch (pragma_val) {
+            .string => |s| {
+                if (std.mem.eql(u8, s, "off")) {
+                    settings.arity_check_mode = .off;
+                } else if (std.mem.eql(u8, s, "warning")) {
+                    settings.arity_check_mode = .warning;
+                }
+            },
+            else => {},
+        }
+    }
+
+    return settings;
+}
+
 const max_union_types = 8;
 
+/// Static-analysis stack entry for a concrete typed value.
+///
+/// Unlike a bare `TypeValue`, this preserves the extra fallback relationships
+/// that runtime type checks honor for tagged values:
+///
+/// - `parent_type` for enum variants satisfying their parent enum
+/// - `base_type` for parameterized wrappers satisfying their base type
+const TypedEntry = struct {
+    tv: *const TypeValue,
+    parent_type: ?*const TypeValue = null,
+    base_type: ?*const TypeValue = null,
+
+    fn matches(self: TypedEntry, expected: *const TypeValue, any_type_sentinel: ?*const TypeValue) bool {
+        if (any_type_sentinel) |any_tv| {
+            if (expected == any_tv) return true;
+        }
+
+        if (helpers.typeMatchesConstraint(self.tv, expected)) return true;
+        if (self.parent_type) |pt| {
+            if (helpers.typeMatchesConstraint(pt, expected)) return true;
+        }
+        if (self.base_type) |bt| {
+            if (helpers.typeMatchesConstraint(bt, expected)) return true;
+        }
+
+        return false;
+    }
+};
+
 const TypeUnion = struct {
-    types: [max_union_types]*const TypeValue = undefined,
+    types: [max_union_types]TypedEntry = undefined,
     len: usize = 0,
 
-    fn add(self: *TypeUnion, tv: *const TypeValue) void {
+    fn add(self: *TypeUnion, entry: TypedEntry) void {
         for (self.types[0..self.len]) |existing| {
-            if (existing == tv) return;
+            if (existing.tv == entry.tv and existing.parent_type == entry.parent_type and existing.base_type == entry.base_type) return;
         }
         if (self.len < max_union_types) {
-            self.types[self.len] = tv;
+            self.types[self.len] = entry;
             self.len += 1;
         }
     }
 
-    fn allMatch(self: *const TypeUnion, expected: *const TypeValue) bool {
-        for (self.types[0..self.len]) |tv| {
-            if (tv != expected) return false;
+    fn allMatch(self: *const TypeUnion, expected: *const TypeValue, any_type_sentinel: ?*const TypeValue) bool {
+        for (self.types[0..self.len]) |entry| {
+            if (!entry.matches(expected, any_type_sentinel)) return false;
         }
         return true;
     }
@@ -90,8 +199,8 @@ const TypeUnion = struct {
     fn format(self: *const TypeUnion, allocator: Allocator) ![]const u8 {
         var parts: std.ArrayListUnmanaged([]const u8) = .{};
         defer parts.deinit(allocator);
-        for (self.types[0..self.len]) |tv| {
-            try parts.append(allocator, tv.name);
+        for (self.types[0..self.len]) |entry| {
+            try parts.append(allocator, entry.tv.name);
         }
         return std.mem.join(allocator, " | ", parts.items);
     }
@@ -99,7 +208,7 @@ const TypeUnion = struct {
 
 const StackEntry = union(enum) {
     quotation: Quotation,
-    typed: *const TypeValue,
+    typed: TypedEntry,
     typed_union: TypeUnion,
     other,
 };
@@ -117,6 +226,7 @@ pub const InferenceEngine = struct {
     suppress_undeclared: bool,
     checked_source: ?[]const u8,
     builtin_type_values: ?*const std.StringHashMapUnmanaged(*TypeValue),
+    any_type_sentinel: ?*const TypeValue,
     type_check_mode: TypeCheckMode,
     arity_check_mode: ArityCheckMode,
     type_cache: std.StringHashMapUnmanaged(?[]StackEntry),
@@ -137,6 +247,7 @@ pub const InferenceEngine = struct {
         suppressed: bool,
         suppress_undeclared: bool,
         builtin_type_values: ?*const std.StringHashMapUnmanaged(*TypeValue),
+        any_type_sentinel: ?*const TypeValue,
         type_check_mode: TypeCheckMode,
         arity_check_mode: ArityCheckMode,
     ) InferenceEngine {
@@ -154,6 +265,7 @@ pub const InferenceEngine = struct {
             .suppress_undeclared = suppress_undeclared,
             .checked_source = null,
             .builtin_type_values = builtin_type_values,
+            .any_type_sentinel = any_type_sentinel,
             .type_check_mode = type_check_mode,
             .arity_check_mode = arity_check_mode,
         };
@@ -197,6 +309,20 @@ pub const InferenceEngine = struct {
         return self.diagnostics.items;
     }
 
+    fn descriptorName(self: *const InferenceEngine, desc: *const value_mod.HashTable) []const u8 {
+        if (desc.get("type")) |kind| {
+            if (kind == .symbol and std.mem.eql(u8, kind.symbol, "sentinel:")) return "";
+        }
+        const btv = self.builtin_type_values orelse return "<descriptor>";
+        var iter = btv.iterator();
+        while (iter.next()) |entry| {
+            if (entry.value_ptr.*.descriptor) |tv_desc| {
+                if (tv_desc == desc) return entry.key_ptr.*;
+            }
+        }
+        return "<descriptor>";
+    }
+
     pub fn hasErrors(self: *const InferenceEngine) bool {
         for (self.diagnostics.items) |d| {
             if (d.severity == .err) return true;
@@ -229,7 +355,7 @@ pub const InferenceEngine = struct {
         const module_word_def = self.lookupWord(module_path) orelse return null;
         const instrs = switch (module_word_def.action) {
             .compound => |i| i,
-            .native => return null,
+            .native, .host_callback => return null,
         };
         if (instrs.len != 1) return null;
         const module_ptr = switch (instrs[0].op) {
@@ -251,7 +377,7 @@ pub const InferenceEngine = struct {
                 if (!self.type_cache.contains(name)) {
                     const out_types = try self.allocator.alloc(StackEntry, eff.outputs.len);
                     for (eff.outputs, 0..) |param, i| {
-                        out_types[i] = if (param.type_annotation) |tv| .{ .typed = tv } else .other;
+                        out_types[i] = if (param.type_annotation) |tv| .{ .typed = .{ .tv = tv } } else .other;
                     }
                     try self.type_cache.put(self.allocator, name, out_types);
                 }
@@ -262,7 +388,7 @@ pub const InferenceEngine = struct {
 
         const word_def = self.lookupWord(name) orelse return .unknown;
         switch (word_def.action) {
-            .native => {
+            .native, .host_callback => {
                 const result = if (word_def.stack_effect) |eff|
                     computeDeclaredDelta(eff) orelse .unknown
                 else
@@ -275,6 +401,18 @@ pub const InferenceEngine = struct {
                     if (stack_effect_mod.hasAnyRowVariable(eff)) {
                         try self.cache.put(self.allocator, name, .unknown);
                         return .unknown;
+                    }
+                    if (isGeneric(&word_def) and instructions.len == 0) {
+                        if (!self.type_cache.contains(name)) {
+                            const out_types = try self.allocator.alloc(StackEntry, eff.outputs.len);
+                            for (eff.outputs, 0..) |param, i| {
+                                out_types[i] = if (param.type_annotation) |tv| .{ .typed = .{ .tv = tv } } else .other;
+                            }
+                            try self.type_cache.put(self.allocator, name, out_types);
+                        }
+                        const result = computeDeclaredDelta(eff) orelse .unknown;
+                        try self.cache.put(self.allocator, name, result);
+                        return result;
                     }
                 }
 
@@ -303,13 +441,19 @@ pub const InferenceEngine = struct {
                     try self.type_cache.put(self.allocator, name, cached_types);
                 }
 
+                const generic_uses_declared_delta = isGeneric(&word_def) and instructions.len == 0 and word_def.stack_effect != null;
+                const inferred_for_delta = if (generic_uses_declared_delta)
+                    computeDeclaredDelta(word_def.stack_effect.?) orelse inferred
+                else
+                    inferred;
+
                 if (isGeneric(&word_def)) {
-                    try self.validateDispatchEntries(name, inferred, &word_def, caller_info);
+                    try self.validateDispatchEntries(name, inferred_for_delta, &word_def, caller_info);
                 }
 
                 if (word_def.stack_effect) |eff| {
                     if (computeDeclaredDelta(eff)) |declared| {
-                        switch (inferred) {
+                        switch (inferred_for_delta) {
                             .known => |inferred_delta| {
                                 if (declared.known != inferred_delta) {
                                     try self.emitDiagnostic(.{
@@ -388,6 +532,26 @@ pub const InferenceEngine = struct {
         return btv.get(type_name);
     }
 
+    fn stackEntryForValue(self: *const InferenceEngine, val: Value) StackEntry {
+        switch (val) {
+            .quotation => |quot| return .{ .quotation = quot },
+            .tagged => |tagged| {
+                const tv = tagged.tag.type_val orelse return .other;
+                return .{ .typed = .{
+                    .tv = tv,
+                    .parent_type = tagged.tag.parent_type,
+                    .base_type = tagged.tag.base_type,
+                } };
+            },
+            else => {
+                if (self.resolveValueType(val)) |tv| {
+                    return .{ .typed = .{ .tv = tv } };
+                }
+                return .other;
+            },
+        }
+    }
+
     fn inferInstructions(
         self: *InferenceEngine,
         instructions: []const Instruction,
@@ -426,16 +590,7 @@ pub const InferenceEngine = struct {
             switch (instr.op) {
                 .push_literal => |val| {
                     delta += 1;
-                    switch (val) {
-                        .quotation => |quot| try stack_model.append(self.allocator, .{ .quotation = quot }),
-                        else => {
-                            if (self.resolveValueType(val)) |tv| {
-                                try stack_model.append(self.allocator, .{ .typed = tv });
-                            } else {
-                                try stack_model.append(self.allocator, .other);
-                            }
-                        },
-                    }
+                    try stack_model.append(self.allocator, self.stackEntryForValue(val));
                 },
                 .call_word => |name| {
                     const word_def = self.lookupWord(name);
@@ -788,7 +943,7 @@ pub const InferenceEngine = struct {
             .typed => |tv_a| {
                 switch (b) {
                     .typed => |tv_b| {
-                        if (tv_a == tv_b) return a;
+                        if (tv_a.tv == tv_b.tv and tv_a.parent_type == tv_b.parent_type and tv_a.base_type == tv_b.base_type) return a;
                         var u = TypeUnion{};
                         u.add(tv_a);
                         u.add(tv_b);
@@ -966,13 +1121,13 @@ pub const InferenceEngine = struct {
     }
 
     fn validateDispatchEntries(self: *InferenceEngine, name: []const u8, base_result: InferenceResult, word_def: *const WordDefinition, caller: CallerInfo) Allocator.Error!void {
-        const dispatch_entries = try self.dispatch_table.entriesForWord(name, self.allocator);
+        const dispatch_entries = try self.dispatch_table.entriesForDispatchId(word_def.dispatch_id, self.allocator);
         defer self.allocator.free(dispatch_entries);
 
         for (dispatch_entries) |pair| {
             const entry_instrs = switch (pair.entry.body) {
                 .quotation => |instrs| instrs,
-                .native_fn => continue,
+                .native_fn, .host_callback => continue,
             };
             const entry_result = try self.inferInstructions(entry_instrs, caller, null);
             if (base_result == .known and entry_result == .known) {
@@ -985,7 +1140,7 @@ pub const InferenceEngine = struct {
                         .message = try std.fmt.allocPrint(
                             self.allocator,
                             "dispatch entry for ({s}, {s}) has delta {d}, but base body has delta {d}",
-                            .{ pair.key.type_a, pair.key.type_b, entry_result.known, base_result.known },
+                            .{ self.descriptorName(pair.key.type_a), self.descriptorName(pair.key.type_b), entry_result.known, base_result.known },
                         ),
                     });
                 }
@@ -1013,8 +1168,8 @@ pub const InferenceEngine = struct {
             const entry = stack_model.items[stack_pos];
 
             const mismatch_actual: ?[]const u8 = switch (entry) {
-                .typed => |tv| if (tv != expected_tv) tv.name else null,
-                .typed_union => |tu| if (!tu.allMatch(expected_tv)) blk: {
+                .typed => |typed| if (!typed.matches(expected_tv, self.any_type_sentinel)) typed.tv.name else null,
+                .typed_union => |tu| if (!tu.allMatch(expected_tv, self.any_type_sentinel)) blk: {
                     break :blk tu.format(self.allocator) catch null;
                 } else null,
                 .quotation => blk: {
@@ -1138,7 +1293,7 @@ pub const InferenceEngine = struct {
 
         for (eff.outputs) |param| {
             if (param.type_annotation) |tv| {
-                try stack_model.append(self.allocator, .{ .typed = tv });
+                try stack_model.append(self.allocator, .{ .typed = .{ .tv = tv } });
             } else {
                 try stack_model.append(self.allocator, .other);
             }
@@ -1206,8 +1361,8 @@ test "native word uses declared effect" {
     var dispatch = DispatchTable.init(testing.allocator);
     defer dispatch.deinit();
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     try dict.put("dup", .{
@@ -1219,7 +1374,7 @@ test "native word uses declared effect" {
         .action = .{ .native = dummy },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("dup");
@@ -1232,8 +1387,8 @@ test "compound word with inferrable body" {
     var dispatch = DispatchTable.init(testing.allocator);
     defer dispatch.deinit();
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     try dict.put("dup", .{
@@ -1265,7 +1420,7 @@ test "compound word with inferrable body" {
         .action = .{ .compound = instrs },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("my-word");
@@ -1292,7 +1447,7 @@ test "row-variable effect returns unknown" {
         .action = .{ .compound = instrs },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("row-word");
@@ -1305,8 +1460,8 @@ test "branch combinator with agreeing quotations" {
     var dispatch = DispatchTable.init(testing.allocator);
     defer dispatch.deinit();
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     const quot_effect = StackEffect{
@@ -1348,7 +1503,7 @@ test "branch combinator with agreeing quotations" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -1362,8 +1517,8 @@ test "branch combinator with disagreeing quotations emits diagnostic" {
     var dispatch = DispatchTable.init(testing.allocator);
     defer dispatch.deinit();
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     const quot_effect = StackEffect{
@@ -1406,7 +1561,7 @@ test "branch combinator with disagreeing quotations emits diagnostic" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -1421,8 +1576,8 @@ test "loop combinator with zero-delta body" {
     var dispatch = DispatchTable.init(testing.allocator);
     defer dispatch.deinit();
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     const quot_effect = StackEffect{
@@ -1478,7 +1633,7 @@ test "loop combinator with zero-delta body" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -1492,8 +1647,8 @@ test "loop combinator with non-zero-delta body emits diagnostic" {
     var dispatch = DispatchTable.init(testing.allocator);
     defer dispatch.deinit();
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     const quot_effect = StackEffect{
@@ -1539,7 +1694,7 @@ test "loop combinator with non-zero-delta body emits diagnostic" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -1575,7 +1730,7 @@ test "transitive inference" {
         .action = .{ .compound = outer_body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("outer");
@@ -1602,7 +1757,7 @@ test "recursive cycle with declared effect breaks correctly" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("rec");
@@ -1625,7 +1780,7 @@ test "recursive cycle without declared effect returns unknown" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("rec-no-decl");
@@ -1645,6 +1800,7 @@ test "generic word with agreeing dispatch entries" {
     try dict.put("my-generic", .{
         .name = "my-generic",
         .source_file = "test.1z",
+        .dispatch_id = 1,
         .markers = &.{@constCast(&markers.generic_marker)},
         .action = .{ .compound = base_body },
     });
@@ -1652,14 +1808,22 @@ test "generic word with agreeing dispatch entries" {
     const dispatch_body: []const Instruction = &.{
         makeInstr(.{ .push_literal = .{ .fixnum = 42 } }),
     };
+    const duration_desc = try value_mod.createTypeDescriptor(testing.allocator, "test:", .{});
+    defer value_mod.destroyTypeDescriptor(testing.allocator, duration_desc);
+    const unary_desc = try value_mod.createTypeDescriptor(testing.allocator, "test:", .{});
+    defer value_mod.destroyTypeDescriptor(testing.allocator, unary_desc);
 
     try dispatch.register(
-        .{ .word_name = "my-generic", .type_a = "duration", .type_b = "" },
+        .{
+            .dispatch_id = 1,
+            .type_a = duration_desc,
+            .type_b = unary_desc,
+        },
         .{ .body = .{ .quotation = dispatch_body } },
         false,
     );
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("my-generic");
@@ -1680,6 +1844,7 @@ test "generic word with disagreeing dispatch entries emits diagnostic" {
     try dict.put("my-generic", .{
         .name = "my-generic",
         .source_file = "test.1z",
+        .dispatch_id = 1,
         .markers = &.{@constCast(&markers.generic_marker)},
         .action = .{ .compound = base_body },
     });
@@ -1688,14 +1853,22 @@ test "generic word with disagreeing dispatch entries emits diagnostic" {
         makeInstr(.{ .push_literal = .{ .fixnum = 1 } }),
         makeInstr(.{ .push_literal = .{ .fixnum = 2 } }),
     };
+    const duration_desc2 = try value_mod.createTypeDescriptor(testing.allocator, "test:", .{});
+    defer value_mod.destroyTypeDescriptor(testing.allocator, duration_desc2);
+    const unary_desc2 = try value_mod.createTypeDescriptor(testing.allocator, "test:", .{});
+    defer value_mod.destroyTypeDescriptor(testing.allocator, unary_desc2);
 
     try dispatch.register(
-        .{ .word_name = "my-generic", .type_a = "duration", .type_b = "" },
+        .{
+            .dispatch_id = 1,
+            .type_a = duration_desc2,
+            .type_b = unary_desc2,
+        },
         .{ .body = .{ .quotation = dispatch_body } },
         false,
     );
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("my-generic");
@@ -1710,8 +1883,8 @@ test "non-literal quotation args fall back to declared effect" {
     var dispatch = DispatchTable.init(testing.allocator);
     defer dispatch.deinit();
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     const quot_effect = StackEffect{
@@ -1755,7 +1928,7 @@ test "non-literal quotation args fall back to declared effect" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -1784,7 +1957,7 @@ test "declared vs inferred mismatch emits diagnostic" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("bad-decl");
@@ -1809,7 +1982,7 @@ test "unknown word returns unknown" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("calls-unknown");
@@ -1830,8 +2003,8 @@ test "row-poly keep with literal quotation computes delta" {
     var dispatch = DispatchTable.init(testing.allocator);
     defer dispatch.deinit();
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     const quot_annotation = StackEffect{
@@ -1892,7 +2065,7 @@ test "row-poly keep with literal quotation computes delta" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -1914,8 +2087,8 @@ test "row-poly while with balanced quotations" {
     var dispatch = DispatchTable.init(testing.allocator);
     defer dispatch.deinit();
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     const pred_annotation = StackEffect{
@@ -1979,7 +2152,7 @@ test "row-poly while with balanced quotations" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -1998,8 +2171,8 @@ test "row-poly while with unbalanced quotations emits diagnostic" {
     var dispatch = DispatchTable.init(testing.allocator);
     defer dispatch.deinit();
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     const pred_annotation = StackEffect{
@@ -2058,7 +2231,7 @@ test "row-poly while with unbalanced quotations emits diagnostic" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -2075,8 +2248,8 @@ test "row-poly keep with insufficient stack falls through" {
     var dispatch = DispatchTable.init(testing.allocator);
     defer dispatch.deinit();
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     const quot_annotation = StackEffect{
@@ -2119,7 +2292,7 @@ test "row-poly keep with insufficient stack falls through" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     // Falls through to inferWord which returns unknown for row-poly keep
@@ -2134,8 +2307,8 @@ test "row-poly keep with non-literal quotation falls through" {
     var dispatch = DispatchTable.init(testing.allocator);
     defer dispatch.deinit();
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     const quot_annotation = StackEffect{
@@ -2186,7 +2359,7 @@ test "row-poly keep with non-literal quotation falls through" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     // Falls through to inferWord which returns unknown for row-poly keep
@@ -2218,8 +2391,8 @@ test "qualified name resolves to known delta" {
     defer testing.allocator.destroy(mod);
     defer mod.words.deinit(testing.allocator);
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     try mod.words.put(testing.allocator, "double", .{
@@ -2254,7 +2427,7 @@ test "qualified name resolves to known delta" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -2272,8 +2445,8 @@ test "polymorphic qualified name falls back to declared delta with note" {
     defer testing.allocator.destroy(mod);
     defer mod.words.deinit(testing.allocator);
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     try mod.words.put(testing.allocator, "poly-word", .{
@@ -2309,7 +2482,7 @@ test "polymorphic qualified name falls back to declared delta with note" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     engine.checked_source = "test.1z";
     defer engine.deinit();
 
@@ -2356,7 +2529,7 @@ test "declared-delta fallback prevents cascade" {
         .action = .{ .compound = body_b },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     engine.checked_source = "test.1z";
     defer engine.deinit();
 
@@ -2381,8 +2554,8 @@ test "generated word calling polymorphic callee is silent" {
     defer testing.allocator.destroy(mod);
     defer mod.words.deinit(testing.allocator);
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     try mod.words.put(testing.allocator, "poly-word", .{
@@ -2408,7 +2581,7 @@ test "generated word calling polymorphic callee is silent" {
         makeInstr(.{ .call_word = "mymod.poly-word" }),
     };
 
-    const provenance = @import("dictionary.zig").WordProvenance{
+    const provenance = dictionary_mod.WordProvenance{
         .generator = "struct{",
         .parent = "test-type",
         .role = "accessor",
@@ -2425,7 +2598,7 @@ test "generated word calling polymorphic callee is silent" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off);
     engine.checked_source = "test.1z";
     defer engine.deinit();
 
@@ -2449,8 +2622,8 @@ test "typed literal produces typed stack entry" {
     defer btv.deinit(testing.allocator);
     try btv.put(testing.allocator, "fixnum", &fixnum_tv);
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     try dict.put("consume-fixnum", .{
@@ -2473,7 +2646,7 @@ test "typed literal produces typed stack entry" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, .err, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -2494,8 +2667,8 @@ test "type mismatch emits diagnostic" {
     try btv.put(testing.allocator, "fixnum", &fixnum_tv);
     try btv.put(testing.allocator, "string", &string_tv);
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     try dict.put("consume-fixnum", .{
@@ -2518,13 +2691,221 @@ test "type mismatch emits diagnostic" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, .err, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
     try testing.expectEqual(InferenceResult{ .known = 0 }, result);
     try testing.expectEqual(@as(usize, 1), engine.diagnostics.items.len);
     try testing.expectEqual(Severity.err, engine.diagnostics.items[0].severity);
+}
+
+test "declared union input accepts matching typed value" {
+    var dict = Dictionary.init(testing.allocator);
+    defer dict.deinit();
+    var dispatch = DispatchTable.init(testing.allocator);
+    defer dispatch.deinit();
+
+    var fixnum_tv = TypeValue{ .name = "fixnum", .descriptor = null };
+    var string_tv = TypeValue{ .name = "string", .descriptor = null };
+    var union_members = [_]*const TypeValue{ &fixnum_tv, &string_tv };
+    var union_tv = TypeValue{ .name = "fixnum|string", .descriptor = null, .member_types = union_members[0..] };
+    var btv: std.StringHashMapUnmanaged(*TypeValue) = .{};
+    defer btv.deinit(testing.allocator);
+    try btv.put(testing.allocator, "fixnum", &fixnum_tv);
+    try btv.put(testing.allocator, "string", &string_tv);
+
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
+    }.f;
+
+    try dict.put("consume-union", .{
+        .name = "consume-union",
+        .stack_effect = .{
+            .inputs = &.{.{ .name = "x", .type_annotation = &union_tv }},
+            .outputs = &.{},
+        },
+        .action = .{ .native = dummy },
+    });
+
+    const body: []const Instruction = &.{
+        makeInstr(.{ .push_literal = .{ .fixnum = 42 } }),
+        makeInstr(.{ .call_word = "consume-union" }),
+    };
+
+    try dict.put("test-word", .{
+        .name = "test-word",
+        .source_file = "test.1z",
+        .action = .{ .compound = body },
+    });
+
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off);
+    defer engine.deinit();
+
+    const result = try engine.inferWord("test-word");
+    try testing.expectEqual(InferenceResult{ .known = 0 }, result);
+    try testing.expectEqual(@as(usize, 0), engine.diagnostics.items.len);
+}
+
+test "declared any input accepts concrete typed value" {
+    var dict = Dictionary.init(testing.allocator);
+    defer dict.deinit();
+    var dispatch = DispatchTable.init(testing.allocator);
+    defer dispatch.deinit();
+
+    var any_tv = TypeValue{ .name = "any", .descriptor = null };
+    var fixnum_tv = TypeValue{ .name = "fixnum", .descriptor = null };
+    var btv: std.StringHashMapUnmanaged(*TypeValue) = .{};
+    defer btv.deinit(testing.allocator);
+    try btv.put(testing.allocator, "fixnum", &fixnum_tv);
+
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
+    }.f;
+
+    try dict.put("consume-any", .{
+        .name = "consume-any",
+        .stack_effect = .{
+            .inputs = &.{.{ .name = "x", .type_annotation = &any_tv }},
+            .outputs = &.{},
+        },
+        .action = .{ .native = dummy },
+    });
+
+    const body: []const Instruction = &.{
+        makeInstr(.{ .push_literal = .{ .fixnum = 42 } }),
+        makeInstr(.{ .call_word = "consume-any" }),
+    };
+
+    try dict.put("test-word", .{
+        .name = "test-word",
+        .source_file = "test.1z",
+        .action = .{ .compound = body },
+    });
+
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, &any_tv, .err, .off);
+    defer engine.deinit();
+
+    const result = try engine.inferWord("test-word");
+    try testing.expectEqual(InferenceResult{ .known = 0 }, result);
+    try testing.expectEqual(@as(usize, 0), engine.diagnostics.items.len);
+}
+
+test "declared parent enum input accepts tagged variant value" {
+    var dict = Dictionary.init(testing.allocator);
+    defer dict.deinit();
+    var dispatch = DispatchTable.init(testing.allocator);
+    defer dispatch.deinit();
+
+    var color_tv = TypeValue{ .name = "color", .descriptor = null };
+    var color_red_tv = TypeValue{ .name = "color:red", .descriptor = null };
+    var btv: std.StringHashMapUnmanaged(*TypeValue) = .{};
+    defer btv.deinit(testing.allocator);
+
+    var tagged_type = value_mod.VirtualType{
+        .name = "color:red",
+        .inner_type = "symbol",
+        .parent_type = &color_tv,
+        .type_val = &color_red_tv,
+    };
+    var inner = Value{ .symbol = "red" };
+    const tagged = Value{ .tagged = .{ .tag = &tagged_type, .inner = &inner } };
+
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
+    }.f;
+
+    try dict.put("consume-color", .{
+        .name = "consume-color",
+        .stack_effect = .{
+            .inputs = &.{.{ .name = "c", .type_annotation = &color_tv }},
+            .outputs = &.{},
+        },
+        .action = .{ .native = dummy },
+    });
+
+    const body: []const Instruction = &.{
+        makeInstr(.{ .push_literal = tagged }),
+        makeInstr(.{ .call_word = "consume-color" }),
+    };
+
+    try dict.put("test-word", .{
+        .name = "test-word",
+        .source_file = "test.1z",
+        .action = .{ .compound = body },
+    });
+
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off);
+    defer engine.deinit();
+
+    const result = try engine.inferWord("test-word");
+    try testing.expectEqual(InferenceResult{ .known = 0 }, result);
+    try testing.expectEqual(@as(usize, 0), engine.diagnostics.items.len);
+}
+
+test "declared base input accepts parameterized tagged value" {
+    var dict = Dictionary.init(testing.allocator);
+    defer dict.deinit();
+    var dispatch = DispatchTable.init(testing.allocator);
+    defer dispatch.deinit();
+
+    var array_tv = TypeValue{ .name = "array", .descriptor = null };
+    var array_fixnum_tv = TypeValue{ .name = "array(fixnum)", .descriptor = null };
+    var btv: std.StringHashMapUnmanaged(*TypeValue) = .{};
+    defer btv.deinit(testing.allocator);
+
+    var tagged_type = value_mod.VirtualType{
+        .name = "array(fixnum)",
+        .inner_type = "array",
+        .base_type = &array_tv,
+        .type_val = &array_fixnum_tv,
+    };
+    var elems = [_]Value{ .{ .fixnum = 1 }, .{ .fixnum = 2 } };
+    var inner = Value{ .array = elems[0..] };
+    const tagged = Value{ .tagged = .{ .tag = &tagged_type, .inner = &inner } };
+
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
+    }.f;
+
+    try dict.put("consume-array", .{
+        .name = "consume-array",
+        .stack_effect = .{
+            .inputs = &.{.{ .name = "xs", .type_annotation = &array_tv }},
+            .outputs = &.{},
+        },
+        .action = .{ .native = dummy },
+    });
+
+    const body: []const Instruction = &.{
+        makeInstr(.{ .push_literal = tagged }),
+        makeInstr(.{ .call_word = "consume-array" }),
+    };
+
+    try dict.put("test-word", .{
+        .name = "test-word",
+        .source_file = "test.1z",
+        .action = .{ .compound = body },
+    });
+
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off);
+    defer engine.deinit();
+
+    const result = try engine.inferWord("test-word");
+    try testing.expectEqual(InferenceResult{ .known = 0 }, result);
+    try testing.expectEqual(@as(usize, 0), engine.diagnostics.items.len);
+}
+
+test "type union allMatch accepts members via parent fallback" {
+    var color_tv = TypeValue{ .name = "color", .descriptor = null };
+    var red_tv = TypeValue{ .name = "color:red", .descriptor = null };
+    var blue_tv = TypeValue{ .name = "color:blue", .descriptor = null };
+
+    var type_union = TypeUnion{};
+    type_union.add(.{ .tv = &red_tv, .parent_type = &color_tv });
+    type_union.add(.{ .tv = &blue_tv, .parent_type = &color_tv });
+
+    try testing.expect(type_union.allMatch(&color_tv, null));
 }
 
 test "unknown type skips check" {
@@ -2538,8 +2919,8 @@ test "unknown type skips check" {
     defer btv.deinit(testing.allocator);
     try btv.put(testing.allocator, "fixnum", &fixnum_tv);
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     try dict.put("unknown-producer", .{
@@ -2571,7 +2952,7 @@ test "unknown type skips check" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, .err, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -2592,8 +2973,8 @@ test "type check mode off skips all checks" {
     try btv.put(testing.allocator, "fixnum", &fixnum_tv);
     try btv.put(testing.allocator, "string", &string_tv);
 
-    const dummy: @import("dictionary.zig").NativeFn = struct {
-        fn f(_: *@import("context.zig").Context) anyerror!void {}
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
     }.f;
 
     try dict.put("consume-fixnum", .{
@@ -2616,7 +2997,7 @@ test "type check mode off skips all checks" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, .off, .off);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .off, .off);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");

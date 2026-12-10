@@ -27,6 +27,32 @@ extern "C" {
 /* Opaque interpreter handle. */
 typedef void *onez_t;
 
+/* Callback function type for host-registered words. The callback receives
+ * the onez_t context and a user_data pointer provided at registration time.
+ *
+ * The callback may use the normal push / pop / value APIs to interact with
+ * the 1z stack and values. It should return ONEZ_OK (0) on success, or a
+ * positive error code on failure. After failure, call `onez_last_error`
+ * for a human-readable message.
+ */
+typedef int (*onez_callback_fn)(onez_t ctx, void *user_data);
+
+/*
+ * Opaque value handle. Valid until onez_deinit on the owning context.
+ *
+ * A handle is bound to the context that created it. Passing a handle to
+ * a different context, or using it after the owning context has been
+ * destroyed, is undefined behavior (same contract as onez_t itself).
+ *
+ * Each onez_pop_value call allocates a small arena cell that lives until
+ * onez_deinit. Handles are cheap but not free; callers doing unbounded
+ * pop_value calls on a long-lived context will accumulate memory.
+ */
+typedef void *onez_value_t;
+
+/* Opaque type handle for dispatch integration. Obtained via onez_lookup_type. */
+typedef void *onez_type_t;
+
 /* ---- Type codes, as returned by onez_stack_type ---- */
 
 #define ONEZ_TYPE_UNKNOWN     0
@@ -48,6 +74,7 @@ typedef void *onez_t;
 #define ONEZ_TYPE_ITERATOR    16
 #define ONEZ_TYPE_TYPE_VAL    17
 #define ONEZ_TYPE_UNIT        18
+#define ONEZ_TYPE_STRUCT      19
 
 /* ---- Error codes ---- */
 
@@ -56,11 +83,55 @@ typedef void *onez_t;
 #define ONEZ_ERR_TYPE_MISMATCH  1
 #define ONEZ_ERR_STACK_UNDERFLOW 2
 #define ONEZ_ERR_ALLOC          3
+#define ONEZ_ERR_NULL_VALUE    -2
+#define ONEZ_ERR_INDEX_OUT_OF_RANGE 4
+#define ONEZ_ERR_KEY_NOT_FOUND      5
+#define ONEZ_ERR_LOAD_FAILED        6
+#define ONEZ_ERR_NOT_HOST_WORD      7
+#define ONEZ_ERR_INVALID_EFFECT     8
+#define ONEZ_ERR_WORD_NOT_FOUND     9
+#define ONEZ_ERR_ISOLATION_UNDERFLOW 10
+
+/* ---- Diagnostic severity ---- *
+ *
+ * Returned by onez_diag_severity() to classify diagnostics produced by
+ * onez_check(). Values match the declaration order of the internal
+ * Severity enum, so the mapping is stable.
+ */
+
+#define ONEZ_DIAG_ERROR   0
+#define ONEZ_DIAG_WARNING 1
+#define ONEZ_DIAG_NOTE    2
 
 /* ----- Lifecycle ----- */
 
 /*
- * Create and initialize a new interpreter context. Loads the prelude.
+ * Create and initialize a new interpreter context with primitives only.
+ * The prelude is NOT loaded. Call onez_load_prelude() afterwards to load
+ * the default embedded prelude or a custom prelude from a file.
+ *
+ * Returns NULL on allocation failure.
+ *
+ * The standard library is discovered relative to the executable by default.
+ * Call `onez_set_stdlib_path` after init if the stdlib lives elsewhere.
+ */
+onez_t onez_init_no_prelude(void);
+
+/*
+ * Load the prelude into a context created with onez_init_no_prelude().
+ *
+ * If path is NULL, the default embedded prelude is loaded.
+ * If path is non-NULL, the file at the given null-terminated path is
+ * read and used as the prelude source.
+ *
+ * Returns ONEZ_OK on success, or ONEZ_ERR_LOAD_FAILED on failure.
+ */
+int onez_load_prelude(onez_t ctx, const char *path);
+
+/*
+ * Create and initialize a new interpreter context. Loads the default
+ * embedded prelude. Equivalent to onez_init_no_prelude() followed by
+ * onez_load_prelude(ctx, NULL).
  *
  * Returns NULL on allocation or prelude failure.
  *
@@ -71,7 +142,7 @@ onez_t onez_init(void);
 
 /*
  * Destroy an interpreter context and free all associated memory.
- * Passing NULL is safe, and trated as noöp.
+ * Passing NULL is safe, and treated as noöp.
  */
 void onez_deinit(onez_t ctx);
 
@@ -86,6 +157,163 @@ void onez_deinit(onez_t ctx);
  */
 int onez_eval(onez_t ctx, const char *code, size_t len);
 
+/*
+ * Evaluate a .1z file by path. The null-terminated path is opened, read
+ * line-by-line, and executed as if passed to onez_eval. No module is
+ * created; definitions become visible in the current scope.
+ *
+ * Sets source attribution for error messages to the given file path.
+ *
+ * Returns ONEZ_OK on success, or a non-zero error code on failure.
+ */
+int onez_eval_file(onez_t ctx, const char *path);
+
+/* ---- Isolation ---- */
+
+/*
+ * Push an isolation frame. Type registrations, dispatch entries, and
+ * protocol obligations created after this call are scoped: they will
+ * be discarded when onez_isolation_end is called. Stack values are
+ * not affected -- only type-system side effects are isolated.
+ *
+ * Isolation frames nest: each begin must have a matching end.
+ *
+ * Returns ONEZ_OK on success, or ONEZ_ERR_ALLOC on allocation failure.
+ */
+int onez_isolation_begin(onez_t ctx);
+
+/*
+ * Pop an isolation frame, discarding type-system side effects created
+ * since the matching onez_isolation_begin call.
+ *
+ * Must be called even if evaluation within the isolation scope failed,
+ * to ensure frames are properly cleaned up.
+ *
+ * Returns ONEZ_OK on success.
+ * Returns ONEZ_ERR_ISOLATION_UNDERFLOW if no isolation frame is active.
+ */
+int onez_isolation_end(onez_t ctx);
+
+/*
+ * Convenience wrapper: evaluate code within an isolation scope.
+ *
+ * Equivalent to:
+ *
+ *   onez_isolation_begin(ctx);
+ *   int rc = onez_eval(ctx, code, len);
+ *   onez_isolation_end(ctx); // <- always runs, even if eval failed
+ *   return rc;
+ *
+ * Stack values survive; type-system side effects are discarded.
+ */
+int onez_eval_isolated(onez_t ctx, const char *code, size_t len);
+
+/*
+ * Register a host callback as a top-level 1z word.
+ *
+ * The name is copied. The callback receives the same onez_t handle passed to
+ * onez_register_word and may use the normal push / pop / value APIs.
+ */
+int onez_register_word(onez_t ctx, const char *name, onez_callback_fn callback, void *user_data);
+
+/*
+ * Register a host callback as a top-level 1z word with an optional stack
+ * effect annotation.
+ *
+ * effect_str may be NULL (no effect) or a stack effect string such as
+ * "a b -- c" or "( a b -- c )". Parentheses are stripped automatically.
+ * The annotated effect is visible through the 1z `help` word and the
+ * >word-info introspection API.
+ *
+ * Returns ONEZ_ERR_INVALID_EFFECT if effect_str is non-NULL but malformed.
+ */
+int onez_register_word_with_effect(onez_t ctx, const char *name,
+    const char *effect_str, onez_callback_fn callback, void *user_data);
+
+/*
+ * Remove a previously registered host word from the dictionary.
+ *
+ * Only words registered via onez_register_word can be unregistered.
+ * Attempting to unregister a native or compound word returns
+ * ONEZ_ERR_NOT_HOST_WORD.
+ *
+ * Returns ONEZ_OK on success.
+ * Returns ONEZ_ERR_KEY_NOT_FOUND if the word is not in the dictionary.
+ * Returns ONEZ_ERR_NOT_HOST_WORD if the word exists but is not a host callback.
+ */
+int onez_unregister_word(onez_t ctx, const char *name);
+
+/*
+ * Set a custom error message from within a host callback.
+ *
+ * Call this before returning a non-zero status from a callback to provide
+ * a human-readable error message. The message is copied; the caller
+ * retains ownership of `msg`. The string need not be null-terminated;
+ * `len` bytes are read.
+ *
+ * If called outside a callback, the message is stored but has no effect
+ * until the next error is raised.
+ */
+void onez_set_error(onez_t ctx, const char *msg, size_t len);
+
+/* ---- Type lookup and dispatch ---- */
+
+/*
+ * Look up a type by name, returning an opaque handle for use with
+ * onez_register_method. The handle remains valid for the lifetime of
+ * the context.
+ *
+ * Returns NULL if the type is not found, or if ctx or name is NULL.
+ */
+onez_type_t onez_lookup_type(onez_t ctx, const char *name);
+
+/*
+ * Register a host callback as a method on an existing generic word for
+ * a specific type combination.
+ *
+ * type_a and type_b are type handles obtained from onez_lookup_type.
+ * Pass NULL for a wildcard:
+ *   - type_a=NULL, type_b=NULL: unary wildcard (matches any single arg)
+ *   - type_a=T,    type_b=NULL: unary method for type T
+ *   - type_a=NULL, type_b=T:   binary wildcard on first, exact on second
+ *   - type_a=T,    type_b=U:   exact binary method
+ *
+ * The word must already exist in the dictionary. If the same type
+ * combination is already registered, the new callback overwrites it.
+ *
+ * Returns ONEZ_OK on success.
+ * Returns ONEZ_ERR_WORD_NOT_FOUND if word_name is not in the dictionary.
+ */
+int onez_register_method(onez_t ctx, const char *word_name,
+    onez_type_t type_a, onez_type_t type_b,
+    onez_callback_fn callback, void *user_data);
+
+/* ---- Module loading ---- */
+
+/*
+ * Load and execute a .1z file. The path is resolved using the same rules
+ * as the 1z `load-file` primitive: relative paths resolve against the
+ * current source directory, absolute paths are used directly.
+ *
+ * On success, the loaded module is pushed onto the stack. The caller may
+ * pop it with onez_pop_value, import it with onez_eval(ctx, "import", 6),
+ * or leave it on the stack.
+ *
+ * Returns ONEZ_OK on success, or ONEZ_ERR_LOAD_FAILED on failure.
+ */
+int onez_load_file(onez_t ctx, const char *path, size_t path_len);
+
+/*
+ * Load a module by name and import all its public words into the current
+ * scope. Equivalent to `use "name" ;` in 1z source code.
+ *
+ * Module resolution searches the configured load paths and stdlib path.
+ * Cached modules are reused without reloading.
+ *
+ * Returns ONEZ_OK on success, or ONEZ_ERR_LOAD_FAILED on failure.
+ */
+int onez_use_module(onez_t ctx, const char *name, size_t name_len);
+
 /* ---- Push (C -> 1z stack) ---- */
 
 int onez_push_int(onez_t ctx, int64_t value);
@@ -98,6 +326,111 @@ int onez_push_bool(onez_t ctx, bool value);
  * bytes are copied.
  */
 int onez_push_string(onez_t ctx, const char *data, size_t len);
+
+/*
+ * Push a symbol onto the stack. The data is copied; the caller retains
+ * ownership of `data`. The string need not be null-terminated; `len`
+ * bytes are copied.
+ */
+int onez_push_symbol(onez_t ctx, const char *data, size_t len);
+
+/*
+ * Push an array built from an array of value handles onto the stack.
+ *
+ * Returns ONEZ_OK on success.
+ * Returns ONEZ_ERR_NULL_VALUE if any element handle is NULL.
+ */
+int onez_push_array(onez_t ctx, const onez_value_t *handles, size_t count);
+
+/*
+ * Pop any value from the stack as an opaque handle.
+ *
+ * On success, *out is set to a non-NULL handle and ONEZ_OK is returned.
+ * Returns ONEZ_ERR_STACK_UNDERFLOW if the stack is empty.
+ * Returns ONEZ_ERR_ALLOC if the arena allocation fails.
+ * Returns ONEZ_ERR_NULL_HANDLE if ctx is NULL.
+ */
+int onez_pop_value(onez_t ctx, onez_value_t *out);
+
+/*
+ * Push a previously obtained value handle back onto the stack.
+ *
+ * The handle must belong to the same context. Passing a handle from a
+ * different context is undefined behavior.
+ *
+ * Returns ONEZ_OK on success.
+ * Returns ONEZ_ERR_NULL_HANDLE if ctx is NULL.
+ * Returns ONEZ_ERR_NULL_VALUE if handle is NULL.
+ * Returns ONEZ_ERR_ALLOC on stack allocation failure.
+ */
+int onez_push_value(onez_t ctx, onez_value_t handle);
+
+/*
+ * Return the type code of a value handle (ONEZ_TYPE_* constants).
+ * Returns ONEZ_TYPE_UNKNOWN if handle is NULL.
+ */
+int onez_value_type(onez_value_t handle);
+
+/* ---- Value access ---- */
+
+/*
+ * Return the number of elements in an array handle.
+ * Returns 0 if handle is NULL or not an array.
+ */
+size_t onez_array_length(onez_value_t handle);
+
+/*
+ * Get the element at `index` from an array handle.
+ *
+ * On success, *out is set to a new handle and ONEZ_OK is returned.
+ * Returns ONEZ_ERR_TYPE_MISMATCH if handle is not an array.
+ * Returns ONEZ_ERR_INDEX_OUT_OF_RANGE if index >= array length.
+ */
+int onez_array_get(onez_t ctx, onez_value_t handle, size_t index, onez_value_t *out);
+
+/*
+ * Look up a string key in a hash handle.
+ *
+ * On success, *out is set to a new handle and ONEZ_OK is returned.
+ * Returns ONEZ_ERR_TYPE_MISMATCH if handle is not a hash.
+ * Returns ONEZ_ERR_KEY_NOT_FOUND if the key is not present.
+ */
+int onez_hash_get(onez_t ctx, onez_value_t handle, const char *key, size_t key_len, onez_value_t *out);
+
+/*
+ * Return the keys of a hash as an array handle of symbols.
+ *
+ * On success, *out is set to a new array handle and ONEZ_OK is returned.
+ * Returns ONEZ_ERR_TYPE_MISMATCH if handle is not a hash.
+ */
+int onez_hash_keys(onez_t ctx, onez_value_t handle, onez_value_t *out);
+
+/*
+ * Look up a field by name on a struct instance handle.
+ *
+ * On success, *out is set to a new handle and ONEZ_OK is returned.
+ * Returns ONEZ_ERR_TYPE_MISMATCH if handle is not a struct instance.
+ * Returns ONEZ_ERR_KEY_NOT_FOUND if the field name is not present.
+ */
+int onez_struct_get(onez_t ctx, onez_value_t handle, const char *field, size_t field_len, onez_value_t *out);
+
+/*
+ * Return the tag name of a virtual type (tagged value) handle.
+ *
+ * On success, *out_ptr and *out_len are set to the name string.
+ * The pointer is valid until onez_deinit.
+ * Returns ONEZ_ERR_TYPE_MISMATCH if handle is not a tagged value.
+ * Returns ONEZ_ERR_NULL_VALUE if handle is NULL.
+ */
+int onez_virtual_type_name(onez_value_t handle, const char **out_ptr, size_t *out_len);
+
+/*
+ * Unwrap a virtual type (tagged value) to get its inner value.
+ *
+ * On success, *out is set to a new handle for the inner value.
+ * Returns ONEZ_ERR_TYPE_MISMATCH if handle is not a tagged value.
+ */
+int onez_virtual_unwrap(onez_t ctx, onez_value_t handle, onez_value_t *out);
 
 /* ---- Pop (1z stack -> C) ---- */
 
@@ -140,6 +473,146 @@ int onez_stack_type(onez_t ctx, size_t index);
  */
 const char *onez_last_error(onez_t ctx);
 
+/*
+ * Print structured error details to stderr. Includes source location,
+ * error type, stack traces, and hints when available.
+ */
+void onez_print_error(onez_t ctx);
+
+/* ---- Static analysis ---- *
+ *
+ * onez_check() runs 1z's static analyzer over a chunk of source without
+ * executing non-definition statements. It is the embedded equivalent of
+ * the `--check` CLI flag: stack-effect inference, type checking, and
+ * arity validation are performed and reported as diagnostics, which can
+ * be iterated with the onez_diag_* accessors below.
+ *
+ * Behavior
+ * --------
+ * - The source is parsed line-by-line using the same statement processor
+ *   that onez_eval() uses.
+ * - Statements ending in `;` are treated as definitions: they are
+ *   registered into the current local frame. All other statements are
+ *   parsed and dropped; they are NOT executed.
+ * - After parsing, the inference engine analyzes every compound word
+ *   whose `source_file` matches `ctx.current_source` at the time of the
+ *   call.
+ * - Any #pragma directives in the checked source (`suppress-checks`,
+ *   `suppress-undeclared`, `type-check`, `callsite-arity-mismatch`)
+ *   affect severity and reporting exactly as they would under `--check`.
+ *
+ * Persistence
+ * -----------
+ * onez_check() is persistent by default: definitions added by the call
+ * remain in the dictionary after it returns. This matches onez_eval().
+ * Repeated onez_check() calls against different source names accumulate;
+ * calls against the same source name redefine those words.
+ *
+ * To run an ephemeral check, wrap the call in an isolation bracket. This
+ * is the composable way to opt into ephemeral semantics, and it lets the
+ * caller read diagnostics BEFORE the isolation frame is popped:
+ *
+ *   // Check a snippet without leaking definitions into the host context.
+ *   onez_isolation_begin(ctx);
+ *   int rc = onez_check(ctx, src, len);
+ *   for (size_t i = 0; i < onez_diag_count(ctx); i++) {
+ *       fprintf(stderr, "%s: %s\n",
+ *               onez_diag_source(ctx, i),
+ *               onez_diag_message(ctx, i));
+ *   }
+ *   onez_isolation_end(ctx);
+ *
+ * No dedicated `onez_check_isolated` helper is provided because the
+ * bracket form above is both trivial and more flexible.
+ *
+ * Source scoping
+ * --------------
+ * Analysis filters to words whose `source_file` equals `ctx.current_source`
+ * at the time of the call. To check multiple independent snippets, set a
+ * distinct source name with onez_set_source() before each call (for
+ * example, a file path or a synthetic name like "snippet-1"). Without
+ * explicit source control, every word defined under the default "<repl>"
+ * source is re-analyzed on each call.
+ *
+ * Return code
+ * -----------
+ * Returns ONEZ_OK (0) when no error-severity diagnostics were produced
+ * and parsing succeeded. Returns 1 if any error diagnostic was produced
+ * or if parsing failed. Warnings and notes DO NOT affect the return
+ * code; iterate with onez_diag_* to discover them.
+ *
+ * Parse errors vs inference diagnostics
+ * -------------------------------------
+ * Parse errors surface through onez_last_error() and DO NOT populate the
+ * diagnostics list: onez_diag_count() returns 0 in that case. This
+ * matches the LSP separation between syntax errors and inference output.
+ * Callers that want to treat both uniformly can check onez_last_error()
+ * whenever onez_check() returns a non-zero code.
+ *
+ * Diagnostic lifetime
+ * -------------------
+ * Each onez_check() call clears the previous diagnostics list before
+ * running. Any pointers returned by a previous onez_diag_message(),
+ * onez_diag_source(), or onez_diag_word() call are invalidated at the
+ * start of the next onez_check() on the same handle. Other API calls
+ * (including onez_eval) do not touch the diagnostics list.
+ */
+int onez_check(onez_t ctx, const char *code, size_t len);
+
+/*
+ * Return the number of diagnostics produced by the most recent
+ * onez_check() call on this handle. Returns 0 on a null handle.
+ */
+size_t onez_diag_count(onez_t ctx);
+
+/*
+ * Return the severity of the diagnostic at `index`. One of
+ * ONEZ_DIAG_ERROR, ONEZ_DIAG_WARNING, or ONEZ_DIAG_NOTE.
+ * Returns -1 on a null handle or out-of-range index.
+ */
+int onez_diag_severity(onez_t ctx, size_t index);
+
+/*
+ * Return the null-terminated message of the diagnostic at `index`.
+ * Returns NULL on a null handle or out-of-range index.
+ *
+ * The returned pointer is valid only until the next onez_check() call
+ * on this handle. Hosts that need to retain diagnostic data across
+ * checks must copy the string.
+ */
+const char *onez_diag_message(onez_t ctx, size_t index);
+
+/*
+ * Return the null-terminated source-file name attributed to the
+ * diagnostic at `index`. Returns NULL when the underlying diagnostic
+ * has no associated source file, on a null handle, or on an
+ * out-of-range index.
+ *
+ * The returned pointer is valid only until the next onez_check() call
+ * on this handle. Hosts that need to retain diagnostic data across
+ * checks must copy the string.
+ */
+const char *onez_diag_source(onez_t ctx, size_t index);
+
+/*
+ * Return the source line of the diagnostic at `index`. Returns 0 when
+ * the line is unknown, the handle is null, or the index is out of
+ * range. Callers that need to distinguish "unknown line" from
+ * "out-of-range index" should check onez_diag_count() first.
+ */
+size_t onez_diag_line(onez_t ctx, size_t index);
+
+/*
+ * Return the null-terminated name of the word the diagnostic at
+ * `index` was reported against. Returns NULL on a null handle or
+ * out-of-range index.
+ *
+ * The returned pointer is valid only until the next onez_check() call
+ * on this handle. Hosts that need to retain diagnostic data across
+ * checks must copy the string.
+ */
+const char *onez_diag_word(onez_t ctx, size_t index);
+
 /* ---- Configuration ---- */
 
 /*
@@ -147,6 +620,51 @@ const char *onez_last_error(onez_t ctx);
  * Call this after `onez_init` if the stdlib is not in the default location.
  */
 int onez_set_stdlib_path(onez_t ctx, const char *path, size_t len);
+
+/*
+ * Set the source name used in error messages. The data is copied.
+ * Defaults to "<repl>". onez_set_args sets this to argv[0] automatically.
+ */
+int onez_set_source(onez_t ctx, const char *data, size_t len);
+
+/*
+ * Set command-line arguments on the context. Populates program_args for
+ * sys-info access and sets source attribution to argv[0].
+ * The argv strings are NOT copied; they must remain valid for the lifetime
+ * of the handle.
+ */
+int onez_set_args(onez_t ctx, int argc, char **argv);
+
+/*
+ * Register library names that are statically linked into the executable.
+ *
+ * When `lib-open` encounters one of these names at runtime, it uses
+ * dlopen(NULL) to access the main executable's symbol table instead of
+ * loading a shared library. This enables AOT executables built with
+ * --link-static=LIB to resolve FFI symbols without a runtime .so/.dylib.
+ *
+ * This is a single-shot, non-additive call: it replaces any previously
+ * registered list rather than appending to it. Must be called before
+ * running any 1z code.
+ *
+ * The name strings are copied; the caller retains ownership of the array
+ * and its contents.
+ */
+int onez_set_static_libs(onez_t ctx, const char **names, unsigned int count);
+
+/* ---- AOT Runtime ---- */
+
+/*
+ * Register the AOT-compiled dispatch table with the runtime.
+ * `table` is an array of function pointers (NULL for uncompiled slots).
+ * `size` is the number of entries.
+ */
+int onez_runtime_register_compiled(onez_t rt, int32_t (**table)(uintptr_t), const char **names, uint32_t size);
+
+/*
+ * Execute the AOT entry word. Returns 0 on success, non-zero on error.
+ */
+int32_t onez_runtime_run(onez_t rt, uint32_t entry_word_id);
 
 #ifdef __cplusplus
 }

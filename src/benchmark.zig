@@ -1,5 +1,6 @@
 const std = @import("std");
 const Value = @import("value.zig").Value;
+const dispatch = @import("dispatch.zig");
 
 /// Output format for benchmark CLI reporting
 pub const BenchmarkOutput = enum { none, human, json };
@@ -26,6 +27,23 @@ fn allocProfileLessThan(_: void, a: AllocProfileEntry, b: AllocProfileEntry) boo
     const abs_a: i64 = if (a.profile.net_bytes >= 0) a.profile.net_bytes else -a.profile.net_bytes;
     const abs_b: i64 = if (b.profile.net_bytes >= 0) b.profile.net_bytes else -b.profile.net_bytes;
     return abs_a > abs_b;
+}
+
+fn formatPercent(writer: anytype, numerator: u64, denominator: u64) !void {
+    if (denominator == 0) {
+        try writer.writeAll("0.0%");
+        return;
+    }
+
+    const scaled = percentTenths(numerator, denominator);
+    const whole: u64 = @intCast(scaled / 10);
+    const frac: u8 = @intCast(scaled % 10);
+    try writer.print("{d}.{d}%", .{ whole, frac });
+}
+
+fn percentTenths(numerator: u64, denominator: u64) u128 {
+    if (denominator == 0) return 0;
+    return @divTrunc((@as(u128, numerator) * 1000) + (@as(u128, denominator) / 2), denominator);
 }
 
 /// Benchmark statistics collected during execution
@@ -71,6 +89,9 @@ pub const BenchmarkStats = struct {
     word_alloc_profiles: std.StringHashMapUnmanaged(WordAllocProfile) = .{},
     alloc_profile_stack: [1024]usize = [_]usize{0} ** 1024,
     alloc_profile_depth: usize = 0,
+
+    // Value variant histogram collected from a live snapshot at program exit.
+    variant_counts: []u64 = &.{},
 
     /// Start the benchmark timer
     pub fn start(self: *BenchmarkStats) void {
@@ -160,6 +181,33 @@ pub const BenchmarkStats = struct {
     /// Free per-word allocation profile hash map
     pub fn deinit(self: *BenchmarkStats, alloc: std.mem.Allocator) void {
         self.word_alloc_profiles.deinit(alloc);
+        if (self.variant_counts.len > 0) {
+            alloc.free(self.variant_counts);
+            self.variant_counts = &.{};
+        }
+    }
+
+    /// Collect a histogram of live Value discriminants reachable from the
+    /// supplied roots. Traversal follows nested arrays, hashes, quotations,
+    /// and other value-bearing containers while guarding against cycles.
+    pub fn collectVariantHistogram(
+        self: *BenchmarkStats,
+        alloc: std.mem.Allocator,
+        roots: []const Value,
+    ) std.mem.Allocator.Error!void {
+        const variant_count = valueVariantCount();
+        if (self.variant_counts.len != variant_count) {
+            if (self.variant_counts.len > 0) alloc.free(self.variant_counts);
+            self.variant_counts = try alloc.alloc(u64, variant_count);
+        }
+        @memset(self.variant_counts, 0);
+
+        var walker = VariantHistogramWalker{};
+        defer walker.deinit(std.heap.page_allocator);
+
+        for (roots) |root| {
+            try walker.walkValue(std.heap.page_allocator, self, root);
+        }
     }
 
     /// Get total instruction count
@@ -350,6 +398,28 @@ pub const BenchmarkStats = struct {
         try formatBytes(writer, self.peak_live_bytes);
         try writer.writeAll("\n");
 
+        if (self.variant_counts.len > 0) {
+            var total_variants: u64 = 0;
+            for (self.variant_counts) |count| total_variants += count;
+
+            if (total_variants > 0) {
+                const Tag = std.meta.Tag(Value);
+
+                try writer.writeAll("\nValue Variants:\n");
+                inline for (std.meta.fields(Tag)) |field| {
+                    const tag: Tag = @enumFromInt(field.value);
+                    const count = self.variant_counts[@intFromEnum(tag)];
+                    if (count > 0) {
+                        try writer.print("  {s:<16} ", .{variantName(tag)});
+                        try formatNumber(writer, count);
+                        try writer.writeAll("  (");
+                        try formatPercent(writer, count, total_variants);
+                        try writer.writeAll(")\n");
+                    }
+                }
+            }
+        }
+
         // Allocation profile section
         if (self.word_alloc_profiles.count() > 0) {
             try writer.writeAll("\nAllocation Profile (top 10 by net bytes):\n");
@@ -383,8 +453,11 @@ pub const BenchmarkStats = struct {
 
     /// Output benchmark results in JSON format
     pub fn formatJson(self: *const BenchmarkStats, writer: anytype) !void {
+        var total_variants: u64 = 0;
+        for (self.variant_counts) |count| total_variants += count;
+
         try writer.print(
-            \\{{"timing":{{"prelude_ns":{d},"prelude_parse_ns":{d},"prelude_exec_ns":{d},"user_ns":{d},"total_ns":{d}}},"prelude_inventory":{{"dict_entries":{d},"dispatch_user":{d},"dispatch_native":{d},"type_values":{d},"enum_entries":{d},"pragma_entries":{d},"virtual_types":{d},"struct_types":{d}}},"instructions":{{"push_literal":{d},"call_word":{d},"total":{d}}},"stack":{{"peak_depth":{d},"peak_task_stack_usage":{d}}},"jit":{{"words_compiled":{d},"compile_time_ns":{d}}},"memory":{{"allocations":{d},"bytes":{d},"peak_live_bytes":{d}}},"alloc_profile":[
+            \\{{"timing":{{"prelude_ns":{d},"prelude_parse_ns":{d},"prelude_exec_ns":{d},"user_ns":{d},"total_ns":{d}}},"prelude_inventory":{{"dict_entries":{d},"dispatch_user":{d},"dispatch_native":{d},"type_values":{d},"enum_entries":{d},"pragma_entries":{d},"virtual_types":{d},"struct_types":{d}}},"instructions":{{"push_literal":{d},"call_word":{d},"total":{d}}},"stack":{{"peak_depth":{d},"peak_task_stack_usage":{d}}},"jit":{{"words_compiled":{d},"compile_time_ns":{d}}},"memory":{{"allocations":{d},"bytes":{d},"peak_live_bytes":{d}}},"value_variants":{{
         , .{
             @as(i64, @intCast(self.preludeTimeNs())),
             @as(i64, @intCast(self.prelude_parse_ns)),
@@ -410,6 +483,28 @@ pub const BenchmarkStats = struct {
             self.total_bytes,
             self.peak_live_bytes,
         });
+
+        if (total_variants > 0) {
+            const Tag = std.meta.Tag(Value);
+            var first_variant = true;
+            inline for (std.meta.fields(Tag)) |field| {
+                const tag: Tag = @enumFromInt(field.value);
+                const count = self.variant_counts[@intFromEnum(tag)];
+                if (count > 0) {
+                    if (!first_variant) try writer.writeAll(",");
+                    first_variant = false;
+                    const scaled = percentTenths(count, total_variants);
+                    try writer.print("\"{s}\":{{\"count\":{d},\"percent\":{d}.{d}}}", .{
+                        variantName(tag),
+                        count,
+                        @as(u64, @intCast(scaled / 10)),
+                        @as(u8, @intCast(scaled % 10)),
+                    });
+                }
+            }
+        }
+
+        try writer.writeAll("},\"alloc_profile\":[");
 
         // Collect and sort allocation profile entries
         if (self.word_alloc_profiles.count() > 0) {
@@ -439,30 +534,166 @@ pub const BenchmarkStats = struct {
     }
 };
 
-/// A single entry in a benchmark report.
-pub const BenchmarkReportEntry = struct {
-    label: []const u8,
-    results: *std.StringHashMapUnmanaged(Value),
-};
+// 😬 that was not obvious to me
+fn valueVariantCount() usize {
+    return @typeInfo(Value).@"union".fields.len;
+}
 
-/// A benchmark report collecting multiple benchmark entries for reporting later.
-pub const BenchmarkReport = struct {
-    entries: std.ArrayListUnmanaged(BenchmarkReportEntry) = .{},
-    allocator: std.mem.Allocator,
+fn variantName(comptime tag: std.meta.Tag(Value)) []const u8 {
+    return switch (tag) {
+        .error_value => "error-value",
+        else => dispatch.builtinTypeName(tag),
+    };
+}
 
-    pub fn init(alloc: std.mem.Allocator) BenchmarkReport {
-        return .{ .allocator = alloc };
+const VariantHistogramWalker = struct {
+    array_slices: std.AutoHashMapUnmanaged(usize, void) = .{},
+    quotation_slices: std.AutoHashMapUnmanaged(usize, void) = .{},
+    hashes: std.AutoHashMapUnmanaged(usize, void) = .{},
+    vectors: std.AutoHashMapUnmanaged(usize, void) = .{},
+    sets: std.AutoHashMapUnmanaged(usize, void) = .{},
+    mutable_maps: std.AutoHashMapUnmanaged(usize, void) = .{},
+    struct_instances: std.AutoHashMapUnmanaged(usize, void) = .{},
+    value_ptrs: std.AutoHashMapUnmanaged(usize, void) = .{},
+
+    fn deinit(self: *VariantHistogramWalker, alloc: std.mem.Allocator) void {
+        self.array_slices.deinit(alloc);
+        self.quotation_slices.deinit(alloc);
+        self.hashes.deinit(alloc);
+        self.vectors.deinit(alloc);
+        self.sets.deinit(alloc);
+        self.mutable_maps.deinit(alloc);
+        self.struct_instances.deinit(alloc);
+        self.value_ptrs.deinit(alloc);
     }
 
-    pub fn addEntry(self: *BenchmarkReport, label: []const u8, results: *std.StringHashMapUnmanaged(Value)) !void {
-        try self.entries.append(self.allocator, .{ .label = label, .results = results });
+    fn record(stats: *BenchmarkStats, val: Value) void {
+        const idx: usize = @intFromEnum(val);
+        stats.variant_counts[idx] += 1;
     }
 
-    pub fn deinit(self: *BenchmarkReport) void {
-        for (self.entries.items) |*entry| {
-            entry.results.deinit(self.allocator);
+    fn enterPointer(
+        set: *std.AutoHashMapUnmanaged(usize, void),
+        alloc: std.mem.Allocator,
+        ptr_key: usize,
+    ) std.mem.Allocator.Error!bool {
+        const gop = try set.getOrPut(alloc, ptr_key);
+        if (gop.found_existing) return false;
+        gop.value_ptr.* = {};
+        return true;
+    }
+
+    fn walkInstructionSlice(
+        self: *VariantHistogramWalker,
+        alloc: std.mem.Allocator,
+        stats: *BenchmarkStats,
+        instructions: anytype,
+    ) std.mem.Allocator.Error!void {
+        if (instructions.len == 0) return;
+        const ptr_key = @intFromPtr(instructions.ptr);
+        if (!try enterPointer(&self.quotation_slices, alloc, ptr_key)) return;
+        defer _ = self.quotation_slices.remove(ptr_key);
+
+        for (instructions) |instr| {
+            switch (instr.op) {
+                .push_literal => |literal| try self.walkValue(alloc, stats, literal),
+                .call_word => {},
+            }
         }
-        self.entries.deinit(self.allocator);
+    }
+
+    fn walkValue(
+        self: *VariantHistogramWalker,
+        alloc: std.mem.Allocator,
+        stats: *BenchmarkStats,
+        val: Value,
+    ) std.mem.Allocator.Error!void {
+        record(stats, val);
+
+        switch (val) {
+            .array => |items| {
+                if (items.len == 0) return;
+                const ptr_key = @intFromPtr(items.ptr);
+                if (!try enterPointer(&self.array_slices, alloc, ptr_key)) return;
+                defer _ = self.array_slices.remove(ptr_key);
+                for (items) |item| try self.walkValue(alloc, stats, item);
+            },
+            .quotation => |quot| try self.walkInstructionSlice(alloc, stats, quot.instructions),
+            .hash => |h| {
+                const ptr_key = @intFromPtr(h);
+                if (!try enterPointer(&self.hashes, alloc, ptr_key)) return;
+                defer _ = self.hashes.remove(ptr_key);
+                var iter = h.iterator();
+                while (iter.next()) |entry| {
+                    try self.walkValue(alloc, stats, entry.value_ptr.*);
+                }
+            },
+            .vector => |v| {
+                const ptr_key = @intFromPtr(v);
+                if (!try enterPointer(&self.vectors, alloc, ptr_key)) return;
+                defer _ = self.vectors.remove(ptr_key);
+                for (v.items) |item| try self.walkValue(alloc, stats, item);
+            },
+            .set => |s| {
+                const ptr_key = @intFromPtr(s);
+                if (!try enterPointer(&self.sets, alloc, ptr_key)) return;
+                defer _ = self.sets.remove(ptr_key);
+                for (s.keys()) |key| try self.walkValue(alloc, stats, key);
+            },
+            .mutable_map => |m| {
+                const ptr_key = @intFromPtr(m);
+                if (!try enterPointer(&self.mutable_maps, alloc, ptr_key)) return;
+                defer _ = self.mutable_maps.remove(ptr_key);
+                var iter = m.iterator();
+                while (iter.next()) |entry| {
+                    try self.walkValue(alloc, stats, entry.value_ptr.*);
+                }
+            },
+            .struct_instance => |si| {
+                const ptr_key = @intFromPtr(si);
+                if (!try enterPointer(&self.struct_instances, alloc, ptr_key)) return;
+                defer _ = self.struct_instances.remove(ptr_key);
+                for (si.fields) |field| try self.walkValue(alloc, stats, field);
+            },
+            .tagged => |tagged| {
+                const ptr_key = @intFromPtr(tagged.inner);
+                if (!try enterPointer(&self.value_ptrs, alloc, ptr_key)) return;
+                defer _ = self.value_ptrs.remove(ptr_key);
+                try self.walkValue(alloc, stats, tagged.inner.*);
+            },
+            .error_value => |err| {
+                if (err.data) |data| {
+                    const ptr_key = @intFromPtr(data);
+                    if (!try enterPointer(&self.value_ptrs, alloc, ptr_key)) return;
+                    defer _ = self.value_ptrs.remove(ptr_key);
+                    try self.walkValue(alloc, stats, data.*);
+                }
+            },
+            .fixnum,
+            .float,
+            .bignum,
+            .boolean,
+            .string,
+            .symbol,
+            .byte_array,
+            .stream,
+            .resource,
+            .parameter,
+            .module,
+            .marker,
+            .struct_type,
+            .template,
+            .benchmark_report,
+            .stack_effect,
+            .task,
+            .channel,
+            .iterator,
+            .doc_string,
+            .type_val,
+            .sandbox_spec,
+            .unit,
+            => {},
+        }
     }
 };
 
@@ -799,6 +1030,91 @@ test "formatJson includes prelude_parse_ns and prelude_exec_ns" {
     try std.testing.expect(std.mem.indexOf(u8, output, "\"prelude_exec_ns\":400000") != null);
 }
 
+test "formatHuman includes value variants section with counts and percentages" {
+    var stats = BenchmarkStats{};
+    defer stats.deinit(std.testing.allocator);
+    const Tag = std.meta.Tag(Value);
+
+    stats.start_time = 0;
+    stats.prelude_end_time = 1_000_000;
+    stats.end_time = 2_000_000;
+    stats.variant_counts = try std.testing.allocator.alloc(u64, valueVariantCount());
+    @memset(stats.variant_counts, 0);
+    stats.variant_counts[@intFromEnum(Tag.fixnum)] = 3;
+    stats.variant_counts[@intFromEnum(Tag.byte_array)] = 1;
+
+    var buf: [8192]u8 = undefined;
+    var stream = std.io.fixedBufferStream(&buf);
+    try stats.formatHuman(stream.writer());
+
+    const output = stream.getWritten();
+    try std.testing.expect(std.mem.indexOf(u8, output, "Value Variants:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "fixnum") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "byte-array") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "3  (75.0%)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "1  (25.0%)") != null);
+}
+
+test "formatHuman omits value variants when histogram is empty" {
+    var stats = BenchmarkStats{};
+    defer stats.deinit(std.testing.allocator);
+
+    stats.start_time = 0;
+    stats.prelude_end_time = 1_000_000;
+    stats.end_time = 2_000_000;
+    stats.variant_counts = try std.testing.allocator.alloc(u64, valueVariantCount());
+    @memset(stats.variant_counts, 0);
+
+    var buf: [8192]u8 = undefined;
+    var stream = std.io.fixedBufferStream(&buf);
+    try stats.formatHuman(stream.writer());
+
+    const output = stream.getWritten();
+    try std.testing.expect(std.mem.indexOf(u8, output, "Value Variants:") == null);
+}
+
+test "formatJson includes value_variants object" {
+    var stats = BenchmarkStats{};
+    defer stats.deinit(std.testing.allocator);
+    const Tag = std.meta.Tag(Value);
+
+    stats.start_time = 0;
+    stats.prelude_end_time = 1_000_000;
+    stats.end_time = 2_000_000;
+    stats.variant_counts = try std.testing.allocator.alloc(u64, valueVariantCount());
+    @memset(stats.variant_counts, 0);
+    stats.variant_counts[@intFromEnum(Tag.fixnum)] = 3;
+    stats.variant_counts[@intFromEnum(Tag.byte_array)] = 1;
+
+    var buf: [8192]u8 = undefined;
+    var stream = std.io.fixedBufferStream(&buf);
+    try stats.formatJson(stream.writer());
+
+    const output = stream.getWritten();
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"value_variants\":{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"fixnum\":{\"count\":3,\"percent\":75.0}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"byte-array\":{\"count\":1,\"percent\":25.0}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"float\":") == null);
+}
+
+test "formatJson emits empty value_variants object when histogram is empty" {
+    var stats = BenchmarkStats{};
+    defer stats.deinit(std.testing.allocator);
+
+    stats.start_time = 0;
+    stats.prelude_end_time = 1_000_000;
+    stats.end_time = 2_000_000;
+    stats.variant_counts = try std.testing.allocator.alloc(u64, valueVariantCount());
+    @memset(stats.variant_counts, 0);
+
+    var buf: [8192]u8 = undefined;
+    var stream = std.io.fixedBufferStream(&buf);
+    try stats.formatJson(stream.writer());
+
+    const output = stream.getWritten();
+    try std.testing.expect(std.mem.indexOf(u8, output, "\"value_variants\":{}") != null);
+}
+
 test "collectPreludeInventory stores counts" {
     var stats = BenchmarkStats{};
     stats.collectPreludeInventory(100, 200, 50, 30, 10, 6, 45, 15);
@@ -811,6 +1127,60 @@ test "collectPreludeInventory stores counts" {
     try std.testing.expectEqual(@as(usize, 6), stats.prelude_pragma_entries);
     try std.testing.expectEqual(@as(usize, 45), stats.prelude_virtual_types);
     try std.testing.expectEqual(@as(usize, 15), stats.prelude_struct_types);
+}
+
+test "collectVariantHistogram counts nested arrays hashes and quotation literals" {
+    var stats = BenchmarkStats{};
+    defer stats.deinit(std.testing.allocator);
+    const Instruction = @import("value.zig").Instruction;
+    const Tag = std.meta.Tag(Value);
+
+    const nested_instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .boolean = true } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .string = "hi" } }, .line = 1 },
+    };
+    const quot = Value{ .quotation = .{ .instructions = &nested_instrs } };
+    const arr = [_]Value{
+        .{ .fixnum = 7 },
+        quot,
+    };
+
+    var hash = @import("value.zig").HashTable{};
+    defer hash.deinit(std.testing.allocator);
+    try hash.put(std.testing.allocator, "k", .{ .array = arr[0..] });
+
+    const roots = [_]Value{
+        .{ .array = arr[0..] },
+        .{ .hash = &hash },
+    };
+
+    try stats.collectVariantHistogram(std.testing.allocator, &roots);
+
+    try std.testing.expectEqual(@as(u64, 2), stats.variant_counts[@intFromEnum(Tag.array)]);
+    try std.testing.expectEqual(@as(u64, 2), stats.variant_counts[@intFromEnum(Tag.fixnum)]);
+    try std.testing.expectEqual(@as(u64, 2), stats.variant_counts[@intFromEnum(Tag.quotation)]);
+    try std.testing.expectEqual(@as(u64, 2), stats.variant_counts[@intFromEnum(Tag.boolean)]);
+    try std.testing.expectEqual(@as(u64, 2), stats.variant_counts[@intFromEnum(Tag.string)]);
+    try std.testing.expectEqual(@as(u64, 1), stats.variant_counts[@intFromEnum(Tag.hash)]);
+}
+
+test "collectVariantHistogram stops on self-referential vector cycles" {
+    var stats = BenchmarkStats{};
+    defer stats.deinit(std.testing.allocator);
+    const Tag = std.meta.Tag(Value);
+
+    const vec = try std.testing.allocator.create(@import("value.zig").Vector);
+    defer {
+        vec.deinit(std.testing.allocator);
+        std.testing.allocator.destroy(vec);
+    }
+    vec.* = .{};
+    try vec.append(std.testing.allocator, .{ .vector = vec });
+
+    const roots = [_]Value{.{ .vector = vec }};
+    try stats.collectVariantHistogram(std.testing.allocator, &roots);
+
+    try std.testing.expectEqual(@as(u64, 2), stats.variant_counts[@intFromEnum(Tag.vector)]);
 }
 
 test "formatHuman includes prelude inventory" {

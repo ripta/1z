@@ -13,6 +13,9 @@ const protocols = @import("protocols.zig");
 const Primitive = @import("types.zig").Primitive;
 const Capability = @import("types.zig").Capability;
 const trace_mod = @import("../trace.zig");
+const call_graph_mod = @import("../call_graph.zig");
+const ir_codegen = @import("../ir_codegen.zig");
+const stack_effect_mod = @import("../stack_effect.zig");
 
 const popString = helpers.popString;
 
@@ -23,7 +26,6 @@ pub const primitives = [_]Primitive{
     .{ .name = "command-line-args", .stack_effect = "-- args", .doc = "Push program arguments as an array of strings.", .func = nativeCommandLineArgs, .capability = .system },
     .{ .name = "sys-exit", .stack_effect = "code --", .doc = "Exit the process with the given exit code.", .func = nativeSysExit, .capability = .system },
     .{ .name = "add-load-path", .stack_effect = "path --", .doc = "Add a directory to the load path search list.", .func = nativeAddLoadPath },
-    .{ .name = "(trampoline)", .stack_effect = "*unsafe-fn-ptr* --", .doc = "Call a native function via pointer. Internal use only.", .func = nativeTrampoline },
     .{ .name = "eval-string", .stack_effect = "string --", .doc = "Execute a string as 1z code in the caller's scope.", .func = nativeEvalString, .capability = .eval },
     .{ .name = "export", .stack_effect = "name --", .doc = "Promote an imported word to a public definition in the current scope.", .func = nativeExport },
     .{ .name = "compile!", .stack_effect = "sym --", .doc = "JIT-compile a word for integer arithmetic. Throws if the word is not found or not compilable.", .func = nativeCompile },
@@ -71,9 +73,11 @@ fn nativeToModule(ctx: *Context) anyerror!void {
                     .stack_effect = word_def.stack_effect,
                     .markers = word_def.markers,
                     .source_module = word_def.source_module,
+                    .dispatch_id = word_def.dispatch_id,
                     .action = switch (word_def.action) {
                         .compound => |instrs| .{ .compound = instrs },
                         .native => |func| .{ .native = func },
+                        .host_callback => |host| .{ .host_callback = host },
                     },
                 });
             }
@@ -129,7 +133,7 @@ fn resolveInDir(alloc: std.mem.Allocator, dir: []const u8, name: []const u8) ?[]
 /// Returns the resolved absolute path, or null if not found.
 /// Auto-append .1z, search configured paths only.
 /// Use path mode ("./foo.1z") for relative imports.
-fn resolveLoadPath(ctx: *Context, filename: []const u8, alloc: std.mem.Allocator) ?[]const u8 {
+pub fn resolveLoadPath(ctx: *Context, filename: []const u8, alloc: std.mem.Allocator) ?[]const u8 {
     if (isPathMode(filename)) {
         if (std.fs.path.isAbsolute(filename)) {
             return std.fs.cwd().realpathAlloc(alloc, filename) catch null;
@@ -166,7 +170,7 @@ fn nativeResolveLoadPath(ctx: *Context) anyerror!void {
         ctx.error_details.append(ctx.allocator, .{
             .error_type = "file-not-found",
             .message = msg,
-            .source = ctx.current_source,
+            .source = ctx.ownedCurrentSource(),
             .line = if (ctx.call_stack.items.len > 0) ctx.call_stack.items[ctx.call_stack.items.len - 1].line else 0,
             .word_name = "resolve-load-path",
         }) catch {};
@@ -175,7 +179,7 @@ fn nativeResolveLoadPath(ctx: *Context) anyerror!void {
     try ctx.stack.push(.{ .string = resolved });
 }
 
-fn nativeLoadImpl(ctx: *Context, cache: *value_mod.MutableMap, filename: []const u8, alloc: std.mem.Allocator, resolved: []const u8) anyerror!void {
+pub fn nativeLoadImpl(ctx: *Context, cache: *value_mod.MutableMap, filename: []const u8, alloc: std.mem.Allocator, resolved: []const u8) anyerror!void {
     if (ctx.trace.trace_modules) {
         var tw = trace_mod.TraceWriter.init();
         trace_mod.traceModuleLoad(&tw, filename, resolved);
@@ -187,7 +191,7 @@ fn nativeLoadImpl(ctx: *Context, cache: *value_mod.MutableMap, filename: []const
         ctx.error_details.append(ctx.allocator, .{
             .error_type = "file-not-found",
             .message = msg,
-            .source = ctx.current_source,
+            .source = ctx.ownedCurrentSource(),
             .line = if (ctx.call_stack.items.len > 0) ctx.call_stack.items[ctx.call_stack.items.len - 1].line else 0,
             .word_name = "load",
         }) catch {};
@@ -288,9 +292,11 @@ fn nativeLoadImpl(ctx: *Context, cache: *value_mod.MutableMap, filename: []const
             .stack_effect = word_def.stack_effect,
             .markers = word_def.markers,
             .source_module = word_def.source_module,
+            .dispatch_id = word_def.dispatch_id,
             .action = switch (word_def.action) {
                 .compound => |instrs| .{ .compound = instrs },
                 .native => |func| .{ .native = func },
+                .host_callback => |host| .{ .host_callback = host },
             },
         };
         if (word_def.imported) {
@@ -316,10 +322,32 @@ fn nativeLoadImpl(ctx: *Context, cache: *value_mod.MutableMap, filename: []const
     try ctx.stack.push(.{ .module = module });
 }
 
-fn importWord(ctx: *Context, name: []const u8, mod_word: ModuleWord, module: *const Module) !void {
+pub fn importWord(ctx: *Context, name: []const u8, mod_word: ModuleWord, module: *const Module) !void {
     const has_parse_time = for (mod_word.markers) |mk| {
         if (markers_mod.isParseTimeMarker(mk)) break true;
     } else false;
+
+    // When importing a generic word that already exists in scope as generic,
+    // merge dispatch entries under the existing word's dispatch_id so that
+    // cross-module field accessors (e.g., y>> from two struct-defining
+    // modules) all dispatch through a single word.
+    const incoming_generic = for (mod_word.markers) |mk| {
+        if (markers_mod.isGenericMarker(mk)) break true;
+    } else false;
+
+    var effective_dispatch_id = mod_word.dispatch_id;
+    if (incoming_generic) {
+        if (ctx.lookupWord(name)) |existing| {
+            const existing_generic = for (existing.markers) |mk| {
+                if (markers_mod.isGenericMarker(mk)) break true;
+            } else false;
+            if (existing_generic and existing.dispatch_id != mod_word.dispatch_id) {
+                try mergeDispatchEntries(ctx, mod_word.dispatch_id, existing.dispatch_id);
+                effective_dispatch_id = existing.dispatch_id;
+            }
+        }
+    }
+
     try ctx.defineImportedWord(name, .{
         .name = name,
         .parse_time = has_parse_time,
@@ -328,9 +356,11 @@ fn importWord(ctx: *Context, name: []const u8, mod_word: ModuleWord, module: *co
         .markers = mod_word.markers,
         .source_module = module,
         .capability = mod_word.capability,
+        .dispatch_id = effective_dispatch_id,
         .action = switch (mod_word.action) {
             .compound => |instrs| .{ .compound = instrs },
             .native => |func| .{ .native = func },
+            .host_callback => |host| .{ .host_callback = host },
         },
     });
     if (ctx.trace.trace_modules) {
@@ -339,11 +369,27 @@ fn importWord(ctx: *Context, name: []const u8, mod_word: ModuleWord, module: *co
     }
 }
 
+/// Copy all dispatch entries from one dispatch_id to another, allowing
+/// overwrites for entries that already exist under the target ID.
+fn mergeDispatchEntries(ctx: *Context, from_id: u32, to_id: u32) !void {
+    const dispatch_mod = @import("../dispatch.zig");
+    const pairs = try ctx.dispatch.entriesForDispatchId(from_id, ctx.allocator);
+    defer ctx.allocator.free(pairs);
+    for (pairs) |pair| {
+        const new_key = dispatch_mod.DispatchKey{
+            .dispatch_id = to_id,
+            .type_a = pair.key.type_a,
+            .type_b = pair.key.type_b,
+        };
+        try ctx.registerDispatch(new_key, pair.entry, true);
+    }
+}
+
 fn addImportError(ctx: *Context, error_type: []const u8, message: []const u8) void {
     ctx.error_details.append(ctx.allocator, .{
         .error_type = error_type,
         .message = message,
-        .source = ctx.current_source,
+        .source = ctx.ownedCurrentSource(),
         .line = if (ctx.call_stack.items.len > 0) ctx.call_stack.items[ctx.call_stack.items.len - 1].line else 0,
         .word_name = "import",
     }) catch {};
@@ -430,7 +476,7 @@ fn nativeExport(ctx: *Context) anyerror!void {
         ctx.error_details.append(ctx.allocator, .{
             .error_type = "key-not-found",
             .message = msg,
-            .source = ctx.current_source,
+            .source = ctx.ownedCurrentSource(),
             .line = if (ctx.call_stack.items.len > 0) ctx.call_stack.items[ctx.call_stack.items.len - 1].line else 0,
             .word_name = "export",
         }) catch {};
@@ -456,8 +502,7 @@ fn nativeCommandLineArgs(ctx: *Context) anyerror!void {
 /// sys-exit ( code -- ) - Exit the process with the given exit code
 fn nativeSysExit(ctx: *Context) anyerror!void {
     const code = try helpers.popFixnum(ctx);
-    const hooks_mod = @import("hooks.zig");
-    hooks_mod.fireHooks(ctx, "on:exit", &.{.{ .fixnum = code }});
+    hooks.fireHooks(ctx, "on:exit", &.{.{ .fixnum = code }});
     std.process.exit(@intCast(code));
 }
 
@@ -466,33 +511,6 @@ fn nativeAddLoadPath(ctx: *Context) anyerror!void {
     const path = try popString(ctx);
     const duped = ctx.quotationAllocator().dupe(u8, path) catch return error.OutOfMemory;
     ctx.load_paths.append(ctx.allocator, duped) catch return error.OutOfMemory;
-}
-
-/// (trampoline) deprecated ( *unsafe-fn-ptr* -- ) - Call a native function via pointer
-///
-/// Dead code, kept for backward compatibility. All callsites were migrated to
-/// the native function registry (the native.* virtual module).
-///
-/// Bridge primitive: pops a function pointer as a fixnum from the stack and calls it.
-/// Used by auto-generated struct/virtual words to invoke their backing native helpers.
-///
-/// WARNING: This is inherently unsafe! The function pointer must be valid and
-///          must conform to the expected signature (fn (*Context) anyerror!void), or
-///          else the runtime will likely crash. - This is an experiment.
-fn nativeTrampoline(ctx: *Context) anyerror!void {
-    const ptr_val = try helpers.popFixnum(ctx);
-    if (ptr_val <= 0) {
-        ctx.pending_error_message = "(trampoline): null or negative function pointer";
-        return error.InvalidFunctionPointer;
-    }
-    const addr: usize = @intCast(ptr_val);
-    const alignment = @alignOf(fn (*Context) anyerror!void);
-    if (addr % alignment != 0) {
-        ctx.pending_error_message = "(trampoline): function pointer is not properly aligned";
-        return error.InvalidFunctionPointer;
-    }
-    const func: *const fn (*Context) anyerror!void = @ptrFromInt(addr);
-    try func(ctx);
 }
 
 /// 1array ( elem -- array ) - Wrap element in single-element array
@@ -510,16 +528,14 @@ const ResolverState = struct {
     context: *Context,
 };
 
-fn hasQuotationParams(effect: @import("../stack_effect.zig").StackEffect) bool {
+fn hasQuotationParams(effect: stack_effect_mod.StackEffect) bool {
     for (effect.inputs) |param| {
         if (param.quotation_effect != null) return true;
     }
     return false;
 }
 
-fn resolveWordForDispatch(name: []const u8, user_data: *anyopaque) ?@import("../ir_codegen.zig").ResolvedWord {
-    const ir_codegen = @import("../ir_codegen.zig");
-    const stack_effect_mod = @import("../stack_effect.zig");
+fn resolveWordForDispatch(name: []const u8, user_data: *anyopaque) ?ir_codegen.ResolvedWord {
     const state: *ResolverState = @ptrCast(@alignCast(user_data));
     const ctx = state.context;
     const callee = ctx.lookupWord(name) orelse return null;
@@ -545,6 +561,7 @@ fn resolveWordForDispatch(name: []const u8, user_data: *anyopaque) ?@import("../
                 .stack_effect_ptr = effect_ptr,
             };
         },
+        .host_callback => return null,
     }
 
     const effect = callee.stack_effect orelse return null;
@@ -565,8 +582,6 @@ fn resolveWordForDispatch(name: []const u8, user_data: *anyopaque) ?@import("../
 
 /// compile! ( sym -- ) - JIT-compile a word for integer arithmetic
 fn nativeCompile(ctx: *Context) anyerror!void {
-    const call_graph_mod = @import("../call_graph.zig");
-
     const sym = try helpers.popSymbol(ctx);
     const word = ctx.lookupWord(sym) orelse {
         ctx.pending_error_message = "compile!: word not found";
@@ -575,7 +590,7 @@ fn nativeCompile(ctx: *Context) anyerror!void {
 
     switch (word.action) {
         .compound => {},
-        .native => {
+        .native, .host_callback => {
             ctx.pending_error_message = "compile!: cannot compile native word";
             return error.TypeMismatch;
         },
@@ -624,12 +639,10 @@ fn nativeCompile(ctx: *Context) anyerror!void {
 /// Detect mutual recursion groups by scanning word bodies via lookupWord.
 /// Builds a local call graph over all reachable words from `sym`, then
 /// runs SCC detection and eligibility filtering.
-fn detectMutualGroup(ctx: *Context, sym: []const u8, call_graph_mod: anytype) ?[]const []const u8 {
-    const stack_effect_mod = @import("../stack_effect.zig");
-
+fn detectMutualGroup(ctx: *Context, sym: []const u8, call_graph_ns: anytype) ?[]const []const u8 {
     // Build a mini call graph by walking reachable words from `sym`.
     // Use lookupWord so we find words in local frames, not just the dictionary.
-    var graph: call_graph_mod.CallGraph = .{};
+    var graph: call_graph_ns.CallGraph = .{};
     defer {
         var iter = graph.iterator();
         while (iter.next()) |entry| {
@@ -651,7 +664,7 @@ fn detectMutualGroup(ctx: *Context, sym: []const u8, call_graph_mod: anytype) ?[
         const word_def = ctx.lookupWord(name) orelse continue;
         const instrs = switch (word_def.action) {
             .compound => |i| i,
-            .native => {
+            .native, .host_callback => {
                 graph.put(ctx.allocator, name, .{ .callees = &.{}, .has_opaque = false }) catch return null;
                 continue;
             },
@@ -660,7 +673,7 @@ fn detectMutualGroup(ctx: *Context, sym: []const u8, call_graph_mod: anytype) ?[
         var callee_set: std.StringHashMapUnmanaged(void) = .{};
         defer callee_set.deinit(ctx.allocator);
         var has_opaque = false;
-        call_graph_mod.collectCalleesPublic(instrs, &callee_set, &has_opaque, ctx.allocator) catch return null;
+        call_graph_ns.collectCalleesPublic(instrs, &callee_set, &has_opaque, ctx.allocator) catch return null;
 
         const callees = sortedKeysFromSet(callee_set, ctx.allocator) catch return null;
         graph.put(ctx.allocator, name, .{ .callees = callees, .has_opaque = has_opaque }) catch return null;
@@ -673,7 +686,7 @@ fn detectMutualGroup(ctx: *Context, sym: []const u8, call_graph_mod: anytype) ?[
     }
 
     // Find SCCs and eligible mutual TCO groups
-    const sccs = call_graph_mod.findSCCs(&graph, ctx.allocator) catch return null;
+    const sccs = call_graph_ns.findSCCs(&graph, ctx.allocator) catch return null;
     defer {
         for (sccs) |members| ctx.allocator.free(members);
         ctx.allocator.free(sccs);
@@ -691,7 +704,7 @@ fn detectMutualGroup(ctx: *Context, sym: []const u8, call_graph_mod: anytype) ?[
         if (!has_sym) continue;
 
         // Verify eligibility using lookupWord
-        if (isSccEligibleViaLookup(ctx, scc, &graph, call_graph_mod, stack_effect_mod)) {
+        if (isSccEligibleViaLookup(ctx, scc, &graph, call_graph_ns, stack_effect_mod)) {
             return ctx.allocator.dupe([]const u8, scc) catch return null;
         }
     }
@@ -720,12 +733,10 @@ fn sortedKeysFromSet(set: std.StringHashMapUnmanaged(void), allocator: std.mem.A
 fn isSccEligibleViaLookup(
     ctx: *Context,
     scc: []const []const u8,
-    graph: *const @import("../call_graph.zig").CallGraph,
-    call_graph_mod: anytype,
-    stack_effect_mod: anytype,
+    graph: *const call_graph_mod.CallGraph,
+    call_graph_ns: anytype,
+    stack_effect_ns: anytype,
 ) bool {
-    const markers_mod2 = @import("markers.zig");
-
     var member_set: std.StringHashMapUnmanaged(void) = .{};
     defer member_set.deinit(ctx.allocator);
     for (scc) |name| {
@@ -741,17 +752,17 @@ fn isSccEligibleViaLookup(
         // Must be compilable
         const instrs = switch (word_def.action) {
             .compound => |i| i,
-            .native => return false,
+            .native, .host_callback => return false,
         };
         _ = instrs;
 
         const effect = word_def.stack_effect orelse return false;
         for (word_def.markers) |mk| {
-            if (markers_mod2.isParseTimeOnlyMarker(mk)) return false;
-            if (markers_mod2.isParseTimeMarker(mk)) return false;
-            if (markers_mod2.isGenericMarker(mk)) return false;
+            if (markers_mod.isParseTimeOnlyMarker(mk)) return false;
+            if (markers_mod.isParseTimeMarker(mk)) return false;
+            if (markers_mod.isGenericMarker(mk)) return false;
         }
-        if (stack_effect_mod.hasAnyRowVariable(effect)) return false;
+        if (stack_effect_ns.hasAnyRowVariable(effect)) return false;
 
         // Arity uniformity
         if (ref_inputs) |ri| {
@@ -768,11 +779,11 @@ fn isSccEligibleViaLookup(
         // Every inter-member edge must be a tail call
         const word_instrs = switch (word_def.action) {
             .compound => |i| i,
-            .native => return false,
+            .native, .host_callback => return false,
         };
         for (graph_entry.callees) |callee| {
             if (member_set.contains(callee)) {
-                if (!call_graph_mod.hasTailCallTo(word_instrs, callee)) return false;
+                if (!call_graph_ns.hasTailCallTo(word_instrs, callee)) return false;
             }
         }
     }
@@ -781,13 +792,11 @@ fn isSccEligibleViaLookup(
 }
 
 fn compileSingleWord(ctx: *Context, sym: []const u8, mutual_group: ?[]const []const u8) !void {
-    const ir_codegen = @import("../ir_codegen.zig");
-
     const word = ctx.lookupWord(sym) orelse return error.UnknownWord;
 
     const instrs = switch (word.action) {
         .compound => |i| i,
-        .native => return error.TypeMismatch,
+        .native, .host_callback => return error.TypeMismatch,
     };
 
     const effect = word.stack_effect orelse return error.TypeMismatch;
@@ -892,7 +901,7 @@ fn nativeLoadFile(ctx: *Context) anyerror!void {
         ctx.error_details.append(ctx.allocator, .{
             .error_type = "file-not-found",
             .message = msg,
-            .source = ctx.current_source,
+            .source = ctx.ownedCurrentSource(),
             .line = if (ctx.call_stack.items.len > 0) ctx.call_stack.items[ctx.call_stack.items.len - 1].line else 0,
             .word_name = "load-file",
         }) catch {};

@@ -1,0 +1,193 @@
+=== struct-same: qualified >point from each module ===
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: a.>point produces correct x
+Stack: [ ]
+PASS: a.>point produces correct y
+Stack: [ ]
+PASS: b.>point produces correct x
+Stack: [ ]
+PASS: b.>point produces correct y
+Stack: [ ]
+=== struct-same: structural identity across modules ===
+Stack: [ ]
+PASS: same-shape bare struct types are equal
+Stack: [ ]
+=== struct-same: cross-module predicate acceptance ===
+Stack: [ ]
+PASS: b.point? accepts a.>point instance
+Stack: [ ]
+PASS: a.point? accepts b.>point instance
+Stack: [ ]
+=== struct-same: cross-module instance equality ===
+Stack: [ ]
+PASS: same values cross-module are equal
+Stack: [ ]
+PASS: different values cross-module are unequal
+Stack: [ ]
+=== struct-same: cross-module field access ===
+Stack: [ ]
+PASS: b.x>> reads a.>point instance
+Stack: [ ]
+PASS: a.y>> reads b.>point instance
+Stack: [ ]
+=== struct-diff: qualified access dispatches correctly ===
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: a.>thing produces correct x
+Stack: [ ]
+PASS: a.>thing produces correct y
+Stack: [ ]
+PASS: b.>thing produces correct a
+Stack: [ ]
+PASS: b.>thing produces correct b
+Stack: [ ]
+PASS: a.>thing with b-fields throws
+Stack: [ ]
+PASS: b.>thing with a-fields throws
+Stack: [ ]
+=== struct-diff: types are distinct ===
+Stack: [ ]
+PASS: different-shape structs are distinct types
+Stack: [ ]
+=== struct-diff: cross-module predicate rejection ===
+Stack: [ ]
+PASS: a.thing? rejects b.>thing instance
+Stack: [ ]
+PASS: b.thing? rejects a.>thing instance
+Stack: [ ]
+=== struct-diff: cross-module field access errors ===
+Stack: [ ]
+PASS: a.x>> on b.>thing instance throws
+Stack: [ ]
+=== struct-diff: import conflict without shadow-ok ===
+Stack: [ ]
+Stack: [ [ "use "cross_mod_conv_struct_diff_lib_a.1z" ; use "cross_mod_conv_struct_diff_lib_b.1z" ;" eval-string ] ]
+PASS: different-shape struct import without shadow-ok throws
+Stack: [ ]
+=== virtual: qualified access dispatches correctly ===
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: a.>meters produces a's type
+Stack: [ ]
+PASS: a.>meters does not produce b's type
+Stack: [ ]
+PASS: b.>meters produces b's type
+Stack: [ ]
+PASS: b.>meters does not produce a's type
+Stack: [ ]
+=== virtual: nominal identity, types are distinct ===
+Stack: [ ]
+PASS: same-name virtual types from different modules are distinct
+Stack: [ ]
+=== virtual: cross-module unwrap rejection ===
+Stack: [ ]
+PASS: a.unmake-meters accepts a.>meters
+Stack: [ ]
+PASS: b.unmake-meters rejects a.>meters
+Stack: [ ]
+=== virtual: cross-module type-of ===
+Stack: [ ]
+PASS: a.>meters type-of matches a.meters
+Stack: [ ]
+PASS: a.>meters type-of does not match b.meters
+Stack: [ ]
+=== enum: qualified access dispatches correctly ===
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: a.>color red produces a's type
+Stack: [ ]
+PASS: a.>color red does not produce b's type
+Stack: [ ]
+PASS: b.>color red produces b's type
+Stack: [ ]
+PASS: b.>color red does not produce a's type
+Stack: [ ]
+=== enum: nominal identity, types are distinct ===
+Stack: [ ]
+PASS: same-name enums from different modules are distinct
+Stack: [ ]
+=== enum: module-specific variants dispatch correctly ===
+Stack: [ ]
+PASS: a.>color green works
+Stack: [ ]
+PASS: b.>color green throws (b lacks green)
+Stack: [ ]
+PASS: b.>color blue works
+Stack: [ ]
+PASS: a.>color blue throws (a lacks blue)
+Stack: [ ]
+=== enum: variant predicates remain module-scoped ===
+Stack: [ ]
+PASS: b.color:red? on b.>color red is true
+Stack: [ ]
+PASS: a.color:red? rejects b.>color red
+Stack: [ ]
+=== single-import: struct >point works ===
+Stack: [ ]
+PASS: imported >point produces correct x
+Stack: [ ]
+PASS: imported point? works
+Stack: [ ]
+=== single-import: virtual >meters dispatches correctly ===
+Stack: [ ]
+PASS: imported >meters creates va type
+Stack: [ ]
+PASS: imported >meters does not create vb type
+Stack: [ ]
+=== single-import: enum >color dispatches correctly ===
+Stack: [ ]
+PASS: imported >color creates ea type
+Stack: [ ]
+PASS: imported >color does not create eb type
+Stack: [ ]
+=== method-ext: extend >point with fixnum input ===
+Stack: [ ]
+Stack: [ ]
+PASS: method{ fixnum } >point sets x
+Stack: [ ]
+PASS: method{ fixnum } >point sets y
+Stack: [ ]
+PASS: hash >point still works after extension
+Stack: [ ]
+PASS: fixnum-created >point passes predicate
+Stack: [ ]
+=== method-qual: qualified type name in method{ works ===
+Stack: [ ]
+Stack: [ "color-a" ]
+PASS: method{ ea2.color } resolves qualified type
+Stack: [ ]
+=== method-qual: qualified word name in method{ works ===
+Stack: [ ]
+Stack: [ t ]
+PASS: ea3.>color: method{ string } registers on module word
+Stack: [ ]
+=== make-name: qualified make-meters dispatches correctly ===
+Stack: [ ]
+PASS: va.make-meters creates va type
+Stack: [ ]
+PASS: va.make-meters does not create vb type
+Stack: [ ]
+PASS: vb.make-meters creates vb type
+Stack: [ ]
+PASS: vb.make-meters does not create va type
+Stack: [ ]
+=== double-import: struct same-shape hits const redefine ===
+Stack: [ ]
+Stack: [ [ "use "cross_mod_conv_struct_lib_b.1z" shadow-ok ;" eval-string ] ]
+PASS: second same-name struct import hits const redefine
+Stack: [ ]
+=== double-import: virtual hits const redefine ===
+Stack: [ ]
+Stack: [ [ "use "cross_mod_conv_virtual_lib_b.1z" shadow-ok ;" eval-string ] ]
+PASS: second same-name virtual import hits const redefine
+Stack: [ ]
+=== double-import: enum hits const redefine ===
+Stack: [ ]
+Stack: [ [ "use "cross_mod_conv_enum_lib_b.1z" shadow-ok ;" eval-string ] ]
+PASS: second same-name enum import hits const redefine
+Stack: [ ]

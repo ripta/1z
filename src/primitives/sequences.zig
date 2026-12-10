@@ -13,7 +13,6 @@ const helpers = @import("helpers.zig");
 const dispatch_helpers = @import("dispatch_helpers.zig");
 const dispatch_mod = @import("../dispatch.zig");
 const DispatchTable = dispatch_mod.DispatchTable;
-const unary_sentinel = dispatch_mod.unary_sentinel;
 const markers_mod = @import("markers.zig");
 const sequence = @import("sequence.zig");
 const Iterator = @import("../iterator.zig").Iterator;
@@ -32,6 +31,7 @@ const valueTypeName = helpers.valueTypeName;
 const builtin = @import("builtin");
 const BigIntManaged = value_mod.BigIntManaged;
 const Allocator = std.mem.Allocator;
+const TaggedPayload = std.meta.TagPayload(Value, .tagged);
 
 const unwrapBaseType = dispatch_mod.unwrapBaseType;
 
@@ -248,7 +248,7 @@ fn nativeLenVector(ctx: *Context) anyerror!void {
 
 fn nativeLenByteArray(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
-    try ctx.stack.push(.{ .fixnum = @intCast(val.byte_array.items.len) });
+    try ctx.stack.push(.{ .fixnum = @intCast(val.byte_array.slice().len) });
 }
 
 fn nativeLenSet(ctx: *Context) anyerror!void {
@@ -334,11 +334,12 @@ fn nativeNthByteArray(ctx: *Context) anyerror!void {
     }
     const idx: usize = @intCast(index);
     const ba = a.byte_array;
-    if (idx >= ba.items.len) {
-        setErrorContext(ctx, "index {d} out of bounds for byte-array of length {d}", .{ idx, ba.items.len });
+    const bytes = ba.slice();
+    if (idx >= bytes.len) {
+        setErrorContext(ctx, "index {d} out of bounds for byte-array of length {d}", .{ idx, bytes.len });
         return error.IndexOutOfBounds;
     }
-    try ctx.stack.push(.{ .fixnum = ba.items[idx] });
+    try ctx.stack.push(.{ .fixnum = bytes[idx] });
 }
 
 fn nativeFirstString(ctx: *Context) anyerror!void {
@@ -375,11 +376,12 @@ fn nativeFirstVector(ctx: *Context) anyerror!void {
 fn nativeFirstByteArray(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
     const b = val.byte_array;
-    if (b.items.len == 0) {
+    const bytes = b.slice();
+    if (bytes.len == 0) {
         setErrorContext(ctx, "empty byte-array", .{});
         return error.EmptySequence;
     }
-    try ctx.stack.push(.{ .fixnum = b.items[0] });
+    try ctx.stack.push(.{ .fixnum = bytes[0] });
 }
 
 fn nativeLastString(ctx: *Context) anyerror!void {
@@ -419,59 +421,83 @@ fn nativeLastVector(ctx: *Context) anyerror!void {
 fn nativeLastByteArray(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
     const b = val.byte_array;
-    if (b.items.len == 0) {
+    const bytes = b.slice();
+    if (bytes.len == 0) {
         setErrorContext(ctx, "empty byte-array", .{});
         return error.EmptySequence;
     }
-    try ctx.stack.push(.{ .fixnum = b.items[b.items.len - 1] });
+    try ctx.stack.push(.{ .fixnum = bytes[bytes.len - 1] });
 }
 
 // =============================================================================
 // Registration of all native dispatch entries
 // =============================================================================
 
-pub fn registerNativeDispatch(dispatch: *DispatchTable) !void {
+pub fn registerNativeDispatch(dispatch: *DispatchTable, ctx: *Context) !void {
+    const unary = ctx.getDispatchUnarySentinel();
+    const tv = struct {
+        fn get(c: *Context, name: []const u8) *const value_mod.TypeValue {
+            return c.lookupBuiltinTypeValue(name).?;
+        }
+    }.get;
+
+    const string = tv(ctx, "string");
+    const array = tv(ctx, "array");
+    const vector = tv(ctx, "vector");
+    const byte_array = tv(ctx, "byte-array");
+    const set = tv(ctx, "set");
+    const hash = tv(ctx, "hash");
+    const mutable_map = tv(ctx, "mutable-map");
+    const module = tv(ctx, "module");
+    const fixnum = tv(ctx, "fixnum");
+
     // #len : unary entries
-    try dispatch.registerNative("#len", "string", unary_sentinel, nativeLenString);
-    try dispatch.registerNative("#len", "array", unary_sentinel, nativeLenArray);
-    try dispatch.registerNative("#len", "vector", unary_sentinel, nativeLenVector);
-    try dispatch.registerNative("#len", "byte-array", unary_sentinel, nativeLenByteArray);
-    try dispatch.registerNative("#len", "set", unary_sentinel, nativeLenSet);
-    try dispatch.registerNative("#len", "hash", unary_sentinel, nativeLenHash);
-    try dispatch.registerNative("#len", "mutable-map", unary_sentinel, nativeLenMutableMap);
-    try dispatch.registerNative("#len", "module", unary_sentinel, nativeLenModule);
+    const len_did = ctx.resolveDispatchId("#len").?;
+    try dispatch.registerNative(len_did, string, unary, nativeLenString);
+    try dispatch.registerNative(len_did, array, unary, nativeLenArray);
+    try dispatch.registerNative(len_did, vector, unary, nativeLenVector);
+    try dispatch.registerNative(len_did, byte_array, unary, nativeLenByteArray);
+    try dispatch.registerNative(len_did, set, unary, nativeLenSet);
+    try dispatch.registerNative(len_did, hash, unary, nativeLenHash);
+    try dispatch.registerNative(len_did, mutable_map, unary, nativeLenMutableMap);
+    try dispatch.registerNative(len_did, module, unary, nativeLenModule);
 
     // #nth : binary entries (all with type_b = fixnum)
-    try dispatch.registerNative("#nth", "string", "fixnum", nativeNthString);
-    try dispatch.registerNative("#nth", "array", "fixnum", nativeNthArray);
-    try dispatch.registerNative("#nth", "vector", "fixnum", nativeNthVector);
-    try dispatch.registerNative("#nth", "byte-array", "fixnum", nativeNthByteArray);
+    const nth_did = ctx.resolveDispatchId("#nth").?;
+    try dispatch.registerNative(nth_did, string, fixnum, nativeNthString);
+    try dispatch.registerNative(nth_did, array, fixnum, nativeNthArray);
+    try dispatch.registerNative(nth_did, vector, fixnum, nativeNthVector);
+    try dispatch.registerNative(nth_did, byte_array, fixnum, nativeNthByteArray);
 
     // #first : unary entries
-    try dispatch.registerNative("#first", "string", unary_sentinel, nativeFirstString);
-    try dispatch.registerNative("#first", "array", unary_sentinel, nativeFirstArray);
-    try dispatch.registerNative("#first", "vector", unary_sentinel, nativeFirstVector);
-    try dispatch.registerNative("#first", "byte-array", unary_sentinel, nativeFirstByteArray);
+    const first_did = ctx.resolveDispatchId("#first").?;
+    try dispatch.registerNative(first_did, string, unary, nativeFirstString);
+    try dispatch.registerNative(first_did, array, unary, nativeFirstArray);
+    try dispatch.registerNative(first_did, vector, unary, nativeFirstVector);
+    try dispatch.registerNative(first_did, byte_array, unary, nativeFirstByteArray);
 
     // #last : unary entries
-    try dispatch.registerNative("#last", "string", unary_sentinel, nativeLastString);
-    try dispatch.registerNative("#last", "array", unary_sentinel, nativeLastArray);
-    try dispatch.registerNative("#last", "vector", unary_sentinel, nativeLastVector);
-    try dispatch.registerNative("#last", "byte-array", unary_sentinel, nativeLastByteArray);
+    const last_did = ctx.resolveDispatchId("#last").?;
+    try dispatch.registerNative(last_did, string, unary, nativeLastString);
+    try dispatch.registerNative(last_did, array, unary, nativeLastArray);
+    try dispatch.registerNative(last_did, vector, unary, nativeLastVector);
+    try dispatch.registerNative(last_did, byte_array, unary, nativeLastByteArray);
 
     // >array : unary entries
-    try dispatch.registerNative(">array", "vector", unary_sentinel, nativeToArrayVector);
-    try dispatch.registerNative(">array", "byte-array", unary_sentinel, nativeToArrayByteArray);
-    try dispatch.registerNative(">array", "set", unary_sentinel, nativeToArraySet);
-    try dispatch.registerNative(">array", "array", unary_sentinel, nativeToArrayArray);
+    const to_array_did = ctx.resolveDispatchId(">array").?;
+    try dispatch.registerNative(to_array_did, vector, unary, nativeToArrayVector);
+    try dispatch.registerNative(to_array_did, byte_array, unary, nativeToArrayByteArray);
+    try dispatch.registerNative(to_array_did, set, unary, nativeToArraySet);
+    try dispatch.registerNative(to_array_did, array, unary, nativeToArrayArray);
 
     // >hash : unary entries
-    try dispatch.registerNative(">hash", "mutable-map", unary_sentinel, nativeToHashMutableMap);
-    try dispatch.registerNative(">hash", "hash", unary_sentinel, nativeToHashHash);
+    const to_hash_did = ctx.resolveDispatchId(">hash").?;
+    try dispatch.registerNative(to_hash_did, mutable_map, unary, nativeToHashMutableMap);
+    try dispatch.registerNative(to_hash_did, hash, unary, nativeToHashHash);
 
     // #peek / #poke! : byte-level access
-    try dispatch.registerNative("#peek", "byte-array", unary_sentinel, nativePeekByteArray);
-    try dispatch.registerNative("#poke!", "byte-array", unary_sentinel, nativePokeByteArray);
+    try dispatch.registerNative(ctx.resolveDispatchId("#peek").?, byte_array, unary, nativePeekByteArray);
+    try dispatch.registerNative(ctx.resolveDispatchId("#poke!").?, byte_array, unary, nativePokeByteArray);
 }
 
 pub const primitives = [_]Primitive{
@@ -521,6 +547,7 @@ pub const primitives = [_]Primitive{
     .{ .name = "freeze", .stack_effect = "vector -- array", .doc = "Convert a vector to an array (copy semantics).", .func = nativeFreeze, .markers = &.{@constCast(&markers_mod.generic_marker)} },
     // Container conversion
     .{ .name = ">array", .stack_effect = "container -- array", .doc = "Convert vector, byte-array, set, or array to an immutable array. Copy semantics; original unchanged.", .func = nativeToArray, .markers = &.{@constCast(&markers_mod.generic_marker)} },
+    .{ .name = ">byte-array", .stack_effect = "value -- value", .doc = "Convert a byte-array or packed value to owned byte-array storage. Owned inputs are returned unchanged; borrowed inputs are copied.", .func = nativeToByteArray, .markers = &.{@constCast(&markers_mod.generic_marker)} },
     .{ .name = ">hash", .stack_effect = "container -- hash", .doc = "Convert mutable-map or hash to an immutable hash. Mutable-map uses copy semantics; original unchanged.", .func = nativeToHash, .markers = &.{@constCast(&markers_mod.generic_marker)} },
     // Byte-level access
     .{ .name = "#peek", .stack_effect = "byte-array offset width -- fixnum", .doc = "Read width bytes (1/2/4/8) at offset from byte-array as unsigned fixnum.", .func = nativePeek, .markers = &.{@constCast(&markers_mod.generic_marker)} },
@@ -550,23 +577,25 @@ fn nativeNthMut(ctx: *Context) anyerror!void {
     // dispatch: seq is at position 2, below n and value
     if (ctx.stack.depth() >= 3) {
         const seq_peek = try ctx.stack.peekN(2);
-        const a_type = dispatch_mod.dispatchTypeName(seq_peek);
-        if (ctx.lookupUnaryDispatch("#nth!", a_type)) |entry| {
-            try dispatch_helpers.executeDispatchBody(ctx, entry.body);
-            return;
-        }
-        if (dispatch_mod.dispatchEnumName(seq_peek)) |ae| {
-            if (ctx.lookupUnaryDispatch("#nth!", ae)) |entry| {
+        const a_type = dispatch_mod.dispatchDescriptor(seq_peek, ctx);
+        if (ctx.resolveDispatchId("#nth!")) |did| {
+            if (ctx.lookupUnaryDispatch(did, a_type)) |entry| {
                 try dispatch_helpers.executeDispatchBody(ctx, entry.body);
                 return;
             }
-        }
-        if (dispatch_mod.dispatchBaseTypeName(seq_peek)) |bt| {
-            if (ctx.lookupUnaryDispatch("#nth!", bt)) |entry| {
-                const len = ctx.stack.items.items.len;
-                ctx.stack.items.items[len - 3] = seq_peek.tagged.inner.*;
-                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
-                return;
+            if (dispatch_mod.dispatchEnumTypeValue(seq_peek)) |ae| {
+                if (ctx.lookupUnaryDispatch(did, ae.descriptor.?)) |entry| {
+                    try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                    return;
+                }
+            }
+            if (dispatch_mod.dispatchBaseTypeValue(seq_peek)) |bt| {
+                if (ctx.lookupUnaryDispatch(did, bt.descriptor.?)) |entry| {
+                    const len = ctx.stack.items.items.len;
+                    ctx.stack.items.items[len - 3] = seq_peek.tagged.inner.*;
+                    try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                    return;
+                }
             }
         }
     }
@@ -592,8 +621,9 @@ fn nativeNthMut(ctx: *Context) anyerror!void {
             try ctx.stack.push(.{ .vector = v });
         },
         .byte_array => |b| {
-            if (idx >= b.items.len) {
-                setErrorContext(ctx, "index {d} out of bounds for byte-array of length {d}", .{ idx, b.items.len });
+            const bytes = b.slice();
+            if (idx >= bytes.len) {
+                setErrorContext(ctx, "index {d} out of bounds for byte-array of length {d}", .{ idx, bytes.len });
                 return error.IndexOutOfBounds;
             }
             const byte_val: u8 = switch (value) {
@@ -609,7 +639,7 @@ fn nativeNthMut(ctx: *Context) anyerror!void {
                     return error.TypeMismatch;
                 },
             };
-            b.items[idx] = byte_val;
+            bytes[idx] = byte_val;
             try ctx.stack.push(.{ .byte_array = b });
         },
         .array, .string => {
@@ -807,15 +837,16 @@ pub fn nativeSlice(ctx: *Context) anyerror!void {
             try ctx.stack.push(.{ .vector = result_vec });
         },
         .byte_array => |b| {
-            if (end > b.items.len) {
-                setErrorContext(ctx, "slice [{}:{}] out of bounds for byte-array of length {}", .{ start, end, b.items.len });
+            const bytes = b.slice();
+            if (end > bytes.len) {
+                setErrorContext(ctx, "slice [{}:{}] out of bounds for byte-array of length {}", .{ start, end, bytes.len });
                 return error.IndexOutOfBounds;
             }
             const slice_len = end - start;
             const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
             result_ba.* = ByteArray{};
             result_ba.ensureTotalCapacity(alloc, slice_len) catch return error.OutOfMemory;
-            for (b.items[start..end]) |byte| {
+            for (bytes[start..end]) |byte| {
                 result_ba.appendAssumeCapacity(byte);
             }
             try ctx.stack.push(.{ .byte_array = result_ba });
@@ -919,8 +950,9 @@ pub fn nativeAppend(ctx: *Context) anyerror!void {
             }
             const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
             result_ba.* = ByteArray{};
-            result_ba.ensureTotalCapacity(alloc, b1.items.len + extra_len) catch return error.OutOfMemory;
-            for (b1.items) |byte| {
+            const bytes1 = b1.slice();
+            result_ba.ensureTotalCapacity(alloc, bytes1.len + extra_len) catch return error.OutOfMemory;
+            for (bytes1) |byte| {
                 result_ba.appendAssumeCapacity(byte);
             }
             for (items2) |item| {
@@ -950,23 +982,25 @@ pub fn nativeAppendMut(ctx: *Context) anyerror!void {
     // dispatch: vec is at position 1, below seq
     if (ctx.stack.depth() >= 2) {
         const seq_peek = try ctx.stack.peekN(1);
-        const a_type = dispatch_mod.dispatchTypeName(seq_peek);
-        if (ctx.lookupUnaryDispatch("#append!", a_type)) |entry| {
-            try dispatch_helpers.executeDispatchBody(ctx, entry.body);
-            return;
-        }
-        if (dispatch_mod.dispatchEnumName(seq_peek)) |ae| {
-            if (ctx.lookupUnaryDispatch("#append!", ae)) |entry| {
+        const a_type = dispatch_mod.dispatchDescriptor(seq_peek, ctx);
+        if (ctx.resolveDispatchId("#append!")) |did| {
+            if (ctx.lookupUnaryDispatch(did, a_type)) |entry| {
                 try dispatch_helpers.executeDispatchBody(ctx, entry.body);
                 return;
             }
-        }
-        if (dispatch_mod.dispatchBaseTypeName(seq_peek)) |bt| {
-            if (ctx.lookupUnaryDispatch("#append!", bt)) |entry| {
-                const len = ctx.stack.items.items.len;
-                ctx.stack.items.items[len - 2] = seq_peek.tagged.inner.*;
-                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
-                return;
+            if (dispatch_mod.dispatchEnumTypeValue(seq_peek)) |ae| {
+                if (ctx.lookupUnaryDispatch(did, ae.descriptor.?)) |entry| {
+                    try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                    return;
+                }
+            }
+            if (dispatch_mod.dispatchBaseTypeValue(seq_peek)) |bt| {
+                if (ctx.lookupUnaryDispatch(did, bt.descriptor.?)) |entry| {
+                    const len = ctx.stack.items.items.len;
+                    ctx.stack.items.items[len - 2] = seq_peek.tagged.inner.*;
+                    try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                    return;
+                }
             }
         }
     }
@@ -1080,7 +1114,8 @@ pub fn nativePrepend(ctx: *Context) anyerror!void {
 
             const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
             result_ba.* = ByteArray{};
-            result_ba.ensureTotalCapacity(alloc, extra_len + b1.items.len) catch return error.OutOfMemory;
+            const bytes1 = b1.slice();
+            result_ba.ensureTotalCapacity(alloc, extra_len + bytes1.len) catch return error.OutOfMemory;
             for (items2) |item| {
                 switch (item) {
                     .fixnum => |i| {
@@ -1095,7 +1130,7 @@ pub fn nativePrepend(ctx: *Context) anyerror!void {
                 }
             }
 
-            for (b1.items) |byte| {
+            for (bytes1) |byte| {
                 result_ba.appendAssumeCapacity(byte);
             }
 
@@ -1162,8 +1197,9 @@ fn nativePush(ctx: *Context) anyerror!void {
             };
             const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
             result_ba.* = ByteArray{};
-            result_ba.ensureTotalCapacity(alloc, b.items.len + 1) catch return error.OutOfMemory;
-            for (b.items) |byte| {
+            const bytes = b.slice();
+            result_ba.ensureTotalCapacity(alloc, bytes.len + 1) catch return error.OutOfMemory;
+            for (bytes) |byte| {
                 result_ba.appendAssumeCapacity(byte);
             }
             result_ba.appendAssumeCapacity(byte_val);
@@ -1225,15 +1261,16 @@ fn nativePop(ctx: *Context) anyerror!void {
             try ctx.stack.push(.{ .string = last });
         },
         .byte_array => |b| {
-            if (b.items.len == 0) {
+            const bytes = b.slice();
+            if (bytes.len == 0) {
                 setErrorContext(ctx, "cannot #pop from empty byte-array", .{});
                 return error.EmptySequence;
             }
-            const last_byte = b.items[b.items.len - 1];
+            const last_byte = bytes[bytes.len - 1];
             const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
             result_ba.* = ByteArray{};
-            result_ba.ensureTotalCapacity(alloc, b.items.len - 1) catch return error.OutOfMemory;
-            for (b.items[0 .. b.items.len - 1]) |byte| {
+            result_ba.ensureTotalCapacity(alloc, bytes.len - 1) catch return error.OutOfMemory;
+            for (bytes[0 .. bytes.len - 1]) |byte| {
                 result_ba.appendAssumeCapacity(byte);
             }
             try ctx.stack.push(.{ .byte_array = result_ba });
@@ -1298,9 +1335,10 @@ fn nativeUnshift(ctx: *Context) anyerror!void {
             };
             const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
             result_ba.* = ByteArray{};
-            result_ba.ensureTotalCapacity(alloc, b.items.len + 1) catch return error.OutOfMemory;
+            const bytes = b.slice();
+            result_ba.ensureTotalCapacity(alloc, bytes.len + 1) catch return error.OutOfMemory;
             result_ba.appendAssumeCapacity(byte_val);
-            for (b.items) |byte| {
+            for (bytes) |byte| {
                 result_ba.appendAssumeCapacity(byte);
             }
             try ctx.stack.push(.{ .byte_array = result_ba });
@@ -1361,15 +1399,16 @@ fn nativeShift(ctx: *Context) anyerror!void {
             try ctx.stack.push(.{ .string = first });
         },
         .byte_array => |b| {
-            if (b.items.len == 0) {
+            const bytes = b.slice();
+            if (bytes.len == 0) {
                 setErrorContext(ctx, "cannot #shift from empty byte-array", .{});
                 return error.EmptySequence;
             }
-            const first_byte = b.items[0];
+            const first_byte = bytes[0];
             const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
             result_ba.* = ByteArray{};
-            result_ba.ensureTotalCapacity(alloc, b.items.len - 1) catch return error.OutOfMemory;
-            for (b.items[1..]) |byte| {
+            result_ba.ensureTotalCapacity(alloc, bytes.len - 1) catch return error.OutOfMemory;
+            for (bytes[1..]) |byte| {
                 result_ba.appendAssumeCapacity(byte);
             }
             try ctx.stack.push(.{ .byte_array = result_ba });
@@ -1387,23 +1426,25 @@ fn nativePushMut(ctx: *Context) anyerror!void {
     // dispatch: vec is at position 1, below elem
     if (ctx.stack.depth() >= 2) {
         const seq_peek = try ctx.stack.peekN(1);
-        const a_type = dispatch_mod.dispatchTypeName(seq_peek);
-        if (ctx.lookupUnaryDispatch("#push!", a_type)) |entry| {
-            try dispatch_helpers.executeDispatchBody(ctx, entry.body);
-            return;
-        }
-        if (dispatch_mod.dispatchEnumName(seq_peek)) |ae| {
-            if (ctx.lookupUnaryDispatch("#push!", ae)) |entry| {
+        const a_type = dispatch_mod.dispatchDescriptor(seq_peek, ctx);
+        if (ctx.resolveDispatchId("#push!")) |did| {
+            if (ctx.lookupUnaryDispatch(did, a_type)) |entry| {
                 try dispatch_helpers.executeDispatchBody(ctx, entry.body);
                 return;
             }
-        }
-        if (dispatch_mod.dispatchBaseTypeName(seq_peek)) |bt| {
-            if (ctx.lookupUnaryDispatch("#push!", bt)) |entry| {
-                const len = ctx.stack.items.items.len;
-                ctx.stack.items.items[len - 2] = seq_peek.tagged.inner.*;
-                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
-                return;
+            if (dispatch_mod.dispatchEnumTypeValue(seq_peek)) |ae| {
+                if (ctx.lookupUnaryDispatch(did, ae.descriptor.?)) |entry| {
+                    try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                    return;
+                }
+            }
+            if (dispatch_mod.dispatchBaseTypeValue(seq_peek)) |bt| {
+                if (ctx.lookupUnaryDispatch(did, bt.descriptor.?)) |entry| {
+                    const len = ctx.stack.items.items.len;
+                    ctx.stack.items.items[len - 2] = seq_peek.tagged.inner.*;
+                    try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                    return;
+                }
             }
         }
     }
@@ -1422,23 +1463,25 @@ fn nativePopMut(ctx: *Context) anyerror!void {
     // dispatch: vec is at position 0
     if (ctx.stack.depth() >= 1) {
         const seq_peek = try ctx.stack.peek();
-        const a_type = dispatch_mod.dispatchTypeName(seq_peek);
-        if (ctx.lookupUnaryDispatch("#pop!", a_type)) |entry| {
-            try dispatch_helpers.executeDispatchBody(ctx, entry.body);
-            return;
-        }
-        if (dispatch_mod.dispatchEnumName(seq_peek)) |ae| {
-            if (ctx.lookupUnaryDispatch("#pop!", ae)) |entry| {
+        const a_type = dispatch_mod.dispatchDescriptor(seq_peek, ctx);
+        if (ctx.resolveDispatchId("#pop!")) |did| {
+            if (ctx.lookupUnaryDispatch(did, a_type)) |entry| {
                 try dispatch_helpers.executeDispatchBody(ctx, entry.body);
                 return;
             }
-        }
-        if (dispatch_mod.dispatchBaseTypeName(seq_peek)) |bt| {
-            if (ctx.lookupUnaryDispatch("#pop!", bt)) |entry| {
-                const len = ctx.stack.items.items.len;
-                ctx.stack.items.items[len - 1] = seq_peek.tagged.inner.*;
-                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
-                return;
+            if (dispatch_mod.dispatchEnumTypeValue(seq_peek)) |ae| {
+                if (ctx.lookupUnaryDispatch(did, ae.descriptor.?)) |entry| {
+                    try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                    return;
+                }
+            }
+            if (dispatch_mod.dispatchBaseTypeValue(seq_peek)) |bt| {
+                if (ctx.lookupUnaryDispatch(did, bt.descriptor.?)) |entry| {
+                    const len = ctx.stack.items.items.len;
+                    ctx.stack.items.items[len - 1] = seq_peek.tagged.inner.*;
+                    try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                    return;
+                }
             }
         }
     }
@@ -1459,23 +1502,25 @@ fn nativeUnshiftMut(ctx: *Context) anyerror!void {
     // dispatch: vec is at position 1, below elem
     if (ctx.stack.depth() >= 2) {
         const seq_peek = try ctx.stack.peekN(1);
-        const a_type = dispatch_mod.dispatchTypeName(seq_peek);
-        if (ctx.lookupUnaryDispatch("#unshift!", a_type)) |entry| {
-            try dispatch_helpers.executeDispatchBody(ctx, entry.body);
-            return;
-        }
-        if (dispatch_mod.dispatchEnumName(seq_peek)) |ae| {
-            if (ctx.lookupUnaryDispatch("#unshift!", ae)) |entry| {
+        const a_type = dispatch_mod.dispatchDescriptor(seq_peek, ctx);
+        if (ctx.resolveDispatchId("#unshift!")) |did| {
+            if (ctx.lookupUnaryDispatch(did, a_type)) |entry| {
                 try dispatch_helpers.executeDispatchBody(ctx, entry.body);
                 return;
             }
-        }
-        if (dispatch_mod.dispatchBaseTypeName(seq_peek)) |bt| {
-            if (ctx.lookupUnaryDispatch("#unshift!", bt)) |entry| {
-                const len = ctx.stack.items.items.len;
-                ctx.stack.items.items[len - 2] = seq_peek.tagged.inner.*;
-                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
-                return;
+            if (dispatch_mod.dispatchEnumTypeValue(seq_peek)) |ae| {
+                if (ctx.lookupUnaryDispatch(did, ae.descriptor.?)) |entry| {
+                    try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                    return;
+                }
+            }
+            if (dispatch_mod.dispatchBaseTypeValue(seq_peek)) |bt| {
+                if (ctx.lookupUnaryDispatch(did, bt.descriptor.?)) |entry| {
+                    const len = ctx.stack.items.items.len;
+                    ctx.stack.items.items[len - 2] = seq_peek.tagged.inner.*;
+                    try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                    return;
+                }
             }
         }
     }
@@ -1494,23 +1539,25 @@ fn nativeShiftMut(ctx: *Context) anyerror!void {
     // dispatch: vec is at position 0
     if (ctx.stack.depth() >= 1) {
         const seq_peek = try ctx.stack.peek();
-        const a_type = dispatch_mod.dispatchTypeName(seq_peek);
-        if (ctx.lookupUnaryDispatch("#shift!", a_type)) |entry| {
-            try dispatch_helpers.executeDispatchBody(ctx, entry.body);
-            return;
-        }
-        if (dispatch_mod.dispatchEnumName(seq_peek)) |ae| {
-            if (ctx.lookupUnaryDispatch("#shift!", ae)) |entry| {
+        const a_type = dispatch_mod.dispatchDescriptor(seq_peek, ctx);
+        if (ctx.resolveDispatchId("#shift!")) |did| {
+            if (ctx.lookupUnaryDispatch(did, a_type)) |entry| {
                 try dispatch_helpers.executeDispatchBody(ctx, entry.body);
                 return;
             }
-        }
-        if (dispatch_mod.dispatchBaseTypeName(seq_peek)) |bt| {
-            if (ctx.lookupUnaryDispatch("#shift!", bt)) |entry| {
-                const len = ctx.stack.items.items.len;
-                ctx.stack.items.items[len - 1] = seq_peek.tagged.inner.*;
-                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
-                return;
+            if (dispatch_mod.dispatchEnumTypeValue(seq_peek)) |ae| {
+                if (ctx.lookupUnaryDispatch(did, ae.descriptor.?)) |entry| {
+                    try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                    return;
+                }
+            }
+            if (dispatch_mod.dispatchBaseTypeValue(seq_peek)) |bt| {
+                if (ctx.lookupUnaryDispatch(did, bt.descriptor.?)) |entry| {
+                    const len = ctx.stack.items.items.len;
+                    ctx.stack.items.items[len - 1] = seq_peek.tagged.inner.*;
+                    try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                    return;
+                }
             }
         }
     }
@@ -1583,7 +1630,8 @@ fn nativeStartsWith(ctx: *Context) anyerror!void {
         },
         .byte_array => |b| {
             const prefix_items = try sequenceToValues(prefix, alloc);
-            if (prefix_items.len > b.items.len) {
+            const bytes = b.slice();
+            if (prefix_items.len > bytes.len) {
                 try ctx.stack.push(.{ .boolean = false });
                 return;
             }
@@ -1592,7 +1640,7 @@ fn nativeStartsWith(ctx: *Context) anyerror!void {
                     setErrorContext(ctx, "#starts-with? on byte-array requires fixnum elements 0-255", .{});
                     return error.TypeMismatch;
                 }
-                if (b.items[i] != @as(u8, @intCast(p.fixnum))) {
+                if (bytes[i] != @as(u8, @intCast(p.fixnum))) {
                     try ctx.stack.push(.{ .boolean = false });
                     return;
                 }
@@ -1655,17 +1703,18 @@ fn nativeEndsWith(ctx: *Context) anyerror!void {
         },
         .byte_array => |b| {
             const suffix_items = try sequenceToValues(suffix, alloc);
-            if (suffix_items.len > b.items.len) {
+            const bytes = b.slice();
+            if (suffix_items.len > bytes.len) {
                 try ctx.stack.push(.{ .boolean = false });
                 return;
             }
-            const start = b.items.len - suffix_items.len;
+            const start = bytes.len - suffix_items.len;
             for (suffix_items, 0..) |s, i| {
                 if (s != .fixnum or s.fixnum < 0 or s.fixnum > 255) {
                     setErrorContext(ctx, "#ends-with? on byte-array requires fixnum elements 0-255", .{});
                     return error.TypeMismatch;
                 }
-                if (b.items[start + i] != @as(u8, @intCast(s.fixnum))) {
+                if (bytes[start + i] != @as(u8, @intCast(s.fixnum))) {
                     try ctx.stack.push(.{ .boolean = false });
                     return;
                 }
@@ -1730,7 +1779,7 @@ fn nativeIn(ctx: *Context) anyerror!void {
                     return error.TypeMismatch;
                 },
             };
-            const found = std.mem.indexOfScalar(u8, b.items, byte_val) != null;
+            const found = std.mem.indexOfScalar(u8, b.slice(), byte_val) != null;
             try ctx.stack.push(.{ .boolean = found });
         },
         .set => |set| {
@@ -1808,7 +1857,7 @@ fn nativeIndexOf(ctx: *Context) anyerror!void {
                     return error.TypeMismatch;
                 },
             };
-            if (simd.indexOfScalar(b.items, byte_val)) |idx| {
+            if (simd.indexOfScalar(b.slice(), byte_val)) |idx| {
                 try ctx.stack.push(.{ .fixnum = @intCast(idx) });
             } else {
                 try ctx.stack.push(.{ .boolean = false });
@@ -1872,11 +1921,12 @@ pub fn nativeTake(ctx: *Context) anyerror!void {
             try ctx.stack.push(.{ .vector = new_vec });
         },
         .byte_array => |b| {
-            const take_count = @min(n, b.items.len);
+            const bytes = b.slice();
+            const take_count = @min(n, bytes.len);
             const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
             result_ba.* = ByteArray{};
             result_ba.ensureTotalCapacity(alloc, take_count) catch return error.OutOfMemory;
-            for (b.items[0..take_count]) |byte| {
+            for (bytes[0..take_count]) |byte| {
                 result_ba.appendAssumeCapacity(byte);
             }
             try ctx.stack.push(.{ .byte_array = result_ba });
@@ -1946,7 +1996,8 @@ pub fn nativeDrop(ctx: *Context) anyerror!void {
             try ctx.stack.push(.{ .vector = new_vec });
         },
         .byte_array => |b| {
-            if (n >= b.items.len) {
+            const bytes = b.slice();
+            if (n >= bytes.len) {
                 const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
                 result_ba.* = ByteArray{};
                 try ctx.stack.push(.{ .byte_array = result_ba });
@@ -1954,8 +2005,8 @@ pub fn nativeDrop(ctx: *Context) anyerror!void {
             }
             const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
             result_ba.* = ByteArray{};
-            result_ba.ensureTotalCapacity(alloc, b.items.len - n) catch return error.OutOfMemory;
-            for (b.items[n..]) |byte| {
+            result_ba.ensureTotalCapacity(alloc, bytes.len - n) catch return error.OutOfMemory;
+            for (bytes[n..]) |byte| {
                 result_ba.appendAssumeCapacity(byte);
             }
             try ctx.stack.push(.{ .byte_array = result_ba });
@@ -2007,11 +2058,21 @@ fn nativeShrinkMut(ctx: *Context) anyerror!void {
 
     switch (seq) {
         .byte_array => |ba| {
-            if (n > ba.items.len) {
-                setErrorContext(ctx, "#shrink! count {d} exceeds byte-array length {d}", .{ n_val, ba.items.len });
+            const bytes = ba.slice();
+            if (n > bytes.len) {
+                setErrorContext(ctx, "#shrink! count {d} exceeds byte-array length {d}", .{ n_val, bytes.len });
                 return error.IndexOutOfBounds;
             }
-            ba.items.len = n;
+            switch (ba.storage) {
+                .owned => {
+                    ba.items.len = n;
+                    ba.syncOwnedView();
+                },
+                .borrowed => {
+                    setErrorContext(ctx, "#shrink! cannot resize borrowed byte-array", .{});
+                    return error.InvalidArgument;
+                },
+            }
             try ctx.stack.push(.{ .byte_array = ba });
         },
         .vector => |vec| {
@@ -2045,8 +2106,9 @@ fn nativeGrowMut(ctx: *Context) anyerror!void {
 
     switch (seq) {
         .byte_array => |ba| {
-            if (n < ba.items.len) {
-                setErrorContext(ctx, "#grow! count {d} is less than byte-array length {d}", .{ n_val, ba.items.len });
+            const bytes = ba.slice();
+            if (n < bytes.len) {
+                setErrorContext(ctx, "#grow! count {d} is less than byte-array length {d}", .{ n_val, bytes.len });
                 return error.IndexOutOfBounds;
             }
             const fill_byte: u8 = switch (fill) {
@@ -2062,11 +2124,20 @@ fn nativeGrowMut(ctx: *Context) anyerror!void {
                     return error.TypeMismatch;
                 },
             };
-            const alloc = ctx.containerAllocator();
-            const old_len = ba.items.len;
-            ba.ensureTotalCapacity(alloc, n) catch return error.OutOfMemory;
-            ba.items.len = n;
-            @memset(ba.items[old_len..n], fill_byte);
+            switch (ba.storage) {
+                .owned => {
+                    const alloc = ctx.containerAllocator();
+                    const old_len = ba.items.len;
+                    ba.ensureTotalCapacity(alloc, n) catch return error.OutOfMemory;
+                    ba.items.len = n;
+                    ba.syncOwnedView();
+                    @memset(ba.items[old_len..n], fill_byte);
+                },
+                .borrowed => {
+                    setErrorContext(ctx, "#grow! cannot resize borrowed byte-array", .{});
+                    return error.InvalidArgument;
+                },
+            }
             try ctx.stack.push(.{ .byte_array = ba });
         },
         .vector => |vec| {
@@ -2144,6 +2215,66 @@ fn nativeToArray(ctx: *Context) anyerror!void {
     return error.TypeMismatch;
 }
 
+fn copyByteArrayToOwned(alloc: Allocator, src: *ByteArray) !*ByteArray {
+    const dst = try alloc.create(ByteArray);
+    dst.* = ByteArray{};
+    try dst.ensureTotalCapacity(alloc, src.slice().len);
+    dst.items.len = src.slice().len;
+    @memcpy(dst.items, src.slice());
+    return dst;
+}
+
+fn clonePackedToOwned(ctx: *Context, tagged: TaggedPayload) !void {
+    if (!std.mem.startsWith(u8, tagged.tag.name, "packed-")) {
+        setErrorContext(ctx, ">byte-array expected byte-array or packed value, got {s}", .{tagged.tag.name});
+        return error.TypeMismatch;
+    }
+
+    const inner_ba = switch (tagged.inner.*) {
+        .byte_array => |ba| ba,
+        else => {
+            setErrorContext(ctx, ">byte-array expected packed value backed by byte-array", .{});
+            return error.TypeMismatch;
+        },
+    };
+
+    if (!inner_ba.isBorrowed()) {
+        try ctx.stack.push(.{ .tagged = tagged });
+        return;
+    }
+
+    const alloc = ctx.containerAllocator();
+    const owned_ba = try copyByteArrayToOwned(alloc, inner_ba);
+    const new_inner = try alloc.create(Value);
+    new_inner.* = .{ .byte_array = owned_ba };
+    try ctx.stack.push(.{
+        .tagged = .{
+            .tag = tagged.tag,
+            .inner = new_inner,
+        },
+    });
+}
+
+/// >byte-array ( value -- value ) - Ensure byte-array backing storage is owned
+fn nativeToByteArray(ctx: *Context) anyerror!void {
+    const val = try ctx.stack.pop();
+    switch (val) {
+        .byte_array => |ba| {
+            if (!ba.isBorrowed()) {
+                try ctx.stack.push(val);
+                return;
+            }
+
+            try ctx.stack.push(.{ .byte_array = try copyByteArrayToOwned(ctx.containerAllocator(), ba) });
+        },
+        .tagged => |tagged| try clonePackedToOwned(ctx, tagged),
+        else => {
+            setErrorContext(ctx, ">byte-array expected byte-array or packed value, got {s}", .{valueTypeName(val)});
+            return error.TypeMismatch;
+        },
+    }
+}
+
 /// >hash ( mutable-map -- hash ) - Snapshot mutable-map into an immutable hash
 fn nativeToHashMutableMap(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
@@ -2192,6 +2323,7 @@ fn nativePeekByteArray(ctx: *Context) anyerror!void {
     const ba_val = try ctx.stack.pop();
 
     const ba = ba_val.byte_array;
+    const bytes = ba.slice();
 
     _ = try validateWidth(ctx, width_val);
     const width: usize = @intCast(width_val);
@@ -2202,12 +2334,12 @@ fn nativePeekByteArray(ctx: *Context) anyerror!void {
     }
     const offset: usize = @intCast(offset_val);
 
-    if (offset + width > ba.items.len) {
-        setErrorContext(ctx, "offset {d} + width {d} exceeds byte-array length {d}", .{ offset, width, ba.items.len });
+    if (offset + width > bytes.len) {
+        setErrorContext(ctx, "offset {d} + width {d} exceeds byte-array length {d}", .{ offset, width, bytes.len });
         return error.IndexOutOfBounds;
     }
 
-    const slice = ba.items[offset..];
+    const slice = bytes[offset..];
     switch (width) {
         1 => try ctx.stack.push(.{ .fixnum = slice[0] }),
         2 => {
@@ -2240,6 +2372,7 @@ fn nativePokeByteArray(ctx: *Context) anyerror!void {
     const ba_val = try ctx.stack.pop();
 
     const ba = ba_val.byte_array;
+    const bytes = ba.slice();
 
     _ = try validateWidth(ctx, width_val);
     const width: usize = @intCast(width_val);
@@ -2250,8 +2383,8 @@ fn nativePokeByteArray(ctx: *Context) anyerror!void {
     }
     const offset: usize = @intCast(offset_val);
 
-    if (offset + width > ba.items.len) {
-        setErrorContext(ctx, "offset {d} + width {d} exceeds byte-array length {d}", .{ offset, width, ba.items.len });
+    if (offset + width > bytes.len) {
+        setErrorContext(ctx, "offset {d} + width {d} exceeds byte-array length {d}", .{ offset, width, bytes.len });
         return error.IndexOutOfBounds;
     }
 
@@ -2289,7 +2422,7 @@ fn nativePokeByteArray(ctx: *Context) anyerror!void {
         },
     };
 
-    const slice = ba.items[offset..];
+    const slice = bytes[offset..];
     switch (width) {
         1 => slice[0] = @intCast(bits),
         2 => std.mem.writeInt(u16, slice[0..2], @intCast(bits), native_endian),
@@ -2306,23 +2439,25 @@ fn nativePeek(ctx: *Context) anyerror!void {
     // dispatch: byte-array is at stack depth 2 (below offset and width)
     if (ctx.stack.depth() >= 3) {
         const seq_peek = try ctx.stack.peekN(2);
-        const a_type = dispatch_mod.dispatchTypeName(seq_peek);
-        if (ctx.lookupUnaryDispatch("#peek", a_type)) |entry| {
-            try dispatch_helpers.executeDispatchBody(ctx, entry.body);
-            return;
-        }
-        if (dispatch_mod.dispatchEnumName(seq_peek)) |ae| {
-            if (ctx.lookupUnaryDispatch("#peek", ae)) |entry| {
+        const a_type = dispatch_mod.dispatchDescriptor(seq_peek, ctx);
+        if (ctx.resolveDispatchId("#peek")) |did| {
+            if (ctx.lookupUnaryDispatch(did, a_type)) |entry| {
                 try dispatch_helpers.executeDispatchBody(ctx, entry.body);
                 return;
             }
-        }
-        if (dispatch_mod.dispatchBaseTypeName(seq_peek)) |bt| {
-            if (ctx.lookupUnaryDispatch("#peek", bt)) |entry| {
-                const len = ctx.stack.items.items.len;
-                ctx.stack.items.items[len - 3] = seq_peek.tagged.inner.*;
-                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
-                return;
+            if (dispatch_mod.dispatchEnumTypeValue(seq_peek)) |ae| {
+                if (ctx.lookupUnaryDispatch(did, ae.descriptor.?)) |entry| {
+                    try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                    return;
+                }
+            }
+            if (dispatch_mod.dispatchBaseTypeValue(seq_peek)) |bt| {
+                if (ctx.lookupUnaryDispatch(did, bt.descriptor.?)) |entry| {
+                    const len = ctx.stack.items.items.len;
+                    ctx.stack.items.items[len - 3] = seq_peek.tagged.inner.*;
+                    try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                    return;
+                }
             }
         }
 
@@ -2343,23 +2478,25 @@ fn nativePoke(ctx: *Context) anyerror!void {
     // dispatch: byte-array is at stack depth 3 (below offset, value, and width)
     if (ctx.stack.depth() >= 4) {
         const seq_peek = try ctx.stack.peekN(3);
-        const a_type = dispatch_mod.dispatchTypeName(seq_peek);
-        if (ctx.lookupUnaryDispatch("#poke!", a_type)) |entry| {
-            try dispatch_helpers.executeDispatchBody(ctx, entry.body);
-            return;
-        }
-        if (dispatch_mod.dispatchEnumName(seq_peek)) |ae| {
-            if (ctx.lookupUnaryDispatch("#poke!", ae)) |entry| {
+        const a_type = dispatch_mod.dispatchDescriptor(seq_peek, ctx);
+        if (ctx.resolveDispatchId("#poke!")) |did| {
+            if (ctx.lookupUnaryDispatch(did, a_type)) |entry| {
                 try dispatch_helpers.executeDispatchBody(ctx, entry.body);
                 return;
             }
-        }
-        if (dispatch_mod.dispatchBaseTypeName(seq_peek)) |bt| {
-            if (ctx.lookupUnaryDispatch("#poke!", bt)) |entry| {
-                const len = ctx.stack.items.items.len;
-                ctx.stack.items.items[len - 4] = seq_peek.tagged.inner.*;
-                try dispatch_helpers.executeDispatchBody(ctx, entry.body);
-                return;
+            if (dispatch_mod.dispatchEnumTypeValue(seq_peek)) |ae| {
+                if (ctx.lookupUnaryDispatch(did, ae.descriptor.?)) |entry| {
+                    try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                    return;
+                }
+            }
+            if (dispatch_mod.dispatchBaseTypeValue(seq_peek)) |bt| {
+                if (ctx.lookupUnaryDispatch(did, bt.descriptor.?)) |entry| {
+                    const len = ctx.stack.items.items.len;
+                    ctx.stack.items.items[len - 4] = seq_peek.tagged.inner.*;
+                    try dispatch_helpers.executeDispatchBody(ctx, entry.body);
+                    return;
+                }
             }
         }
 
@@ -2375,4 +2512,154 @@ fn nativePoke(ctx: *Context) anyerror!void {
     const val4 = try ctx.stack.pop();
     setErrorContext(ctx, "#poke! expected byte-array, got {s}", .{valueTypeName(val4)});
     return error.TypeMismatch;
+}
+
+test "borrowed byte-array #nth! allows element writes" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var backing = [_]u8{ 10, 20, 30 };
+    var ba = ByteArray{
+        .items = backing[0..],
+        .storage = .{ .borrowed = backing[0..] },
+    };
+
+    try ctx.stack.push(.{ .byte_array = &ba });
+    try ctx.stack.push(.{ .fixnum = 1 });
+    try ctx.stack.push(.{ .fixnum = 99 });
+
+    try nativeNthMut(&ctx);
+
+    try std.testing.expectEqual(@as(u8, 99), backing[1]);
+    try std.testing.expectEqual(@as(usize, 1), ctx.stack.depth());
+    const result = try ctx.stack.pop();
+    try std.testing.expect(result == .byte_array);
+    try std.testing.expect(result.byte_array == &ba);
+}
+
+test "borrowed byte-array #poke! allows element writes" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var backing = [_]u8{ 0x00, 0x00, 0x00, 0x00 };
+    var ba = ByteArray{
+        .items = backing[0..],
+        .storage = .{ .borrowed = backing[0..] },
+    };
+
+    try ctx.stack.push(.{ .byte_array = &ba });
+    try ctx.stack.push(.{ .fixnum = 1 });
+    try ctx.stack.push(.{ .fixnum = 0xABCD });
+    try ctx.stack.push(.{ .fixnum = 2 });
+
+    try nativePokeByteArray(&ctx);
+
+    try std.testing.expectEqual(@as(u8, 0xCD), backing[1]);
+    try std.testing.expectEqual(@as(u8, 0xAB), backing[2]);
+    try std.testing.expectEqual(@as(usize, 1), ctx.stack.depth());
+    const result = try ctx.stack.pop();
+    try std.testing.expect(result == .byte_array);
+    try std.testing.expect(result.byte_array == &ba);
+}
+
+test "borrowed byte-array structural mutations are rejected" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var backing = [_]u8{ 1, 2, 3 };
+    var ba = ByteArray{
+        .items = backing[0..],
+        .storage = .{ .borrowed = backing[0..] },
+    };
+
+    try ctx.stack.push(.{ .byte_array = &ba });
+    try ctx.stack.push(.{ .fixnum = 2 });
+    try std.testing.expectError(error.InvalidArgument, nativeShrinkMut(&ctx));
+    try std.testing.expectEqual(@as(usize, 0), ctx.stack.depth());
+    try std.testing.expectEqual(@as(usize, 3), backing.len);
+
+    try ctx.stack.push(.{ .byte_array = &ba });
+    try ctx.stack.push(.{ .fixnum = 5 });
+    try ctx.stack.push(.{ .fixnum = 0 });
+    try std.testing.expectError(error.InvalidArgument, nativeGrowMut(&ctx));
+    try std.testing.expectEqual(@as(usize, 0), ctx.stack.depth());
+    try std.testing.expectEqual(@as(usize, 3), ba.slice().len);
+}
+
+test ">byte-array on owned byte-array is a no-op" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var items = [_]u8{ 1, 2, 3 };
+    var ba = ByteArray{
+        .items = items[0..],
+        .owned_items = .{ .items = items[0..], .capacity = items.len },
+        .storage = .owned,
+    };
+
+    try ctx.stack.push(.{ .byte_array = &ba });
+    try nativeToByteArray(&ctx);
+
+    const result = try ctx.stack.pop();
+    try std.testing.expect(result == .byte_array);
+    try std.testing.expect(result.byte_array == &ba);
+}
+
+test ">byte-array copies borrowed byte-array to owned storage" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var items = [_]u8{ 9, 8, 7 };
+    var ba = ByteArray{
+        .items = items[0..],
+        .storage = .{ .borrowed = items[0..] },
+    };
+
+    try ctx.stack.push(.{ .byte_array = &ba });
+    try nativeToByteArray(&ctx);
+
+    const result = try ctx.stack.pop();
+    try std.testing.expect(result == .byte_array);
+    try std.testing.expect(result.byte_array != &ba);
+    try std.testing.expect(!result.byte_array.isBorrowed());
+    try std.testing.expectEqualSlices(u8, items[0..], result.byte_array.slice());
+}
+
+test ">byte-array copies borrowed packed backing and preserves tag" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var items = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
+    var ba = ByteArray{
+        .items = items[0..],
+        .storage = .{ .borrowed = items[0..] },
+    };
+    const inner = Value{ .byte_array = &ba };
+    const packed_type = value_mod.VirtualType{
+        .name = "packed-u8",
+        .inner_type = "byte-array",
+    };
+
+    try ctx.stack.push(.{
+        .tagged = .{
+            .tag = &packed_type,
+            .inner = &inner,
+        },
+    });
+    try nativeToByteArray(&ctx);
+
+    const result = try ctx.stack.pop();
+    try std.testing.expect(result == .tagged);
+    try std.testing.expect(result.tagged.tag == &packed_type);
+    try std.testing.expect(result.tagged.inner.* == .byte_array);
+    try std.testing.expect(!result.tagged.inner.*.byte_array.isBorrowed());
+    try std.testing.expectEqualSlices(u8, items[0..], result.tagged.inner.*.byte_array.slice());
+}
+
+test ">byte-array rejects unrelated values" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    try ctx.stack.push(.{ .fixnum = 42 });
+    try std.testing.expectError(error.TypeMismatch, nativeToByteArray(&ctx));
 }

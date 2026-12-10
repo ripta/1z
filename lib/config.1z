@@ -1,0 +1,72 @@
+\ lib/config.1z - Config type with dot-path traversal
+
+use "strings" ;
+use { quotation-has-calls?: } "runtime/introspect" ;
+
+\\ A config value wrapping a hash, providing dot-path access.
+config: virtual{ hash } ;
+
+\\ Unwrap a config to its underlying hash.
+config-unwrap: ( config -- hash ) [ unmake-config ] ;
+
+\\ Retrieve a value by dot-separated path, throwing on missing key.
+config-get: ( config path -- value ) [
+  swap unmake-config swap
+  "." split
+  swap [ @get ] #reduce
+] ;
+
+\\ Retrieve a value by dot-separated path, returning an option.
+config-get?: ( config path -- option ) [
+  swap unmake-config swap
+  "." split swap >option:some
+  [ over option:some?
+    [ swap option:some> dup hash?
+      [ swap @get? ]
+      [ 2drop option:none ]
+      if
+    ]
+    [ drop ]
+    if
+  ] #reduce
+] ;
+
+\\ Retrieve a value by dot-separated path, returning a default on missing key.
+config-get-or: ( config default path -- value ) [
+  <rot- swap config-get?
+  dup option:some? [ option:some> nip ] [ drop ] if
+] ;
+
+inspect: method{ config } [
+  "<config " swap unmake-config inspect #append ">" #append
+] ;
+
+>string: method{ config } [
+  unmake-config >string
+] ;
+
+\\ Load a data-only config file.
+\\
+\\ The file must evaluate to a single value using only literals and
+\\ parse-time constructors (H{}, V{}, S{}, arrays). Word calls are rejected.
+load-config-data: ( path -- config ) [
+  read: stream-open dup stream-read-all swap stream-close bytes>
+  "[ " swap #append " ]" #append eval-string
+  dup quotation-has-calls?
+  [ f "config contains word calls; use load-config-eval for computed configs" EInvalidArgument make-error throw ]
+  when
+  with-isolation
+  >config
+] ;
+
+\\ Load a computed config file.
+\\
+\\ The file is evaluated inside the given sandbox with isolation.
+\\ The sandbox must include the eval capability.
+load-config-eval: ( sandbox path -- config ) [
+  read: stream-open dup stream-read-all swap stream-close bytes>
+  [ eval-string ] curry
+  [ with-isolation ] curry
+  with-sandbox
+  >config
+] ;

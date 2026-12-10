@@ -34,6 +34,7 @@ pub const registry_entries = [_]RegistryEntry{
     .{ .name = "ffi-callback", .func = nativeFfiCallback, .capability = .ffi },
     .{ .name = "bytes-raw-ptr", .func = nativeBytesRawPtr, .capability = .ffi },
     .{ .name = "ffi-ptr+len>bytes", .func = nativeFfiPtrLenToBytes, .capability = .ffi },
+    .{ .name = "ffi-ptr+len>borrowed-bytes", .func = nativeFfiPtrLenToBorrowedBytes, .capability = .ffi },
 };
 
 fn dylibCloseFn(ptr: *anyopaque) void {
@@ -65,9 +66,34 @@ fn allocPrintZ(alloc: std.mem.Allocator, comptime fmt: []const u8, args: anytype
 /// (e.g., "foo" -> "libfoo.so" on Linux).
 ///
 /// The returned resource must be closed when no longer needed to free associated resources.
+///
+/// If the library is registered as statically linked by the --link-static=<LIB> flag, it will
+/// be opened with dlopen(NULL) instead, in order to access the main executable's symbol table.
+/// In this case, the resource will have a type name of "dylib-static" and will not be closed
+/// when the resource is closed, since it does not represent an actual dynamic library handle.
 fn nativeLibOpen(ctx: *Context) anyerror!void {
     const alloc = ctx.arena.allocator();
     const name = try helpers.popString(ctx);
+
+    const is_static = for (ctx.static_ffi_libs) |lib| {
+        if (std.mem.eql(u8, lib, name)) break true;
+    } else false;
+
+    if (is_static) {
+        const handle = std.c.dlopen(null, .{ .LAZY = true }) orelse {
+            helpers.setErrorContext(ctx, "dlopen(NULL) failed for static lib: {s}", .{name});
+            return error.FFILibraryNotFound;
+        };
+        const r = try alloc.create(Resource);
+        r.* = .{
+            .type_name = "dylib-static",
+            .ptr = @ptrCast(handle),
+            .closed = false,
+            .close_fn = .none,
+        };
+        try ctx.stack.push(.{ .resource = r });
+        return;
+    }
 
     const open_name: [:0]const u8 = if (isExplicitPath(name))
         try alloc.dupeZ(u8, name)
@@ -108,17 +134,28 @@ fn nativeLibSymbol(ctx: *Context) anyerror!void {
     const lib_resource = try helpers.popResource(ctx);
     try error_mapping.ensureResourceOpen(lib_resource);
 
-    if (!std.mem.eql(u8, lib_resource.type_name, "dylib")) {
+    const is_static = std.mem.eql(u8, lib_resource.type_name, "dylib-static");
+    if (!is_static and !std.mem.eql(u8, lib_resource.type_name, "dylib")) {
         helpers.setTypeMismatchError(ctx, "dylib resource", .{ .resource = lib_resource });
         return error.TypeMismatch;
     }
 
-    const dynlib_ptr: *std.DynLib = @ptrCast(@alignCast(lib_resource.ptr.?));
     const name_z = try alloc.dupeZ(u8, name);
 
-    const sym = dynlib_ptr.lookup(*anyopaque, name_z) orelse {
-        helpers.setErrorContext(ctx, "symbol not found: {s}", .{name});
-        return error.FFISymbolNotFound;
+    const sym: *anyopaque = if (is_static) blk: {
+        // Static handle: raw dlopen(NULL) pointer, use dlsym directly.
+        const handle: *anyopaque = lib_resource.ptr.?;
+        break :blk std.c.dlsym(handle, name_z) orelse {
+            helpers.setErrorContext(ctx, "symbol not found: {s}", .{name});
+            return error.FFISymbolNotFound;
+        };
+    } else blk: {
+        // Dynamic handle: std.DynLib wrapper.
+        const dynlib_ptr: *std.DynLib = @ptrCast(@alignCast(lib_resource.ptr.?));
+        break :blk dynlib_ptr.lookup(*anyopaque, name_z) orelse {
+            helpers.setErrorContext(ctx, "symbol not found: {s}", .{name});
+            return error.FFISymbolNotFound;
+        };
     };
 
     const r = try alloc.create(Resource);
@@ -381,7 +418,7 @@ fn nativeFfiCall(ctx: *Context) anyerror!void {
         } else if (param_type.tag == .struct_type) {
             arg_types[pi] = ffiTypeToLibffiExt(param_type);
             const ba = try extractStructByteArray(ctx, param_type, arg_vals[stack_arg_idx], stack_arg_idx);
-            arg_ptrs[pi] = @ptrCast(ba.items.ptr);
+            arg_ptrs[pi] = @ptrCast(ba.slice().ptr);
             arg_slots[pi] = std.mem.zeroes(ArgSlot);
             out_ptr_slots[pi] = null;
             stack_arg_idx += 1;
@@ -420,7 +457,7 @@ fn nativeFfiCall(ctx: *Context) anyerror!void {
         ba.items.len = layout.total_size;
         @memset(ba.items[0..layout.total_size], 0);
         ret_ba = ba;
-        ret_buf = @ptrCast(ba.items.ptr);
+        ret_buf = @ptrCast(ba.slice().ptr);
     } else {
         ret_buf = @ptrCast(&ret_storage);
     }
@@ -793,13 +830,13 @@ fn nativeBytesRawPtr(ctx: *Context) anyerror!void {
     const r = try alloc.create(Resource);
     r.* = .{
         .type_name = "ffi-bytes",
-        .ptr = @ptrCast(ba.items.ptr),
+        .ptr = @ptrCast(ba.slice().ptr),
         .closed = false,
         .close_fn = .none,
     };
 
     try ctx.stack.push(.{ .resource = r });
-    try ctx.stack.push(.{ .fixnum = @intCast(ba.items.len) });
+    try ctx.stack.push(.{ .fixnum = @intCast(ba.slice().len) });
 }
 
 /// ffi-ptr+len>bytes ( resource n -- byte-array )
@@ -841,6 +878,72 @@ fn nativeFfiPtrLenToBytes(ctx: *Context) anyerror!void {
     }
 
     try ctx.stack.push(.{ .byte_array = ba });
+}
+
+/// ffi-ptr+len>borrowed-bytes ( resource n -- byte-array )
+///
+/// Wraps n bytes from a raw pointer resource as a borrowed byte-array.
+/// No copy is performed; the returned byte-array is only valid while the
+/// source pointer remains alive. The resource is not consumed or closed.
+fn nativeFfiPtrLenToBorrowedBytes(ctx: *Context) anyerror!void {
+    const n_val = try helpers.popFixnum(ctx);
+    const resource_val = try ctx.stack.pop();
+
+    const resource = switch (resource_val) {
+        .resource => |r| r,
+        else => {
+            helpers.setTypeMismatchError(ctx, "resource", resource_val);
+            return error.TypeMismatch;
+        },
+    };
+    try error_mapping.ensureResourceOpen(resource);
+
+    if (n_val < 0) {
+        helpers.setErrorContext(ctx, "ffi-ptr+len>borrowed-bytes size must be non-negative, got {d}", .{n_val});
+        return error.IndexOutOfBounds;
+    }
+    const n: usize = @intCast(n_val);
+
+    var bytes: []u8 = &.{};
+    if (n > 0) {
+        const raw_ptr = resource.ptr orelse {
+            helpers.setErrorContext(ctx, "ffi-ptr+len>borrowed-bytes: resource pointer is null", .{});
+            return error.FFICallFailed;
+        };
+        const src: [*]u8 = @ptrCast(raw_ptr);
+        bytes = src[0..n];
+    }
+
+    const ba = try value_mod.makeBorrowedByteArray(ctx.quotationAllocator(), bytes);
+    try ctx.stack.push(.{ .byte_array = ba });
+}
+
+test "ffi-ptr+len>borrowed-bytes wraps source memory without copying" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var items = [_]u8{ 1, 2, 3, 4 };
+    var resource = Resource{
+        .type_name = "ffi-bytes",
+        .ptr = @ptrCast(items[0..].ptr),
+        .closed = false,
+        .close_fn = .none,
+    };
+
+    try ctx.stack.push(.{ .resource = &resource });
+    try ctx.stack.push(.{ .fixnum = items.len });
+    try nativeFfiPtrLenToBorrowedBytes(&ctx);
+
+    const result = try ctx.stack.pop();
+    try std.testing.expect(result == .byte_array);
+    try std.testing.expect(result.byte_array.isBorrowed());
+    try std.testing.expectEqualSlices(u8, items[0..], result.byte_array.slice());
+
+    items[1] = 99;
+    try std.testing.expectEqual(@as(u8, 99), result.byte_array.slice()[1]);
+
+    result.byte_array.slice()[2] = 77;
+    try std.testing.expectEqual(@as(u8, 77), items[2]);
 }
 
 /// Call a foreign close function via libffi with the signature (ptr -> void).

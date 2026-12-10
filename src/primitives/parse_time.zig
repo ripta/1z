@@ -46,6 +46,11 @@ fn parseTokensUntilCore(ctx: *Context, delimiter: []const u8, mode: ParseMode) !
         }
 
         if (mode == .evaluate_parse_time or mode == .evaluate_parse_time_strict) {
+            if (try parser.maybeParseTypeUnionToken(alloc, tokenizer, ctx, token)) |union_type| {
+                try tokens.append(alloc, .{ .type_val = @constCast(union_type) });
+                continue;
+            }
+
             if (tryResolveLiteral(ctx, alloc, tokenizer, tok)) |val| {
                 try tokens.append(alloc, val);
                 continue;
@@ -58,7 +63,7 @@ fn parseTokensUntilCore(ctx: *Context, delimiter: []const u8, mode: ParseMode) !
                 if (word.parse_time) {
                     const pre_depth = ctx.stack.depth();
                     switch (word.action) {
-                        .native => |func| try func(ctx),
+                        .native, .host_callback => try word.invoke(ctx),
                         .compound => |instrs| try ctx.executeQuotation(.{ .instructions = instrs }),
                     }
                     const post_depth = ctx.stack.depth();
@@ -281,7 +286,7 @@ pub fn nativeParseLiteral(ctx: *Context) anyerror!void {
             if (word.parse_time) {
                 const pre_depth = ctx.stack.depth();
                 switch (word.action) {
-                    .native => |func| try func(ctx),
+                    .native, .host_callback => try word.invoke(ctx),
                     .compound => |instrs| try ctx.executeQuotation(.{ .instructions = instrs }),
                 }
                 const post_depth = ctx.stack.depth();

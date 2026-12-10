@@ -6,6 +6,8 @@ const Primitive = @import("types.zig").Primitive;
 const helpers = @import("helpers.zig");
 const value_mod = @import("../value.zig");
 const Value = value_mod.Value;
+const task_mod = @import("../task.zig");
+const Task = task_mod.Task;
 const channel_mod = @import("../channel.zig");
 const Channel = channel_mod.Channel;
 const Scheduler = @import("../scheduler.zig").Scheduler;
@@ -27,6 +29,20 @@ fn throwChannelClosed(ctx: *Context, message: []const u8) anyerror {
         .message = message,
     };
     return error.UserThrown;
+}
+
+fn throwBorrowedBufferEscape(ctx: *Context, message: []const u8) anyerror {
+    ctx.thrown_error = .{
+        .error_type = "borrowed-buffer-escape",
+        .message = message,
+    };
+    return error.UserThrown;
+}
+
+fn ensureSendValueEscapable(ctx: *Context, value: Value) anyerror!void {
+    if (value_mod.valueContainsBorrowedBuffer(value)) {
+        return throwBorrowedBufferEscape(ctx, "borrowed buffer cannot cross task boundary via channel send; call >byte-array first");
+    }
 }
 
 pub const primitives = [_]Primitive{
@@ -90,6 +106,7 @@ fn nativeSend(ctx: *Context) anyerror!void {
 
     const ch = try helpers.popChannel(ctx);
     const value = try ctx.stack.pop();
+    try ensureSendValueEscapable(ctx, value);
 
     acquireChannel(ctx, ch);
 
@@ -323,7 +340,6 @@ fn nativeTryReceive(ctx: *Context) anyerror!void {
 /// Mark the channel as closed. Double-close is a no-op.
 /// Wakes all blocked senders and receivers so they can observe the closed state.
 fn nativeCloseChannel(ctx: *Context) anyerror!void {
-    const Task = @import("../task.zig").Task;
     const ch = try helpers.popChannel(ctx);
 
     acquireChannel(ctx, ch);
@@ -532,7 +548,7 @@ fn unlockChannelsOrdered(ctx: *Context, channels: []*Channel) void {
 
 /// Remove all receiver entries for a specific task from a channel's waiting list.
 ///
-fn removeReceiverEntries(ch: *Channel, task: *@import("../task.zig").Task) void {
+fn removeReceiverEntries(ch: *Channel, task: *Task) void {
     var i: usize = 0;
     while (i < ch.waiting_receivers.items.len) {
         if (ch.waiting_receivers.items[i].task == task) {
@@ -541,4 +557,92 @@ fn removeReceiverEntries(ch: *Channel, task: *@import("../task.zig").Task) void 
             i += 1;
         }
     }
+}
+
+test "send rejects borrowed buffer before buffered channel insertion" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var scheduler = try Scheduler.init(std.testing.allocator);
+    defer scheduler.deinit();
+
+    var scope = task_mod.TaskScope.init(std.testing.allocator);
+    defer scope.deinit();
+
+    var current = Task{
+        .id = 1,
+        .name = null,
+        .status = std.atomic.Value(task_mod.TaskStatus).init(.running),
+        .ctx = &ctx,
+        .scope = &scope,
+        .quotation = .{ .instructions = &.{}, .effect = null },
+    };
+    scheduler.current_task = &current;
+    ctx.scheduler = &scheduler;
+
+    const ch = try Channel.init(std.testing.allocator, 1);
+    defer {
+        ch.deinit();
+        std.testing.allocator.destroy(ch);
+    }
+
+    var bytes = [_]u8{ 1, 2, 3 };
+    const ba = try value_mod.makeBorrowedByteArray(std.testing.allocator, bytes[0..]);
+    defer std.testing.allocator.destroy(ba);
+
+    try ctx.stack.push(.{ .byte_array = ba });
+    try ctx.stack.push(.{ .channel = ch });
+
+    try std.testing.expectError(error.UserThrown, nativeSend(&ctx));
+    try std.testing.expect(ctx.thrown_error != null);
+    try std.testing.expectEqualStrings("borrowed-buffer-escape", ctx.thrown_error.?.error_type);
+    try std.testing.expectEqual(@as(usize, 0), ch.buffer.count);
+    try std.testing.expectEqual(@as(usize, 0), ch.waiting_senders.items.len);
+}
+
+test "send accepts owned buffer into buffered channel" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var scheduler = try Scheduler.init(std.testing.allocator);
+    defer scheduler.deinit();
+
+    var scope = task_mod.TaskScope.init(std.testing.allocator);
+    defer scope.deinit();
+
+    var current = Task{
+        .id = 1,
+        .name = null,
+        .status = std.atomic.Value(task_mod.TaskStatus).init(.running),
+        .ctx = &ctx,
+        .scope = &scope,
+        .quotation = .{ .instructions = &.{}, .effect = null },
+    };
+    scheduler.current_task = &current;
+    ctx.scheduler = &scheduler;
+
+    const ch = try Channel.init(std.testing.allocator, 1);
+    defer {
+        ch.deinit();
+        std.testing.allocator.destroy(ch);
+    }
+
+    const ba = try std.testing.allocator.create(value_mod.ByteArray);
+    defer {
+        ba.deinit(std.testing.allocator);
+        std.testing.allocator.destroy(ba);
+    }
+    ba.* = .{};
+    try ba.ensureTotalCapacity(std.testing.allocator, 3);
+    ba.appendAssumeCapacity(1);
+    ba.appendAssumeCapacity(2);
+    ba.appendAssumeCapacity(3);
+
+    try ctx.stack.push(.{ .byte_array = ba });
+    try ctx.stack.push(.{ .channel = ch });
+
+    try nativeSend(&ctx);
+
+    try std.testing.expectEqual(@as(usize, 1), ch.buffer.count);
+    try std.testing.expect(ctx.thrown_error == null);
 }

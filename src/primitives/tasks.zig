@@ -12,8 +12,10 @@ const value_mod = @import("../value.zig");
 const Value = value_mod.Value;
 const Instruction = value_mod.Instruction;
 const ErrorObject = value_mod.ErrorObject;
-const StackEffect = @import("../stack_effect.zig").StackEffect;
-const StackEffectParam = @import("../stack_effect.zig").StackEffectParam;
+const Quotation = value_mod.Quotation;
+const stack_effect_mod = @import("../stack_effect.zig");
+const StackEffect = stack_effect_mod.StackEffect;
+const StackEffectParam = stack_effect_mod.StackEffectParam;
 
 const task_stack_size: usize = 512 * 1024;
 
@@ -47,7 +49,7 @@ fn allocateTask(
     ctx: *Context,
     scheduler: *Scheduler,
     scope: *TaskScope,
-    quotation: @import("../value.zig").Quotation,
+    quotation: Quotation,
 ) !*Task {
     const task = try ctx.allocator.create(Task);
     errdefer ctx.allocator.destroy(task);
@@ -113,7 +115,7 @@ fn nativeTaskScope(ctx: *Context) anyerror!void {
         try helpers.checkCancellation(ctx);
 
         if (scope.failed_error) |err_obj| {
-            ctx.thrown_error = err_obj;
+            ctx.thrown_error = try deepCopyErrorObject(err_obj, ctx.quotationAllocator());
             return error.UserThrown;
         }
 
@@ -151,7 +153,7 @@ fn nativeTaskScope(ctx: *Context) anyerror!void {
     }
 
     if (scope.failed_error) |err_obj| {
-        ctx.thrown_error = err_obj;
+        ctx.thrown_error = try deepCopyErrorObject(err_obj, ctx.quotationAllocator());
         return error.UserThrown;
     }
 }
@@ -314,7 +316,7 @@ fn nativeWithTimeout(ctx: *Context) anyerror!void {
     const timer_instrs = try alloc.alloc(Instruction, 2);
     timer_instrs[0] = .{ .op = .{ .push_literal = dur.val }, .line = 0 };
     timer_instrs[1] = .{ .op = .{ .call_word = "sleep" }, .line = 0 };
-    const timer_quot: @import("../value.zig").Quotation = .{ .instructions = timer_instrs };
+    const timer_quot: Quotation = .{ .instructions = timer_instrs };
 
     // spawn the timer task with a custom entry point that marks as failed with a timeout error after the sleep completes
     const timer_task = try allocateTask(ctx, scheduler, &scope, timer_quot);
@@ -342,7 +344,7 @@ fn nativeWithTimeout(ctx: *Context) anyerror!void {
         },
         .failed => {
             if (main_task.error_obj) |err_obj| {
-                ctx.thrown_error = err_obj;
+                ctx.thrown_error = try deepCopyErrorObject(err_obj, ctx.quotationAllocator());
             } else {
                 ctx.thrown_error = .{
                     .error_type = "task-error",
@@ -509,7 +511,7 @@ fn nativeAwaitAll(ctx: *Context) anyerror!void {
         switch (task.getStatus()) {
             .failed => {
                 if (task.error_obj) |err_obj| {
-                    ctx.thrown_error = err_obj;
+                    ctx.thrown_error = try deepCopyErrorObject(err_obj, ctx.quotationAllocator());
                 } else {
                     ctx.thrown_error = .{
                         .error_type = "task-error",
@@ -561,7 +563,7 @@ fn handleAwaitResult(ctx: *Context, task: *Task) anyerror!void {
         },
         .failed => {
             if (task.error_obj) |err_obj| {
-                ctx.thrown_error = err_obj;
+                ctx.thrown_error = try deepCopyErrorObject(err_obj, ctx.quotationAllocator());
             } else {
                 ctx.thrown_error = .{
                     .error_type = "task-error",
@@ -630,8 +632,9 @@ pub fn deepCopyValue(val: Value, alloc: Allocator) DeepCopyError!Value {
         .byte_array => |b| blk: {
             const new_b = try alloc.create(value_mod.ByteArray);
             new_b.* = .{};
-            try new_b.ensureTotalCapacity(alloc, b.items.len);
-            new_b.appendSliceAssumeCapacity(b.items);
+            const bytes = b.slice();
+            try new_b.ensureTotalCapacity(alloc, bytes.len);
+            new_b.appendSliceAssumeCapacity(bytes);
             break :blk .{ .byte_array = new_b };
         },
 
@@ -851,4 +854,85 @@ fn nativeMultiplexerStats(ctx: *Context) anyerror!void {
     }) catch return error.OutOfMemory;
 
     try ctx.stack.push(.{ .hash = hash });
+}
+
+test "handleAwaitResult rethrows borrowed buffer escape" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var scope = TaskScope.init(std.testing.allocator);
+    defer scope.deinit();
+
+    var task = Task{
+        .id = 1,
+        .name = null,
+        .status = std.atomic.Value(task_mod.TaskStatus).init(.failed),
+        .error_obj = .{
+            .error_type = "borrowed-buffer-escape",
+            .message = "borrowed buffer cannot cross task boundary via task result; call >byte-array first",
+        },
+        .ctx = &ctx,
+        .scope = &scope,
+        .quotation = .{ .instructions = &.{}, .effect = null },
+    };
+
+    try std.testing.expectError(error.UserThrown, handleAwaitResult(&ctx, &task));
+    try std.testing.expect(ctx.thrown_error != null);
+    try std.testing.expectEqualStrings("borrowed-buffer-escape", ctx.thrown_error.?.error_type);
+}
+
+test "await-all propagates borrowed buffer escape from failed child" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var scheduler = try Scheduler.init(std.testing.allocator);
+    defer scheduler.deinit();
+    ctx.scheduler = &scheduler;
+
+    var parent_scope = TaskScope.init(std.testing.allocator);
+    defer parent_scope.deinit();
+    var child_scope = TaskScope.init(std.testing.allocator);
+    defer child_scope.deinit();
+
+    var parent_task = Task{
+        .id = 1,
+        .name = null,
+        .status = std.atomic.Value(task_mod.TaskStatus).init(.running),
+        .ctx = &ctx,
+        .scope = &parent_scope,
+        .quotation = .{ .instructions = &.{}, .effect = null },
+    };
+    scheduler.current_task = &parent_task;
+
+    var failed_child = Task{
+        .id = 2,
+        .name = null,
+        .status = std.atomic.Value(task_mod.TaskStatus).init(.failed),
+        .error_obj = .{
+            .error_type = "borrowed-buffer-escape",
+            .message = "borrowed buffer cannot cross task boundary via task result; call >byte-array first",
+        },
+        .ctx = &ctx,
+        .scope = &child_scope,
+        .quotation = .{ .instructions = &.{}, .effect = null },
+    };
+    var completed_child = Task{
+        .id = 3,
+        .name = null,
+        .status = std.atomic.Value(task_mod.TaskStatus).init(.completed),
+        .result = .{ .fixnum = 42 },
+        .ctx = &ctx,
+        .scope = &child_scope,
+        .quotation = .{ .instructions = &.{}, .effect = null },
+    };
+
+    var task_values = [_]Value{
+        .{ .task = &failed_child },
+        .{ .task = &completed_child },
+    };
+    try ctx.stack.push(.{ .array = task_values[0..] });
+
+    try std.testing.expectError(error.UserThrown, nativeAwaitAll(&ctx));
+    try std.testing.expect(ctx.thrown_error != null);
+    try std.testing.expectEqualStrings("borrowed-buffer-escape", ctx.thrown_error.?.error_type);
 }

@@ -1,15 +1,13 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Context = @import("context.zig").Context;
 const value_mod = @import("value.zig");
 const Value = value_mod.Value;
+const HashTable = value_mod.HashTable;
 const Instruction = value_mod.Instruction;
-const NativeFn = @import("dictionary.zig").NativeFn;
-
-/// Sentinel for "any type" in dispatch keys.
-pub const any_sentinel = "*";
-
-/// Sentinel for unary dispatch (no second operand).
-pub const unary_sentinel = "";
+const dictionary_mod = @import("dictionary.zig");
+const NativeFn = dictionary_mod.NativeFn;
+const HostCallback = dictionary_mod.HostCallback;
 
 /// Returns the dispatch type name for a value. Also used by `type-of`.
 pub fn dispatchTypeName(val: Value) []const u8 {
@@ -49,20 +47,81 @@ pub fn dispatchTypeName(val: Value) []const u8 {
     };
 }
 
-/// Returns the enum name for a tagged value that is an enum variant,
-/// or null for everything else.
-pub fn dispatchEnumName(val: Value) ?[]const u8 {
+/// Returns the dispatch TypeValue for a value. Requires a Context for the
+/// builtin_type_array and resource type lookup. For tagged values and struct
+/// instances, returns the specific type's TypeValue when available, falling
+/// back to the discriminant-level builtin TypeValue.
+pub fn dispatchTypeValue(val: Value, ctx: *Context) *value_mod.TypeValue {
     return switch (val) {
-        .tagged => |t| if (t.tag.parent_type) |pt| pt.name else null,
+        .tagged => |t| t.tag.type_val orelse ctx.lookupBuiltinTypeValueByTag(.tagged).?,
+        .struct_instance => |si| si.struct_type.type_val orelse ctx.lookupBuiltinTypeValueByTag(.struct_instance).?,
+        .resource => |r| ctx.getOrCreateResourceTypeValue(r.type_name) catch
+            ctx.lookupBuiltinTypeValueByTag(.resource).?,
+        inline else => |_, tag| ctx.lookupBuiltinTypeValueByTag(tag).?,
+    };
+}
+
+/// Returns the dispatch descriptor for a value. Requires a Context for the
+/// builtin type lookup and resource type creation path.
+pub fn dispatchDescriptor(val: Value, ctx: *Context) *const HashTable {
+    const tv = dispatchTypeValue(val, ctx);
+    return tv.descriptor orelse unreachable;
+}
+
+/// Returns the canonical type name for a Value discriminant tag.
+/// For the three dynamic variants (.tagged, .struct_instance, .resource),
+/// returns the base type name used in the prelude's define-builtin-type.
+pub fn builtinTypeName(comptime tag: std.meta.Tag(Value)) []const u8 {
+    return switch (tag) {
+        .fixnum => "fixnum",
+        .float => "float",
+        .bignum => "bignum",
+        .boolean => "boolean",
+        .string => "string",
+        .symbol => "symbol",
+        .array => "array",
+        .quotation => "quotation",
+        .hash => "hash",
+        .vector => "vector",
+        .byte_array => "byte-array",
+        .set => "set",
+        .mutable_map => "mutable-map",
+        .stream => "stream",
+        .resource => "resource",
+        .parameter => "parameter",
+        .module => "module",
+        .marker => "marker",
+        .struct_type => "struct-type",
+        .struct_instance => "struct-instance",
+        .tagged => "tagged",
+        .template => "template",
+        .benchmark_report => "benchmark-report",
+        .stack_effect => "stack-effect",
+        .error_value => "error",
+        .task => "task",
+        .channel => "channel",
+        .iterator => "iterator",
+        .doc_string => "doc-string",
+        .type_val => "type",
+        .sandbox_spec => "sandbox-spec",
+        .unit => "unit",
+    };
+}
+
+/// Returns the enum TypeValue for a tagged value that is an enum variant,
+/// or null for everything else.
+pub fn dispatchEnumTypeValue(val: Value) ?*const value_mod.TypeValue {
+    return switch (val) {
+        .tagged => |t| t.tag.parent_type,
         else => null,
     };
 }
 
-/// Returns the base type name for a parameterized tagged value,
+/// Returns the base TypeValue for a parameterized tagged value,
 /// or null for everything else.
-pub fn dispatchBaseTypeName(val: Value) ?[]const u8 {
+pub fn dispatchBaseTypeValue(val: Value) ?*const value_mod.TypeValue {
     return switch (val) {
-        .tagged => |t| if (t.tag.base_type) |bt| bt.name else null,
+        .tagged => |t| t.tag.base_type,
         else => null,
     };
 }
@@ -78,30 +137,28 @@ pub fn unwrapBaseType(val: Value) Value {
     return val;
 }
 
-/// Key for dispatch table lookups: (word_name, type_a, type_b).
-/// For unary dispatch, type_b is `unary_sentinel`.
+/// Key for dispatch table lookups: (dispatch_id, type_a, type_b).
+/// For unary dispatch, type_b is `&unary_sentinel`.
 pub const DispatchKey = struct {
-    word_name: []const u8,
-    type_a: []const u8,
-    type_b: []const u8,
+    dispatch_id: u32,
+    type_a: *const HashTable,
+    type_b: *const HashTable,
 };
 
-/// HashMap context for DispatchKey: hashes and compares all three string fields.
+/// HashMap context for DispatchKey: hashes dispatch_id as u32, type_a/type_b as pointers.
 pub const DispatchKeyContext = struct {
     pub fn hash(_: @This(), key: DispatchKey) u64 {
         var h = std.hash.Wyhash.init(0);
-        h.update(key.word_name);
-        h.update(&.{0}); // separator
-        h.update(key.type_a);
-        h.update(&.{0}); // separator
-        h.update(key.type_b);
+        h.update(std.mem.asBytes(&key.dispatch_id));
+        h.update(std.mem.asBytes(&@intFromPtr(key.type_a)));
+        h.update(std.mem.asBytes(&@intFromPtr(key.type_b)));
         return h.final();
     }
 
     pub fn eql(_: @This(), a: DispatchKey, b: DispatchKey) bool {
-        return std.mem.eql(u8, a.word_name, b.word_name) and
-            std.mem.eql(u8, a.type_a, b.type_a) and
-            std.mem.eql(u8, a.type_b, b.type_b);
+        return a.dispatch_id == b.dispatch_id and
+            a.type_a == b.type_a and
+            a.type_b == b.type_b;
     }
 };
 
@@ -118,6 +175,7 @@ pub const DispatchProvenance = struct {
 pub const DispatchBody = union(enum) {
     quotation: []const Instruction,
     native_fn: NativeFn,
+    host_callback: HostCallback,
 };
 
 /// A registered method body for a dispatch entry.
@@ -126,7 +184,7 @@ pub const DispatchEntry = struct {
     provenance: ?DispatchProvenance = null,
 };
 
-/// Dispatch table mapping (word_name, type_a, type_b) to method bodies.
+/// Dispatch table mapping (dispatch_id, type_a, type_b) to method bodies.
 pub const DispatchTable = struct {
     entries: std.HashMapUnmanaged(DispatchKey, DispatchEntry, DispatchKeyContext, 80),
     native_entries: std.HashMapUnmanaged(DispatchKey, DispatchEntry, DispatchKeyContext, 80),
@@ -164,17 +222,23 @@ pub const DispatchTable = struct {
     /// 2. (word, type_a, "*") wildcard on second
     /// 3. (word, "*", type_b) wildcard on first
     /// 4. (word, "*", "*") both wildcards
-    pub fn lookupBinary(self: *const DispatchTable, word_name: []const u8, type_a: []const u8, type_b: []const u8) ?DispatchEntry {
-        if (self.entries.get(.{ .word_name = word_name, .type_a = type_a, .type_b = type_b })) |entry| {
+    pub fn lookupBinary(
+        self: *const DispatchTable,
+        dispatch_id: u32,
+        type_a: *const HashTable,
+        type_b: *const HashTable,
+        any_sentinel: *const HashTable,
+    ) ?DispatchEntry {
+        if (self.entries.get(.{ .dispatch_id = dispatch_id, .type_a = type_a, .type_b = type_b })) |entry| {
             return entry;
         }
-        if (self.entries.get(.{ .word_name = word_name, .type_a = type_a, .type_b = any_sentinel })) |entry| {
+        if (self.entries.get(.{ .dispatch_id = dispatch_id, .type_a = type_a, .type_b = any_sentinel })) |entry| {
             return entry;
         }
-        if (self.entries.get(.{ .word_name = word_name, .type_a = any_sentinel, .type_b = type_b })) |entry| {
+        if (self.entries.get(.{ .dispatch_id = dispatch_id, .type_a = any_sentinel, .type_b = type_b })) |entry| {
             return entry;
         }
-        if (self.entries.get(.{ .word_name = word_name, .type_a = any_sentinel, .type_b = any_sentinel })) |entry| {
+        if (self.entries.get(.{ .dispatch_id = dispatch_id, .type_a = any_sentinel, .type_b = any_sentinel })) |entry| {
             return entry;
         }
         return null;
@@ -184,23 +248,29 @@ pub const DispatchTable = struct {
     ///
     /// 1. (word, type_a, "") exact
     /// 2. (word, "*", "") wildcard
-    pub fn lookupUnary(self: *const DispatchTable, word_name: []const u8, type_a: []const u8) ?DispatchEntry {
-        if (self.entries.get(.{ .word_name = word_name, .type_a = type_a, .type_b = unary_sentinel })) |entry| {
+    pub fn lookupUnary(
+        self: *const DispatchTable,
+        dispatch_id: u32,
+        type_a: *const HashTable,
+        any_sentinel: *const HashTable,
+        unary_sentinel: *const HashTable,
+    ) ?DispatchEntry {
+        if (self.entries.get(.{ .dispatch_id = dispatch_id, .type_a = type_a, .type_b = unary_sentinel })) |entry| {
             return entry;
         }
-        if (self.entries.get(.{ .word_name = word_name, .type_a = any_sentinel, .type_b = unary_sentinel })) |entry| {
+        if (self.entries.get(.{ .dispatch_id = dispatch_id, .type_a = any_sentinel, .type_b = unary_sentinel })) |entry| {
             return entry;
         }
         return null;
     }
 
-    /// Collect all dispatch keys registered for a given word name.
+    /// Collect all dispatch keys registered for a given dispatch ID.
     /// Caller owns the returned slice.
-    pub fn keysForWord(self: *const DispatchTable, word_name: []const u8, alloc: Allocator) ![]DispatchKey {
+    pub fn keysForDispatchId(self: *const DispatchTable, dispatch_id: u32, alloc: Allocator) ![]DispatchKey {
         var results: std.ArrayListUnmanaged(DispatchKey) = .{};
         var iter = self.entries.iterator();
         while (iter.next()) |entry| {
-            if (std.mem.eql(u8, entry.key_ptr.word_name, word_name)) {
+            if (entry.key_ptr.dispatch_id == dispatch_id) {
                 try results.append(alloc, entry.key_ptr.*);
             }
         }
@@ -212,15 +282,31 @@ pub const DispatchTable = struct {
         entry: DispatchEntry,
     };
 
+    fn coerceDescriptor(ptr: anytype) *const HashTable {
+        const T = @TypeOf(ptr);
+        switch (@typeInfo(T)) {
+            .pointer => |info| {
+                if (info.child == HashTable) return ptr;
+                if (info.child == value_mod.TypeValue) return ptr.descriptor.?;
+            },
+            else => {},
+        }
+        @compileError("expected *const HashTable or *const TypeValue");
+    }
+
     /// Register a native function dispatch entry with "native" provenance.
     pub fn registerNative(
         self: *DispatchTable,
-        word_name: []const u8,
-        type_a: []const u8,
-        type_b: []const u8,
+        dispatch_id: u32,
+        type_a: anytype,
+        type_b: anytype,
         func: NativeFn,
     ) !void {
-        const key = DispatchKey{ .word_name = word_name, .type_a = type_a, .type_b = type_b };
+        const key = DispatchKey{
+            .dispatch_id = dispatch_id,
+            .type_a = coerceDescriptor(type_a),
+            .type_b = coerceDescriptor(type_b),
+        };
         const entry = DispatchEntry{
             .body = .{ .native_fn = func },
             .provenance = .{ .generator = "native", .parent = "", .role = "", .field = "" },
@@ -230,40 +316,52 @@ pub const DispatchTable = struct {
     }
 
     /// Look up a binary dispatch entry in the native-only shadow table.
-    pub fn lookupNativeBinary(self: *const DispatchTable, word_name: []const u8, type_a: []const u8, type_b: []const u8) ?DispatchEntry {
-        if (self.native_entries.get(.{ .word_name = word_name, .type_a = type_a, .type_b = type_b })) |entry| {
+    pub fn lookupNativeBinary(
+        self: *const DispatchTable,
+        dispatch_id: u32,
+        type_a: *const HashTable,
+        type_b: *const HashTable,
+        any_sentinel: *const HashTable,
+    ) ?DispatchEntry {
+        if (self.native_entries.get(.{ .dispatch_id = dispatch_id, .type_a = type_a, .type_b = type_b })) |entry| {
             return entry;
         }
-        if (self.native_entries.get(.{ .word_name = word_name, .type_a = type_a, .type_b = any_sentinel })) |entry| {
+        if (self.native_entries.get(.{ .dispatch_id = dispatch_id, .type_a = type_a, .type_b = any_sentinel })) |entry| {
             return entry;
         }
-        if (self.native_entries.get(.{ .word_name = word_name, .type_a = any_sentinel, .type_b = type_b })) |entry| {
+        if (self.native_entries.get(.{ .dispatch_id = dispatch_id, .type_a = any_sentinel, .type_b = type_b })) |entry| {
             return entry;
         }
-        if (self.native_entries.get(.{ .word_name = word_name, .type_a = any_sentinel, .type_b = any_sentinel })) |entry| {
+        if (self.native_entries.get(.{ .dispatch_id = dispatch_id, .type_a = any_sentinel, .type_b = any_sentinel })) |entry| {
             return entry;
         }
         return null;
     }
 
     /// Look up a unary dispatch entry in the native-only shadow table.
-    pub fn lookupNativeUnary(self: *const DispatchTable, word_name: []const u8, type_a: []const u8) ?DispatchEntry {
-        if (self.native_entries.get(.{ .word_name = word_name, .type_a = type_a, .type_b = unary_sentinel })) |entry| {
+    pub fn lookupNativeUnary(
+        self: *const DispatchTable,
+        dispatch_id: u32,
+        type_a: *const HashTable,
+        any_sentinel: *const HashTable,
+        unary_sentinel: *const HashTable,
+    ) ?DispatchEntry {
+        if (self.native_entries.get(.{ .dispatch_id = dispatch_id, .type_a = type_a, .type_b = unary_sentinel })) |entry| {
             return entry;
         }
-        if (self.native_entries.get(.{ .word_name = word_name, .type_a = any_sentinel, .type_b = unary_sentinel })) |entry| {
+        if (self.native_entries.get(.{ .dispatch_id = dispatch_id, .type_a = any_sentinel, .type_b = unary_sentinel })) |entry| {
             return entry;
         }
         return null;
     }
 
-    /// Collect all dispatch keys and entries registered for a given word name.
+    /// Collect all dispatch keys and entries registered for a given dispatch ID.
     /// Caller owns the returned slice.
-    pub fn entriesForWord(self: *const DispatchTable, word_name: []const u8, alloc: Allocator) ![]KeyEntryPair {
+    pub fn entriesForDispatchId(self: *const DispatchTable, dispatch_id: u32, alloc: Allocator) ![]KeyEntryPair {
         var results: std.ArrayListUnmanaged(KeyEntryPair) = .{};
         var iter = self.entries.iterator();
         while (iter.next()) |entry| {
-            if (std.mem.eql(u8, entry.key_ptr.word_name, word_name)) {
+            if (entry.key_ptr.dispatch_id == dispatch_id) {
                 try results.append(alloc, .{ .key = entry.key_ptr.*, .entry = entry.value_ptr.* });
             }
         }
@@ -285,17 +383,23 @@ const EntriesMap = std.HashMapUnmanaged(DispatchKey, DispatchEntry, DispatchKeyC
 
 /// Look up a binary dispatch entry in a single entries map, following the
 /// 4-step precedence: exact, wildcard-b, wildcard-a, both-wildcards.
-pub fn lookupBinaryInEntries(entries: *const EntriesMap, word_name: []const u8, type_a: []const u8, type_b: []const u8) ?DispatchEntry {
-    if (entries.get(.{ .word_name = word_name, .type_a = type_a, .type_b = type_b })) |entry| {
+pub fn lookupBinaryInEntries(
+    entries: *const EntriesMap,
+    dispatch_id: u32,
+    type_a: *const HashTable,
+    type_b: *const HashTable,
+    any_sentinel: *const HashTable,
+) ?DispatchEntry {
+    if (entries.get(.{ .dispatch_id = dispatch_id, .type_a = type_a, .type_b = type_b })) |entry| {
         return entry;
     }
-    if (entries.get(.{ .word_name = word_name, .type_a = type_a, .type_b = any_sentinel })) |entry| {
+    if (entries.get(.{ .dispatch_id = dispatch_id, .type_a = type_a, .type_b = any_sentinel })) |entry| {
         return entry;
     }
-    if (entries.get(.{ .word_name = word_name, .type_a = any_sentinel, .type_b = type_b })) |entry| {
+    if (entries.get(.{ .dispatch_id = dispatch_id, .type_a = any_sentinel, .type_b = type_b })) |entry| {
         return entry;
     }
-    if (entries.get(.{ .word_name = word_name, .type_a = any_sentinel, .type_b = any_sentinel })) |entry| {
+    if (entries.get(.{ .dispatch_id = dispatch_id, .type_a = any_sentinel, .type_b = any_sentinel })) |entry| {
         return entry;
     }
     return null;
@@ -303,31 +407,37 @@ pub fn lookupBinaryInEntries(entries: *const EntriesMap, word_name: []const u8, 
 
 /// Look up a unary dispatch entry in a single entries map, following the
 /// 2-step precedence: exact, wildcard.
-pub fn lookupUnaryInEntries(entries: *const EntriesMap, word_name: []const u8, type_a: []const u8) ?DispatchEntry {
-    if (entries.get(.{ .word_name = word_name, .type_a = type_a, .type_b = unary_sentinel })) |entry| {
+pub fn lookupUnaryInEntries(
+    entries: *const EntriesMap,
+    dispatch_id: u32,
+    type_a: *const HashTable,
+    any_sentinel: *const HashTable,
+    unary_sentinel: *const HashTable,
+) ?DispatchEntry {
+    if (entries.get(.{ .dispatch_id = dispatch_id, .type_a = type_a, .type_b = unary_sentinel })) |entry| {
         return entry;
     }
-    if (entries.get(.{ .word_name = word_name, .type_a = any_sentinel, .type_b = unary_sentinel })) |entry| {
+    if (entries.get(.{ .dispatch_id = dispatch_id, .type_a = any_sentinel, .type_b = unary_sentinel })) |entry| {
         return entry;
     }
     return null;
 }
 
-/// Collect dispatch keys from an entries map for a given word, appending to results.
-pub fn collectKeysForWord(entries: *const EntriesMap, word_name: []const u8, results: *std.ArrayListUnmanaged(DispatchKey), alloc: Allocator) !void {
+/// Collect dispatch keys from an entries map for a given dispatch ID, appending to results.
+pub fn collectKeysForDispatchId(entries: *const EntriesMap, dispatch_id: u32, results: *std.ArrayListUnmanaged(DispatchKey), alloc: Allocator) !void {
     var iter = entries.iterator();
     while (iter.next()) |entry| {
-        if (std.mem.eql(u8, entry.key_ptr.word_name, word_name)) {
+        if (entry.key_ptr.dispatch_id == dispatch_id) {
             try results.append(alloc, entry.key_ptr.*);
         }
     }
 }
 
-/// Collect dispatch key-entry pairs from an entries map for a given word, appending to results.
-pub fn collectEntriesForWord(entries: *const EntriesMap, word_name: []const u8, results: *std.ArrayListUnmanaged(DispatchTable.KeyEntryPair), alloc: Allocator) !void {
+/// Collect dispatch key-entry pairs from an entries map for a given dispatch ID, appending to results.
+pub fn collectEntriesForDispatchId(entries: *const EntriesMap, dispatch_id: u32, results: *std.ArrayListUnmanaged(DispatchTable.KeyEntryPair), alloc: Allocator) !void {
     var iter = entries.iterator();
     while (iter.next()) |entry| {
-        if (std.mem.eql(u8, entry.key_ptr.word_name, word_name)) {
+        if (entry.key_ptr.dispatch_id == dispatch_id) {
             try results.append(alloc, .{ .key = entry.key_ptr.*, .entry = entry.value_ptr.* });
         }
     }
@@ -337,7 +447,13 @@ pub fn collectEntriesForWord(entries: *const EntriesMap, word_name: []const u8, 
 // Tests
 // =============================================================================
 
-fn dummyNativeFn(_: *@import("context.zig").Context) anyerror!void {}
+fn dummyNativeFn(_: *Context) anyerror!void {}
+
+fn testDescriptor(name: []const u8) !*value_mod.MutableMap {
+    const desc = try value_mod.createTypeDescriptor(std.testing.allocator, "test:", .{});
+    try desc.put(std.testing.allocator, "name", .{ .string = name });
+    return desc;
+}
 
 test "dispatchTypeName returns correct name for native types" {
     try std.testing.expectEqualStrings("fixnum", dispatchTypeName(.{ .fixnum = 42 }));
@@ -364,14 +480,19 @@ test "register and lookupBinary exact match" {
     var table = DispatchTable.init(std.testing.allocator);
     defer table.deinit();
 
+    const duration_desc = try testDescriptor("duration");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, duration_desc);
+    const any_desc = try testDescriptor("*");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, any_desc);
+
     const body = &[_]Instruction{.{ .op = .{ .push_literal = .{ .fixnum = 99 } }, .line = 0 }};
     try table.register(
-        .{ .word_name = "+", .type_a = "duration", .type_b = "duration" },
+        .{ .dispatch_id = 1, .type_a = duration_desc, .type_b = duration_desc },
         .{ .body = .{ .quotation = body } },
         false,
     );
 
-    const result = table.lookupBinary("+", "duration", "duration");
+    const result = table.lookupBinary(1, duration_desc, duration_desc, any_desc);
     try std.testing.expect(result != null);
     try std.testing.expectEqual(@as(usize, 1), result.?.body.quotation.len);
 }
@@ -380,13 +501,27 @@ test "lookupBinary returns null when no match" {
     var table = DispatchTable.init(std.testing.allocator);
     defer table.deinit();
 
-    const result = table.lookupBinary("+", "duration", "duration");
+    const duration_desc = try testDescriptor("duration");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, duration_desc);
+    const any_desc = try testDescriptor("*");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, any_desc);
+
+    const result = table.lookupBinary(1, duration_desc, duration_desc, any_desc);
     try std.testing.expect(result == null);
 }
 
 test "lookupBinary wildcard precedence" {
     var table = DispatchTable.init(std.testing.allocator);
     defer table.deinit();
+
+    const duration_desc = try testDescriptor("duration");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, duration_desc);
+    const fixnum_desc = try testDescriptor("fixnum");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, fixnum_desc);
+    const string_desc = try testDescriptor("string");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, string_desc);
+    const any_desc = try testDescriptor("*");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, any_desc);
 
     const exact_body = &[_]Instruction{.{ .op = .{ .push_literal = .{ .fixnum = 1 } }, .line = 0 }};
     const wild_b_body = &[_]Instruction{.{ .op = .{ .push_literal = .{ .fixnum = 2 } }, .line = 0 }};
@@ -395,40 +530,40 @@ test "lookupBinary wildcard precedence" {
 
     // Register in reverse precedence order to ensure lookup logic is correct
     try table.register(
-        .{ .word_name = "+", .type_a = any_sentinel, .type_b = any_sentinel },
+        .{ .dispatch_id = 1, .type_a = any_desc, .type_b = any_desc },
         .{ .body = .{ .quotation = wild_both_body } },
         false,
     );
     try table.register(
-        .{ .word_name = "+", .type_a = any_sentinel, .type_b = "fixnum" },
+        .{ .dispatch_id = 1, .type_a = any_desc, .type_b = fixnum_desc },
         .{ .body = .{ .quotation = wild_a_body } },
         false,
     );
     try table.register(
-        .{ .word_name = "+", .type_a = "duration", .type_b = any_sentinel },
+        .{ .dispatch_id = 1, .type_a = duration_desc, .type_b = any_desc },
         .{ .body = .{ .quotation = wild_b_body } },
         false,
     );
     try table.register(
-        .{ .word_name = "+", .type_a = "duration", .type_b = "duration" },
+        .{ .dispatch_id = 1, .type_a = duration_desc, .type_b = duration_desc },
         .{ .body = .{ .quotation = exact_body } },
         false,
     );
 
     // Exact match should win
-    const r1 = table.lookupBinary("+", "duration", "duration").?;
+    const r1 = table.lookupBinary(1, duration_desc, duration_desc, any_desc).?;
     try std.testing.expectEqual(@as(i64, 1), r1.body.quotation[0].op.push_literal.fixnum);
 
     // Wildcard on second: (duration, fixnum) matches (duration, *)
-    const r2 = table.lookupBinary("+", "duration", "fixnum").?;
+    const r2 = table.lookupBinary(1, duration_desc, fixnum_desc, any_desc).?;
     try std.testing.expectEqual(@as(i64, 2), r2.body.quotation[0].op.push_literal.fixnum);
 
     // Wildcard on first: (string, fixnum) matches (*, fixnum)
-    const r3 = table.lookupBinary("+", "string", "fixnum").?;
+    const r3 = table.lookupBinary(1, string_desc, fixnum_desc, any_desc).?;
     try std.testing.expectEqual(@as(i64, 3), r3.body.quotation[0].op.push_literal.fixnum);
 
     // Both wildcards: (string, string) matches (*, *)
-    const r4 = table.lookupBinary("+", "string", "string").?;
+    const r4 = table.lookupBinary(1, string_desc, string_desc, any_desc).?;
     try std.testing.expectEqual(@as(i64, 4), r4.body.quotation[0].op.push_literal.fixnum);
 }
 
@@ -436,45 +571,57 @@ test "lookupUnary exact and wildcard" {
     var table = DispatchTable.init(std.testing.allocator);
     defer table.deinit();
 
+    const duration_desc = try testDescriptor("duration");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, duration_desc);
+    const point_desc = try testDescriptor("point");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, point_desc);
+    const any_desc = try testDescriptor("*");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, any_desc);
+    const unary_desc = try testDescriptor("");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, unary_desc);
+
     const exact_body = &[_]Instruction{.{ .op = .{ .push_literal = .{ .fixnum = 10 } }, .line = 0 }};
     const wild_body = &[_]Instruction{.{ .op = .{ .push_literal = .{ .fixnum = 20 } }, .line = 0 }};
 
     try table.register(
-        .{ .word_name = "serialize", .type_a = "duration", .type_b = unary_sentinel },
+        .{ .dispatch_id = 2, .type_a = duration_desc, .type_b = unary_desc },
         .{ .body = .{ .quotation = exact_body } },
         false,
     );
     try table.register(
-        .{ .word_name = "serialize", .type_a = any_sentinel, .type_b = unary_sentinel },
+        .{ .dispatch_id = 2, .type_a = any_desc, .type_b = unary_desc },
         .{ .body = .{ .quotation = wild_body } },
         false,
     );
 
     // Exact match
-    const r1 = table.lookupUnary("serialize", "duration").?;
+    const r1 = table.lookupUnary(2, duration_desc, any_desc, unary_desc).?;
     try std.testing.expectEqual(@as(i64, 10), r1.body.quotation[0].op.push_literal.fixnum);
 
     // Wildcard fallback
-    const r2 = table.lookupUnary("serialize", "point").?;
+    const r2 = table.lookupUnary(2, point_desc, any_desc, unary_desc).?;
     try std.testing.expectEqual(@as(i64, 20), r2.body.quotation[0].op.push_literal.fixnum);
 
     // No match for different word
-    try std.testing.expect(table.lookupUnary("other-word", "duration") == null);
+    try std.testing.expect(table.lookupUnary(99, duration_desc, any_desc, unary_desc) == null);
 }
 
 test "register duplicate key errors without allow_overwrite" {
     var table = DispatchTable.init(std.testing.allocator);
     defer table.deinit();
 
+    const duration_desc = try testDescriptor("duration");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, duration_desc);
+
     const body = &[_]Instruction{.{ .op = .{ .push_literal = .{ .fixnum = 1 } }, .line = 0 }};
     try table.register(
-        .{ .word_name = "+", .type_a = "duration", .type_b = "duration" },
+        .{ .dispatch_id = 1, .type_a = duration_desc, .type_b = duration_desc },
         .{ .body = .{ .quotation = body } },
         false,
     );
 
     const result = table.register(
-        .{ .word_name = "+", .type_a = "duration", .type_b = "duration" },
+        .{ .dispatch_id = 1, .type_a = duration_desc, .type_b = duration_desc },
         .{ .body = .{ .quotation = body } },
         false,
     );
@@ -485,22 +632,27 @@ test "register duplicate key succeeds with allow_overwrite" {
     var table = DispatchTable.init(std.testing.allocator);
     defer table.deinit();
 
+    const duration_desc = try testDescriptor("duration");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, duration_desc);
+    const any_desc = try testDescriptor("*");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, any_desc);
+
     const body1 = &[_]Instruction{.{ .op = .{ .push_literal = .{ .fixnum = 1 } }, .line = 0 }};
     const body2 = &[_]Instruction{.{ .op = .{ .push_literal = .{ .fixnum = 2 } }, .line = 0 }};
 
     try table.register(
-        .{ .word_name = "+", .type_a = "duration", .type_b = "duration" },
+        .{ .dispatch_id = 1, .type_a = duration_desc, .type_b = duration_desc },
         .{ .body = .{ .quotation = body1 } },
         false,
     );
     try table.register(
-        .{ .word_name = "+", .type_a = "duration", .type_b = "duration" },
+        .{ .dispatch_id = 1, .type_a = duration_desc, .type_b = duration_desc },
         .{ .body = .{ .quotation = body2 } },
         true,
     );
 
     // Shoulda gotten the overwritten body
-    const result = table.lookupBinary("+", "duration", "duration").?;
+    const result = table.lookupBinary(1, duration_desc, duration_desc, any_desc).?;
     try std.testing.expectEqual(@as(i64, 2), result.body.quotation[0].op.push_literal.fixnum);
 }
 
@@ -508,9 +660,14 @@ test "registerNative creates retrievable entry with native_fn body" {
     var table = DispatchTable.init(std.testing.allocator);
     defer table.deinit();
 
-    try table.registerNative("+", "fixnum", "fixnum", dummyNativeFn);
+    const fixnum_desc = try testDescriptor("fixnum");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, fixnum_desc);
+    const any_desc = try testDescriptor("*");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, any_desc);
 
-    const result = table.lookupBinary("+", "fixnum", "fixnum");
+    try table.registerNative(1, fixnum_desc, fixnum_desc, dummyNativeFn);
+
+    const result = table.lookupBinary(1, fixnum_desc, fixnum_desc, any_desc);
     try std.testing.expect(result != null);
     try std.testing.expect(result.?.body == .native_fn);
     try std.testing.expectEqualStrings("native", result.?.provenance.?.generator);
@@ -520,9 +677,16 @@ test "registerNative unary entry is retrievable via lookupUnary" {
     var table = DispatchTable.init(std.testing.allocator);
     defer table.deinit();
 
-    try table.registerNative("abs", "fixnum", unary_sentinel, dummyNativeFn);
+    const fixnum_desc = try testDescriptor("fixnum");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, fixnum_desc);
+    const any_desc = try testDescriptor("*");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, any_desc);
+    const unary_desc = try testDescriptor("");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, unary_desc);
 
-    const result = table.lookupUnary("abs", "fixnum");
+    try table.registerNative(3, fixnum_desc, unary_desc, dummyNativeFn);
+
+    const result = table.lookupUnary(3, fixnum_desc, any_desc, unary_desc);
     try std.testing.expect(result != null);
     try std.testing.expect(result.?.body == .native_fn);
 }
@@ -531,8 +695,11 @@ test "registerNative duplicate returns DuplicateMethod" {
     var table = DispatchTable.init(std.testing.allocator);
     defer table.deinit();
 
-    try table.registerNative("+", "fixnum", "fixnum", dummyNativeFn);
-    const result = table.registerNative("+", "fixnum", "fixnum", dummyNativeFn);
+    const fixnum_desc = try testDescriptor("fixnum");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, fixnum_desc);
+
+    try table.registerNative(1, fixnum_desc, fixnum_desc, dummyNativeFn);
+    const result = table.registerNative(1, fixnum_desc, fixnum_desc, dummyNativeFn);
     try std.testing.expectError(error.DuplicateMethod, result);
 }
 
@@ -540,20 +707,155 @@ test "register increments generation counter" {
     var table = DispatchTable.init(std.testing.allocator);
     defer table.deinit();
 
+    const fixnum_desc = try testDescriptor("fixnum");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, fixnum_desc);
+
     try std.testing.expectEqual(@as(u32, 0), table.generation);
 
     const body = &[_]value_mod.Instruction{.{ .op = .{ .push_literal = .{ .fixnum = 1 } }, .line = 0 }};
     try table.register(
-        .{ .word_name = "+", .type_a = "fixnum", .type_b = "fixnum" },
+        .{ .dispatch_id = 1, .type_a = fixnum_desc, .type_b = fixnum_desc },
         .{ .body = .{ .quotation = body } },
         false,
     );
     try std.testing.expectEqual(@as(u32, 1), table.generation);
 
     try table.register(
-        .{ .word_name = "+", .type_a = "fixnum", .type_b = "fixnum" },
+        .{ .dispatch_id = 1, .type_a = fixnum_desc, .type_b = fixnum_desc },
         .{ .body = .{ .quotation = body } },
         true,
     );
     try std.testing.expectEqual(@as(u32, 2), table.generation);
+}
+
+test "builtinTypeName matches dispatchTypeName for static variants" {
+    // Verify all non-dynamic variants produce the same name via both functions.
+    const num_variants = comptime @typeInfo(Value).@"union".fields.len;
+    inline for (0..num_variants) |i| {
+        const tag: std.meta.Tag(Value) = @enumFromInt(i);
+        const comptime_name = builtinTypeName(tag);
+
+        // Skip dynamic variants where dispatchTypeName reads from the value.
+        if (tag == .tagged or tag == .struct_instance or tag == .resource) continue;
+
+        // Construct a zero-initialized value with this discriminant.
+        const val: Value = switch (tag) {
+            .fixnum => .{ .fixnum = 0 },
+            .float => .{ .float = 0.0 },
+            .boolean => .{ .boolean = false },
+            .string => .{ .string = "" },
+            .symbol => .{ .symbol = "" },
+            .array => .{ .array = &.{} },
+            .doc_string => .{ .doc_string = "" },
+            .unit => .{ .unit = {} },
+            // For pointer-based variants, skip runtime check (would need valid allocations).
+            // The comptime name matching is sufficient for these.
+            else => continue,
+        };
+
+        const runtime_name = dispatchTypeName(val);
+        try std.testing.expectEqualStrings(comptime_name, runtime_name);
+    }
+}
+
+test "dispatchDescriptor returns correct descriptor for builtin types" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const fixnum_desc = dispatchDescriptor(.{ .fixnum = 42 }, &ctx);
+    try std.testing.expectEqual(fixnum_desc, ctx.lookupBuiltinTypeValue("fixnum").?.descriptor.?);
+
+    const bool_desc = dispatchDescriptor(.{ .boolean = true }, &ctx);
+    try std.testing.expectEqual(bool_desc, ctx.lookupBuiltinTypeValue("boolean").?.descriptor.?);
+
+    const string_desc = dispatchDescriptor(.{ .string = "hello" }, &ctx);
+    try std.testing.expectEqual(string_desc, ctx.lookupBuiltinTypeValue("string").?.descriptor.?);
+
+    const symbol_desc = dispatchDescriptor(.{ .symbol = "foo" }, &ctx);
+    try std.testing.expectEqual(symbol_desc, ctx.lookupBuiltinTypeValue("symbol").?.descriptor.?);
+
+    const unit_desc = dispatchDescriptor(.{ .unit = {} }, &ctx);
+    try std.testing.expectEqual(unit_desc, ctx.lookupBuiltinTypeValue("unit").?.descriptor.?);
+}
+
+test "dispatchDescriptor returns VirtualType descriptor for tagged values" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const desc = try testDescriptor("duration");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, desc);
+    var tv = value_mod.TypeValue{ .name = "duration", .descriptor = @ptrCast(desc) };
+    const vt = value_mod.VirtualType{ .name = "duration", .inner_type = "fixnum", .type_val = &tv };
+    const inner = Value{ .fixnum = 42 };
+    const tagged = Value{ .tagged = .{ .tag = &vt, .inner = &inner } };
+
+    const result = dispatchDescriptor(tagged, &ctx);
+    try std.testing.expectEqual(desc, result);
+}
+
+test "dispatchDescriptor falls back to builtin for tagged without type_val" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const vt = value_mod.VirtualType{ .name = "legacy", .inner_type = "fixnum" };
+    const inner = Value{ .fixnum = 42 };
+    const tagged = Value{ .tagged = .{ .tag = &vt, .inner = &inner } };
+
+    const result = dispatchDescriptor(tagged, &ctx);
+    try std.testing.expectEqual(result, ctx.lookupBuiltinTypeValue("tagged").?.descriptor.?);
+}
+
+test "dispatchDescriptor returns StructType descriptor for struct instances" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const desc = try testDescriptor("point");
+    defer value_mod.destroyTypeDescriptor(std.testing.allocator, desc);
+    var tv = value_mod.TypeValue{ .name = "point", .descriptor = @ptrCast(desc) };
+    const st = value_mod.StructType{ .name = "point", .fields = &.{ "x", "y" }, .type_val = &tv };
+    var si = value_mod.StructInstance{ .struct_type = &st, .fields = &.{} };
+
+    const result = dispatchDescriptor(.{ .struct_instance = &si }, &ctx);
+    try std.testing.expectEqual(desc, result);
+}
+
+test "dispatchDescriptor creates resource descriptor" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var r = value_mod.Resource{ .type_name = "sqlite-db" };
+    const result = dispatchDescriptor(.{ .resource = &r }, &ctx);
+    try std.testing.expectEqualStrings("sqlite-db", ctx.lookupResourceTypeValue("sqlite-db").?.name);
+
+    // Second call returns the same pointer (cached).
+    const result2 = dispatchDescriptor(.{ .resource = &r }, &ctx);
+    try std.testing.expectEqual(result, result2);
+}
+
+test "dispatchDescriptor matches builtin type descriptors" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const num_variants = comptime @typeInfo(Value).@"union".fields.len;
+    inline for (0..num_variants) |i| {
+        const tag: std.meta.Tag(Value) = @enumFromInt(i);
+
+        if (tag == .tagged or tag == .struct_instance or tag == .resource) continue;
+
+        const val: Value = switch (tag) {
+            .fixnum => .{ .fixnum = 0 },
+            .float => .{ .float = 0.0 },
+            .boolean => .{ .boolean = false },
+            .string => .{ .string = "" },
+            .symbol => .{ .symbol = "" },
+            .array => .{ .array = &.{} },
+            .doc_string => .{ .doc_string = "" },
+            .unit => .{ .unit = {} },
+            else => continue,
+        };
+
+        const desc = dispatchDescriptor(val, &ctx);
+        const name = dispatchTypeName(val);
+        try std.testing.expectEqual(desc, ctx.lookupBuiltinTypeValue(name).?.descriptor.?);
+    }
 }

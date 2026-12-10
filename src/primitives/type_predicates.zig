@@ -1,65 +1,34 @@
+const std = @import("std");
+
 const Context = @import("../context.zig").Context;
+
 const value_mod = @import("../value.zig");
 const dispatch = @import("../dispatch.zig");
 const helpers = @import("helpers.zig");
-const Primitive = @import("types.zig").Primitive;
+
+const types_mod = @import("types.zig");
+const Primitive = types_mod.Primitive;
+const RegistryEntry = types_mod.RegistryEntry;
 
 pub const primitives = [_]Primitive{
     .{ .name = "type-of", .stack_effect = "val -- type", .doc = "Return the type of a value as a first-class type value.", .func = nativeTypeOf },
     .{ .name = "instance-of?", .stack_effect = "val type -- ?", .doc = "Check whether a value is an instance of the given type. For enum variants, also matches the parent enum type.", .func = nativeInstanceOf },
 };
 
+pub const registry_entries = [_]RegistryEntry{
+    .{ .name = "borrowed?", .func = nativeBorrowed, .stack_effect = "val -- ?" },
+};
+
 /// type-of ( val -- type ) - Return the type of a value as a first-class type value.
 ///
-/// For tagged values (virtual types), returns the TypeValue stored on the VirtualType.
-/// For struct instances, returns the TypeValue stored on the StructType.
-/// For resources, lazily creates and caches a TypeValue by the resource's type name.
-/// For all other types, looks up the TypeValue by dispatch type name, walking the
-/// parent context chain to find built-in type registrations from the prelude.
+/// Delegates to `dispatchTypeValue` which handles all value variants:
+/// tagged (VirtualType.type_val), struct instances (StructType.type_val),
+/// resources (lazy TypeValue creation), and builtins (discriminant-indexed
+/// array lookup).
 fn nativeTypeOf(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
-
-    // Tagged values: follow VirtualType.type_val
-    if (val == .tagged) {
-        if (val.tagged.tag.type_val) |tv| {
-            try ctx.stack.push(.{ .type_val = tv });
-            return;
-        }
-    }
-
-    // Struct instances: follow StructType.type_val
-    if (val == .struct_instance) {
-        if (val.struct_instance.struct_type.type_val) |tv| {
-            try ctx.stack.push(.{ .type_val = tv });
-            return;
-        }
-    }
-
-    // Resources: lazily create and cache TypeValue by resource type name
-    if (val == .resource) {
-        const type_name = val.resource.type_name;
-        if (ctx.lookupResourceTypeValue(type_name)) |tv| {
-            try ctx.stack.push(.{ .type_val = tv });
-            return;
-        }
-        const alloc = ctx.quotationAllocator();
-        const tv = try alloc.create(value_mod.TypeValue);
-        tv.* = .{ .name = type_name, .descriptor = null };
-        try ctx.registerResourceTypeValue(type_name, tv);
-        try ctx.stack.push(.{ .type_val = tv });
-        return;
-    }
-
-    // Built-in types: lookup by dispatch type name, walking parent context chain
-    const type_name = dispatch.dispatchTypeName(val);
-    if (ctx.lookupBuiltinTypeValue(type_name)) |tv| {
-        try ctx.stack.push(.{ .type_val = tv });
-        return;
-    }
-
-    // Fallback: during early bootstrap before define-builtin-type runs,
-    // return a symbol as before.
-    try ctx.stack.push(.{ .symbol = type_name });
+    const tv = dispatch.dispatchTypeValue(val, ctx);
+    try ctx.stack.push(.{ .type_val = tv });
 }
 
 /// instance-of? ( val type -- ? ) - Check whether a value is an instance of the given type.
@@ -71,26 +40,14 @@ fn nativeInstanceOf(ctx: *Context) anyerror!void {
     const tv = try helpers.popAs(.type_val, ctx);
     const val = try ctx.stack.pop();
 
-    const val_tv: ?*const value_mod.TypeValue = blk: {
-        if (val == .tagged) {
-            break :blk val.tagged.tag.type_val;
-        }
-        if (val == .struct_instance) {
-            break :blk val.struct_instance.struct_type.type_val;
-        }
-        if (val == .resource) {
-            break :blk ctx.lookupResourceTypeValue(val.resource.type_name);
-        }
-        break :blk ctx.lookupBuiltinTypeValue(dispatch.dispatchTypeName(val));
-    };
+    const val_tv: *const value_mod.TypeValue = dispatch.dispatchTypeValue(val, ctx);
 
-    if (val_tv) |vt| {
-        if (vt == tv) {
-            try ctx.stack.push(.{ .boolean = true });
-            return;
-        }
+    if (val_tv == tv) {
+        try ctx.stack.push(.{ .boolean = true });
+        return;
     }
 
+    // For tagged values, also check parent (enum) and base (parameterized) types.
     if (val == .tagged) {
         if (val.tagged.tag.parent_type) |pt| {
             if (pt == tv) {
@@ -107,4 +64,55 @@ fn nativeInstanceOf(ctx: *Context) anyerror!void {
     }
 
     try ctx.stack.push(.{ .boolean = false });
+}
+
+fn nativeBorrowed(ctx: *Context) anyerror!void {
+    const val = try ctx.stack.pop();
+    try ctx.stack.push(.{ .boolean = valueIsBorrowed(val) });
+}
+
+fn valueIsBorrowed(val: value_mod.Value) bool {
+    return switch (val) {
+        .byte_array => |ba| ba.isBorrowed(),
+        .tagged => |tagged| blk: {
+            if (!std.mem.startsWith(u8, tagged.tag.name, "packed-")) break :blk false;
+            break :blk switch (tagged.inner.*) {
+                .byte_array => |ba| ba.isBorrowed(),
+                else => false,
+            };
+        },
+        else => false,
+    };
+}
+
+test "borrowed? reports byte-array and packed backing ownership" {
+    var owned_bytes = [_]u8{ 1, 2, 3, 4 };
+    var borrowed_bytes = [_]u8{ 5, 6, 7, 8 };
+    var owned_ba = value_mod.ByteArray{
+        .items = owned_bytes[0..],
+        .owned_items = .{
+            .items = owned_bytes[0..],
+            .capacity = owned_bytes.len,
+        },
+        .storage = .owned,
+    };
+    var borrowed_ba = value_mod.ByteArray{
+        .items = borrowed_bytes[0..],
+        .storage = .{
+            .borrowed = borrowed_bytes[0..],
+        },
+    };
+
+    const packed_type = value_mod.VirtualType{
+        .name = "packed-u8",
+        .inner_type = "byte-array",
+    };
+    const owned_inner = value_mod.Value{ .byte_array = &owned_ba };
+    const borrowed_inner = value_mod.Value{ .byte_array = &borrowed_ba };
+
+    try std.testing.expect(!valueIsBorrowed(.{ .byte_array = &owned_ba }));
+    try std.testing.expect(valueIsBorrowed(.{ .byte_array = &borrowed_ba }));
+    try std.testing.expect(!valueIsBorrowed(.{ .tagged = .{ .tag = &packed_type, .inner = &owned_inner } }));
+    try std.testing.expect(valueIsBorrowed(.{ .tagged = .{ .tag = &packed_type, .inner = &borrowed_inner } }));
+    try std.testing.expect(!valueIsBorrowed(.{ .fixnum = 42 }));
 }

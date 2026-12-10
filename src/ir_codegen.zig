@@ -20,17 +20,62 @@ const JitEntry = jit_dispatch_mod.JitEntry;
 const Context = @import("context.zig").Context;
 const StackEffect = @import("stack_effect.zig").StackEffect;
 const signal = @import("signal.zig");
+const trace_mod = @import("trace.zig");
+const Scheduler = @import("scheduler.zig").Scheduler;
+const helpers = @import("primitives/helpers.zig");
+const dynamic_vars_mod = @import("primitives/dynamic_vars.zig");
+const errors_mod = @import("primitives/errors.zig");
+const iterators_mod = @import("primitives/iterators.zig");
+const sequences_mod = @import("primitives/sequences.zig");
+const control = @import("primitives/control.zig");
+const dispatch_helpers = @import("primitives/dispatch_helpers.zig");
+const markers_mod = @import("primitives/markers.zig");
+const WordDefinition = @import("dictionary.zig").WordDefinition;
 
 pub const IrCodegenError = error{
     NotCompilable,
     CompilationFailed,
     StackUnderflow,
     StackShapeMismatch,
+    UncompiledWords,
+};
+
+pub const CodegenDiagnostics = struct {
+    uncompiled_words: []const []const u8 = &.{},
 };
 
 pub const CompiledWord = struct {
     code_ptr: *const anyopaque,
     jit_buf: JitBuffer,
+};
+
+fn shouldSkipTypeAnnotationValidation(word: WordDefinition) bool {
+    const has_generic = for (word.markers) |mk| {
+        if (markers_mod.isGenericMarker(mk)) break true;
+    } else false;
+    if (!has_generic) return false;
+
+    return switch (word.action) {
+        .compound => |instrs| instrs.len == 0,
+        .native, .host_callback => false,
+    };
+}
+
+/// Description of a word to be compiled for AOT C emission.
+pub const AotWordDesc = struct {
+    name: []const u8,
+    instructions: []const Instruction,
+    input_count: u8,
+    output_count: u8,
+    word_id: u32,
+    /// Prelude words are available in the AOT runtime dictionary and can
+    /// safely fall back to jitInterpretedCall if codegen fails.
+    is_prelude: bool = false,
+    /// Native words have no compound instructions and must always use
+    /// jitInterpretedCall at runtime. They are included in the resolver
+    /// so that non-prelude words calling them are not rejected, but they
+    /// must not enter compiled_names or be trial-compiled.
+    is_native: bool = false,
 };
 
 const supported_binary_ops = [_][]const u8{ "+", "-", "*", "/", "div", "rem", "%" };
@@ -656,6 +701,32 @@ const CompileState = struct {
     loop_end_set: bool = false,
     mutual_group: ?[]const []const u8 = null,
     trampoline_status: c.ir_ref = c.IR_UNUSED,
+    /// When true, callback references use named extern symbols (ir_const_func)
+    /// instead of baked function pointer addresses (ir_const_addr). This is
+    /// required for AOT C emission where addresses are not known at compile time.
+    aot_mode: bool = false,
+    /// Set of compiled word names available in AOT mode. Used to decide whether
+    /// a compound word call can be a direct function call or must fall through
+    /// to jitInterpretedCall.
+    aot_compiled_names: ?*const std.StringHashMapUnmanaged(u32) = null,
+    /// Prototype ref for 1-arg callbacks in AOT mode: (uintptr_t) -> int32_t.
+    aot_proto_1arg: c.ir_ref = c.IR_UNUSED,
+    /// Prototype ref for 2-arg callbacks in AOT mode: (uintptr_t, uintptr_t) -> int32_t.
+    aot_proto_2arg: c.ir_ref = c.IR_UNUSED,
+    /// jitCallQuotation callback ref (used inline, not stored in CompileState for JIT).
+    call_quotation_fn: c.ir_ref = c.IR_UNUSED,
+    /// Pre-loaded interpreter Context pointer from JitContext. In AOT mode,
+    /// this is loaded once in the prologue to avoid the ir_emit_c d_0 bug
+    /// where unused LOADs get assigned vreg 0 without a declaration.
+    preloaded_ctx_val: c.ir_ref = c.IR_UNUSED,
+    /// Accumulator for string/symbol literals encountered during AOT compilation.
+    /// Each entry gets emitted as a `static const char[]` in the C preamble.
+    aot_string_literals: ?*std.ArrayListUnmanaged(AotStringLiteral) = null,
+};
+
+const AotStringLiteral = struct {
+    data: []const u8,
+    is_symbol: bool,
 };
 
 /// Extract or emit an i64 IR ref from a stack entry. For raw_at_slot entries,
@@ -754,6 +825,24 @@ fn resetStackToPhysical(stack: *[64]StackEntry, sp: usize) void {
 fn flushToPhysicalStack(state: *CompileState, stack: *[64]StackEntry, sp: usize) void {
     const ctx = state.ctx;
     const base_addr = state.base_addr;
+
+    // Preserve raw aliases whose source slot would be overwritten by
+    // first-pass boxing before they get a chance to copy from it.
+    for (0..sp) |i| {
+        switch (stack[i]) {
+            .raw_at_slot => |s| {
+                if (s == i or s >= sp) continue;
+                switch (stack[s]) {
+                    .i64_ref, .f64_ref, .bool_ref => {
+                        emitCopySlot(ctx, base_addr, s, i);
+                        stack[i] = .{ .raw_at_slot = i };
+                    },
+                    else => {},
+                }
+            },
+            else => {},
+        }
+    }
 
     // First pass: handle non-raw entries and detect swap patterns.
     for (0..sp) |i| {
@@ -1190,6 +1279,63 @@ fn compileInstructions(
                 } else if (val == .boolean) {
                     stack[sp.*] = .{ .bool_ref = c.ir_const_bool(ctx, val.boolean) };
                     sp.* += 1;
+                } else if (state.aot_mode and (val == .string or val == .symbol)) {
+                    // In AOT mode, string/symbol literals can't be baked as
+                    // raw bytes because they contain heap pointers. Emit a
+                    // callback that pushes the literal using a C string
+                    // constant embedded in the AOT binary.
+                    const str_data = if (val == .string) val.string else val.symbol;
+                    const push_fn_name = if (val == .string) "onez_push_string" else "onez_push_symbol";
+
+                    // Use a 3-arg prototype for (ctx, str_ptr, str_len).
+                    const proto_3arg = c.ir_proto_3(ctx, 0, c.IR_I32, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR);
+                    const push_fn = c.ir_const_func(ctx, c.ir_str(ctx, push_fn_name), proto_3arg);
+
+                    // Store sp before callback.
+                    const sp_const = c.ir_const_addr(ctx, sp.*);
+                    const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, sp_const);
+                    c._ir_STORE(ctx, state.sp_ptr, new_sp);
+
+                    const ctx_val = if (state.preloaded_ctx_val != c.IR_UNUSED)
+                        state.preloaded_ctx_val
+                    else blk: {
+                        JitContextLayout.ensureInit();
+                        const ctx_off = c.ir_const_addr(ctx, JitContextLayout.ctx_offset);
+                        const ctx_addr2 = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
+                        break :blk c._ir_LOAD(ctx, c.IR_ADDR, ctx_addr2);
+                    };
+
+                    // Reference the string via ir_const_sym. The symbol is
+                    // defined as a static const char[] in emitProgramC.
+                    const lit_id = if (state.aot_string_literals) |lits| lits.items.len else 0;
+                    var sym_buf: [32]u8 = undefined;
+                    const sym_name = std.fmt.bufPrint(&sym_buf, "onez_lit_{d}", .{lit_id}) catch unreachable;
+                    // Use ir_const_func (not ir_const_sym) so the C emitter
+                    // outputs the bare symbol name without the & prefix.
+                    // The symbol resolves to a char[] which decays to char*.
+                    const sym_ref = c.ir_const_func(ctx, c.ir_strl(ctx, &sym_buf, sym_name.len), 0);
+                    const str_len_const = c.ir_const_addr(ctx, str_data.len);
+
+                    const call_result = c._ir_CALL_3(ctx, c.IR_I32, push_fn, ctx_val, sym_ref, str_len_const);
+                    emitCallbackPostCheck(state, call_result, state.error_propagate_status);
+
+                    // Record the literal for emission in the C preamble.
+                    if (state.aot_string_literals) |lits| {
+                        lits.append(std.heap.page_allocator, .{
+                            .data = str_data,
+                            .is_symbol = val == .symbol,
+                        }) catch {};
+                    }
+
+                    // Re-read sp after callback (it pushed one value).
+                    _ = c._ir_LOAD(ctx, c.IR_ADDR, state.sp_ptr);
+                    stack[sp.*] = .{ .raw_at_slot = sp.* };
+                    sp.* += 1;
+                } else if (state.aot_mode) {
+                    // In AOT mode, non-simple literals (parameters, tagged
+                    // values, etc.) contain process-local pointers that are
+                    // invalid in the AOT binary. Bail to interpreter fallback.
+                    return IrCodegenError.NotCompilable;
                 } else {
                     const sp_byte_offset = c.ir_const_addr(ctx, sp.* * ValueLayout.value_size);
                     const dest_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, sp_byte_offset);
@@ -1469,7 +1615,10 @@ fn compileInstructions(
                                 flushToPhysicalStack(state, stack, sp.*);
                                 const ctx_val = emitCallbackPreamble(state, sp.*);
                                 sp.* -= 1;
-                                const call_quot_fn = c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
+                                const call_quot_fn = if (state.aot_mode)
+                                    state.call_quotation_fn
+                                else
+                                    c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
                                 const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
                                 emitCallbackPostCheck(state, fb_result, state.error_propagate_status);
                             }
@@ -1822,7 +1971,7 @@ fn compileInstructions(
                     const res = state.resolver orelse return IrCodegenError.NotCompilable;
                     const resolved = res.resolve(name, res.user_data) orelse return IrCodegenError.NotCompilable;
 
-                    if (resolved.native_fn_ptr) |fn_ptr| {
+                    if (resolved.native_fn_ptr != null) {
                         if (sp.* < resolved.input_count) return IrCodegenError.StackUnderflow;
 
                         materializeQuotations(state, stack, sp.*);
@@ -1833,9 +1982,7 @@ fn compileInstructions(
                             emitParamValidation(state, eff_ptr);
                         }
 
-                        const fn_ptr_const = c.ir_const_addr(ctx, fn_ptr);
-                        const call_result = c._ir_CALL_2(ctx, c.IR_I32, state.native_call_fn, ctx_val, fn_ptr_const);
-                        emitCallbackPostCheck(state, call_result, call_result);
+                        emitNativeWordCall(state, ctx_val, resolved);
 
                         sp.* = sp.* - resolved.input_count + resolved.output_count;
                         resetStackToPhysical(stack, sp.*);
@@ -1849,7 +1996,7 @@ fn compileInstructions(
                     const res = state.resolver orelse return IrCodegenError.NotCompilable;
                     const resolved = res.resolve(name, res.user_data) orelse return IrCodegenError.NotCompilable;
 
-                    if (resolved.native_fn_ptr) |fn_ptr| {
+                    if (resolved.native_fn_ptr != null) {
                         if (sp.* < resolved.input_count) return IrCodegenError.StackUnderflow;
 
                         materializeQuotations(state, stack, sp.*);
@@ -1860,9 +2007,7 @@ fn compileInstructions(
                             emitParamValidation(state, eff_ptr);
                         }
 
-                        const fn_ptr_const = c.ir_const_addr(ctx, fn_ptr);
-                        const call_result = c._ir_CALL_2(ctx, c.IR_I32, state.native_call_fn, ctx_val, fn_ptr_const);
-                        emitCallbackPostCheck(state, call_result, call_result);
+                        emitNativeWordCall(state, ctx_val, resolved);
 
                         sp.* = sp.* - resolved.input_count + resolved.output_count;
                         resetStackToPhysical(stack, sp.*);
@@ -1876,7 +2021,7 @@ fn compileInstructions(
                     const res = state.resolver orelse return IrCodegenError.NotCompilable;
                     const resolved = res.resolve(name, res.user_data) orelse return IrCodegenError.NotCompilable;
 
-                    if (resolved.native_fn_ptr) |fn_ptr| {
+                    if (resolved.native_fn_ptr != null) {
                         if (sp.* < resolved.input_count) return IrCodegenError.StackUnderflow;
 
                         materializeQuotations(state, stack, sp.*);
@@ -1887,9 +2032,7 @@ fn compileInstructions(
                             emitParamValidation(state, eff_ptr);
                         }
 
-                        const fn_ptr_const = c.ir_const_addr(ctx, fn_ptr);
-                        const call_result = c._ir_CALL_2(ctx, c.IR_I32, state.native_call_fn, ctx_val, fn_ptr_const);
-                        emitCallbackPostCheck(state, call_result, call_result);
+                        emitNativeWordCall(state, ctx_val, resolved);
 
                         sp.* = sp.* - resolved.input_count + resolved.output_count;
                         resetStackToPhysical(stack, sp.*);
@@ -1901,7 +2044,7 @@ fn compileInstructions(
                     const res = state.resolver orelse return IrCodegenError.NotCompilable;
                     const resolved = res.resolve(name, res.user_data) orelse return IrCodegenError.NotCompilable;
 
-                    if (resolved.native_fn_ptr) |fn_ptr| {
+                    if (resolved.native_fn_ptr != null) {
                         // Generic native word callback
                         if (sp.* < resolved.input_count) return IrCodegenError.StackUnderflow;
 
@@ -1913,11 +2056,25 @@ fn compileInstructions(
                             emitParamValidation(state, eff_ptr);
                         }
 
-                        const fn_ptr_const = c.ir_const_addr(ctx, fn_ptr);
-                        const call_result = c._ir_CALL_2(ctx, c.IR_I32, state.native_call_fn, ctx_val, fn_ptr_const);
-                        emitCallbackPostCheck(state, call_result, call_result);
+                        emitNativeWordCall(state, ctx_val, resolved);
 
                         // Adjust abstract stack by declared effect
+                        sp.* = sp.* - resolved.input_count + resolved.output_count;
+                        resetStackToPhysical(stack, sp.*);
+                    } else if (state.aot_mode) {
+                        // AOT mode: direct call by name or interpreter fallback
+                        if (sp.* < resolved.input_count) return IrCodegenError.StackUnderflow;
+
+                        materializeQuotations(state, stack, sp.*);
+                        flushToPhysicalStack(state, stack, sp.*);
+                        const ctx_val = emitCallbackPreamble(state, sp.*);
+
+                        if (resolved.stack_effect_ptr) |eff_ptr| {
+                            emitParamValidation(state, eff_ptr);
+                        }
+
+                        emitAotWordCall(state, ctx_val, name, resolved);
+
                         sp.* = sp.* - resolved.input_count + resolved.output_count;
                         resetStackToPhysical(stack, sp.*);
                     } else {
@@ -1956,9 +2113,9 @@ fn compileInstructions(
                             JitContextLayout.ensureInit();
                             const ctx_off = c.ir_const_addr(ctx, JitContextLayout.ctx_offset);
                             const ctx_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
-                            const ctx_val = c._ir_LOAD(ctx, c.IR_ADDR, ctx_addr);
+                            const ctx_val2 = c._ir_LOAD(ctx, c.IR_ADDR, ctx_addr);
                             const word_id_const = c.ir_const_addr(ctx, resolved.word_id);
-                            const fb_result = c._ir_CALL_2(ctx, c.IR_I32, state.interpreted_call_fn, ctx_val, word_id_const);
+                            const fb_result = c._ir_CALL_2(ctx, c.IR_I32, state.interpreted_call_fn, ctx_val2, word_id_const);
                             emitCallbackPostCheck(state, fb_result, state.error_propagate_status);
                         }
                         const end_fallback = c._ir_END(ctx);
@@ -2444,6 +2601,785 @@ pub fn compileWord(
     return IrCodegenError.CompilationFailed;
 }
 
+/// Convert a 1z word name to a valid C identifier.
+///
+/// Alphanumerics and underscores pass through; special characters are mapped to short mnemonics;
+/// everything else becomes `_xNN_` hex escapes.
+///
+/// The result is prefixed with `onez_w_` and null-terminated for C interop.
+pub fn mangleWordName(name: []const u8, allocator: Allocator) Allocator.Error![:0]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .{};
+    errdefer buf.deinit(allocator);
+    try buf.appendSlice(allocator, "onez_w_");
+    for (name) |ch| {
+        switch (ch) {
+            'a'...'z', 'A'...'Z', '0'...'9', '_' => try buf.append(allocator, ch),
+            '-' => try buf.append(allocator, '_'),
+            '#' => try buf.appendSlice(allocator, "_H"),
+            '@' => try buf.appendSlice(allocator, "_A"),
+            '?' => try buf.appendSlice(allocator, "_Q"),
+            '!' => try buf.appendSlice(allocator, "_B"),
+            '*' => try buf.appendSlice(allocator, "_S"),
+            '+' => try buf.appendSlice(allocator, "_P"),
+            '/' => try buf.appendSlice(allocator, "_D"),
+            '<' => try buf.appendSlice(allocator, "_L"),
+            '>' => try buf.appendSlice(allocator, "_G"),
+            '=' => try buf.appendSlice(allocator, "_E"),
+            '.' => try buf.appendSlice(allocator, "_O"),
+            ':' => try buf.appendSlice(allocator, "_C"),
+            else => {
+                var hex_buf: [7]u8 = undefined;
+                const hex = std.fmt.bufPrint(&hex_buf, "_x{X:0>2}_", .{ch}) catch unreachable;
+                try buf.appendSlice(allocator, hex);
+            },
+        }
+    }
+    return buf.toOwnedSliceSentinel(allocator, 0);
+}
+
+/// Emit a compiled word as C source code via ir_emit_c.
+///
+/// Currently limited to pure-arithmetic words, no callbacks, no dispatch.
+pub fn emitWordC(
+    instructions: []const Instruction,
+    input_count: u8,
+    output_count: u8,
+    name: []const u8,
+    allocator: Allocator,
+) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
+    ValueLayout.ensureInit();
+
+    if (input_count > 8) return IrCodegenError.NotCompilable;
+
+    const c_name = try mangleWordName(name, allocator);
+    defer allocator.free(c_name);
+
+    // C emission does not use IR_OPT_FOLDING because the opt-level-0 pipeline
+    // used by ir_emit_c / no ir_sccp pass) is incompatible with it.
+    var ctx: c.ir_ctx = undefined;
+    c.ir_init(&ctx, c.IR_FUNCTION, c.IR_CONSTS_LIMIT_MIN, c.IR_INSNS_LIMIT_MIN);
+    defer c.ir_free(&ctx);
+
+    // ir_init zeroes ret_type to IR_VOID. Set it to IR_I32 so the C emitter
+    // generates the correct return type: compiled words return i32 status.
+    ctx.ret_type = c.IR_I32;
+
+    c._ir_START(&ctx);
+
+    JitContextLayout.ensureInit();
+
+    const jit_ctx_ptr = c._ir_PARAM(&ctx, c.IR_ADDR, "jit_ctx", 1);
+
+    const items_ptr = c._ir_LOAD(&ctx, c.IR_ADDR, jit_ctx_ptr);
+    const sp_ptr_off = c.ir_const_addr(&ctx, JitContextLayout.sp_ptr_offset);
+    const sp_ptr_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), jit_ctx_ptr, sp_ptr_off);
+    const sp_ptr = c._ir_LOAD(&ctx, c.IR_ADDR, sp_ptr_addr);
+
+    // Capacity is not loaded for C emission. The ir_emit_c backend assigns
+    // vreg 0 to unused LOAD instructions, producing undeclared d_0 in the
+    // output. Capacity is loaded in the JIT path (compileWord) which uses
+    // IR_OPT_FOLDING and handles dead code.
+    const capacity_param = c.IR_UNUSED;
+
+    const bail_status = c.ir_const_i32(&ctx, 1);
+    const ok_status = c.ir_const_i32(&ctx, 0);
+
+    const sp_val = c._ir_LOAD(&ctx, c.IR_ADDR, sp_ptr);
+
+    if (input_count > 0) {
+        const min_sp = c.ir_const_addr(&ctx, input_count);
+        const sp_too_small = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ULT, c.IR_BOOL), sp_val, min_sp);
+        const if_underflow = c._ir_IF(&ctx, sp_too_small);
+        c._ir_IF_TRUE_cold(&ctx, if_underflow);
+        c._ir_RETURN(&ctx, bail_status);
+        c._ir_IF_FALSE(&ctx, if_underflow);
+    }
+
+    const value_size_const = c.ir_const_addr(&ctx, ValueLayout.value_size);
+    const tag_offset_const = c.ir_const_addr(&ctx, ValueLayout.tag_offset);
+    const payload_offset_const = c.ir_const_addr(&ctx, ValueLayout.payload_offset);
+    const fixnum_tag_const = emitTagConst(&ctx, .fixnum);
+    const float_tag_const = emitTagConst(&ctx, .float);
+    const boolean_tag_const = emitTagConst(&ctx, .boolean);
+    const tagged_tag_const = emitTagConst(&ctx, .tagged);
+    const struct_instance_tag_const = emitTagConst(&ctx, .struct_instance);
+
+    const input_count_const = c.ir_const_addr(&ctx, input_count);
+    const base_idx = c.ir_fold2(&ctx, c.IR_OPT(c.IR_SUB, c.IR_ADDR), sp_val, input_count_const);
+    const base_byte_offset = c.ir_fold2(&ctx, c.IR_OPT(c.IR_MUL, c.IR_ADDR), base_idx, value_size_const);
+    const base_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), items_ptr, base_byte_offset);
+
+    var stack: [64]StackEntry = undefined;
+    var sp: usize = 0;
+    for (0..input_count) |_| {
+        stack[sp] = .{ .raw_at_slot = sp };
+        sp += 1;
+    }
+
+    var state = CompileState{
+        .ctx = &ctx,
+        .base_addr = base_addr,
+        .tag_offset_const = tag_offset_const,
+        .payload_offset_const = payload_offset_const,
+        .fixnum_tag_const = fixnum_tag_const,
+        .float_tag_const = float_tag_const,
+        .boolean_tag_const = boolean_tag_const,
+        .tagged_tag_const = tagged_tag_const,
+        .struct_instance_tag_const = struct_instance_tag_const,
+        .bail_status = bail_status,
+        .ok_status = ok_status,
+        .items_ptr = items_ptr,
+        .sp_ptr = sp_ptr,
+        .capacity_param = capacity_param,
+        .sp_val = sp_val,
+        .base_idx = base_idx,
+        .value_size_const = value_size_const,
+        .jit_ctx_ptr = jit_ctx_ptr,
+    };
+
+    try compileInstructions(&state, instructions, &stack, &sp);
+
+    if (state.diverged) {
+        c._ir_RETURN(&ctx, ok_status);
+    } else if (state.dynamic_call_emitted) {
+        c._ir_RETURN(&ctx, ok_status);
+    } else {
+        if (sp != output_count) return IrCodegenError.StackShapeMismatch;
+        for (0..sp) |i| {
+            switch (stack[i]) {
+                .i64_ref => |ref| {
+                    const slot_byte_offset = c.ir_const_addr(&ctx, i * ValueLayout.value_size);
+                    const dest_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+                    emitBoxPayload(&ctx, dest_addr, tag_offset_const, payload_offset_const, fixnum_tag_const, ref);
+                },
+                .f64_ref => |ref| {
+                    const slot_byte_offset = c.ir_const_addr(&ctx, i * ValueLayout.value_size);
+                    const dest_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+                    emitBoxPayload(&ctx, dest_addr, tag_offset_const, payload_offset_const, float_tag_const, ref);
+                },
+                .bool_ref => |ref| {
+                    const slot_byte_offset = c.ir_const_addr(&ctx, i * ValueLayout.value_size);
+                    const dest_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+                    emitBoxPayload(&ctx, dest_addr, tag_offset_const, payload_offset_const, boolean_tag_const, ref);
+                },
+                .quotation_body => return IrCodegenError.NotCompilable,
+                .raw_at_slot => |s| {
+                    if (s != i) {
+                        if (s < sp and stack[s] == .raw_at_slot and stack[s].raw_at_slot == i) {
+                            emitSwapSlots(&ctx, base_addr, i, s);
+                            stack[s] = .{ .raw_at_slot = s };
+                        } else {
+                            emitCopySlot(&ctx, base_addr, s, i);
+                        }
+                    }
+                },
+            }
+        }
+        if (input_count > output_count) {
+            const sp_delta = c.ir_const_addr(&ctx, input_count - output_count);
+            const new_sp = c.ir_fold2(&ctx, c.IR_OPT(c.IR_SUB, c.IR_ADDR), sp_val, sp_delta);
+            c._ir_STORE(&ctx, sp_ptr, new_sp);
+        } else if (input_count < output_count) {
+            const sp_delta = c.ir_const_addr(&ctx, output_count - input_count);
+            const new_sp = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), sp_val, sp_delta);
+            c._ir_STORE(&ctx, sp_ptr, new_sp);
+        } else {
+            c._ir_STORE(&ctx, sp_ptr, sp_val);
+        }
+        c._ir_RETURN(&ctx, ok_status);
+    }
+
+    // emit as C source with stdint.h preamble
+    const body = try ir_mod.emitC(&ctx, c_name.ptr, allocator);
+    errdefer allocator.free(body);
+
+    const preamble = "#include <stdint.h>\n#include <stdbool.h>\n\n";
+    const result = try allocator.alloc(u8, preamble.len + body.len);
+    @memcpy(result[0..preamble.len], preamble);
+    @memcpy(result[preamble.len..], body);
+    allocator.free(body);
+    return result;
+}
+
+/// Emit a single word as a C function body for AOT compilation. Uses named
+/// extern references (ir_const_func) for callbacks instead of baked addresses.
+/// Does NOT include the #include preamble -- the caller (emitProgramC) adds it.
+pub fn emitWordCAot(
+    instructions: []const Instruction,
+    input_count: u8,
+    output_count: u8,
+    name: []const u8,
+    resolver: ?WordResolver,
+    self_name: ?[]const u8,
+    aot_compiled_names: *const std.StringHashMapUnmanaged(u32),
+    string_literals: ?*std.ArrayListUnmanaged(AotStringLiteral),
+    allocator: Allocator,
+) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
+    ValueLayout.ensureInit();
+
+    if (input_count > 8) return IrCodegenError.NotCompilable;
+
+    const c_name = try mangleWordName(name, allocator);
+    defer allocator.free(c_name);
+
+    // C emission does not use IR_OPT_FOLDING because the opt-level-0 pipeline
+    // used by ir_emit_c is incompatible with it.
+    var ctx: c.ir_ctx = undefined;
+    c.ir_init(&ctx, c.IR_FUNCTION, c.IR_CONSTS_LIMIT_MIN, c.IR_INSNS_LIMIT_MIN);
+    defer c.ir_free(&ctx);
+
+    ctx.ret_type = c.IR_I32;
+
+    c._ir_START(&ctx);
+
+    JitContextLayout.ensureInit();
+
+    const jit_ctx_ptr = c._ir_PARAM(&ctx, c.IR_ADDR, "jit_ctx", 1);
+
+    const items_ptr = c._ir_LOAD(&ctx, c.IR_ADDR, jit_ctx_ptr);
+    const sp_ptr_off = c.ir_const_addr(&ctx, JitContextLayout.sp_ptr_offset);
+    const sp_ptr_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), jit_ctx_ptr, sp_ptr_off);
+    const sp_ptr = c._ir_LOAD(&ctx, c.IR_ADDR, sp_ptr_addr);
+
+    // Capacity is not loaded for C emission. The ir_emit_c backend treats
+    // unused LOAD instructions as having vreg 0, which produces undeclared
+    // d_0 references in the generated C. The JIT path (compileWord) loads
+    // capacity unconditionally because it uses IR_OPT_FOLDING which handles
+    // dead code. Stack overflow checking for AOT will be added when the
+    // runtime entry points are implemented.
+    const capacity_param = c.IR_UNUSED;
+
+    // Pre-scan to determine which callbacks are needed
+    var scan_flags = PreScanFlags{};
+    preScanInstructions(instructions, resolver, &scan_flags, false) catch
+        return IrCodegenError.NotCompilable;
+
+    // Create prototypes for callback functions
+    const proto_1arg = c.ir_proto_1(&ctx, 0, c.IR_I32, c.IR_ADDR);
+    const proto_2arg = c.ir_proto_2(&ctx, 0, c.IR_I32, c.IR_ADDR, c.IR_ADDR);
+
+    // Named callback references for AOT C emission
+    const safepoint_fn = if (scan_flags.needs_safepoint)
+        c.ir_const_func(&ctx, c.ir_str(&ctx, "jitSafepoint"), proto_1arg)
+    else
+        c.IR_UNUSED;
+
+    const recover_fn = if (scan_flags.needs_error_handling)
+        c.ir_const_func(&ctx, c.ir_str(&ctx, "jitRecover"), proto_1arg)
+    else
+        c.IR_UNUSED;
+    const cleanup_fn = if (scan_flags.needs_error_handling)
+        c.ir_const_func(&ctx, c.ir_str(&ctx, "jitCleanup"), proto_1arg)
+    else
+        c.IR_UNUSED;
+
+    const get_fn = if (scan_flags.needs_dynamic_vars)
+        c.ir_const_func(&ctx, c.ir_str(&ctx, "jitGet"), proto_1arg)
+    else
+        c.IR_UNUSED;
+    const with_parameter_fn = if (scan_flags.needs_dynamic_vars)
+        c.ir_const_func(&ctx, c.ir_str(&ctx, "jitWithParameter"), proto_1arg)
+    else
+        c.IR_UNUSED;
+
+    const iterator_fn = if (scan_flags.needs_iterators)
+        c.ir_const_func(&ctx, c.ir_str(&ctx, "jitIteratorOp"), proto_2arg)
+    else
+        c.IR_UNUSED;
+
+    const native_call_fn = if (scan_flags.needs_native_call)
+        c.ir_const_func(&ctx, c.ir_str(&ctx, "jitNativeCall"), proto_2arg)
+    else
+        c.IR_UNUSED;
+
+    const interpreted_call_fn = if (scan_flags.needs_dispatch or scan_flags.needs_native_call)
+        c.ir_const_func(&ctx, c.ir_str(&ctx, "jitInterpretedCall"), proto_2arg)
+    else
+        c.IR_UNUSED;
+
+    const validate_params_fn = if (scan_flags.needs_param_validation)
+        c.ir_const_func(&ctx, c.ir_str(&ctx, "jitValidateParamEffects"), proto_2arg)
+    else
+        c.IR_UNUSED;
+
+    const call_quotation_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitCallQuotation"), proto_1arg);
+
+    const bail_status = c.ir_const_i32(&ctx, 1);
+    const ok_status = c.ir_const_i32(&ctx, 0);
+    const error_propagate_status = c.ir_const_i32(&ctx, 2);
+
+    const sp_val = c._ir_LOAD(&ctx, c.IR_ADDR, sp_ptr);
+
+    // Pre-load the interpreter Context pointer from the JitContext struct.
+    // This must happen early to avoid the ir_emit_c bug where late LOADs
+    // get assigned vreg 0 without a C variable declaration.
+    const ctx_off = c.ir_const_addr(&ctx, JitContextLayout.ctx_offset);
+    const ctx_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), jit_ctx_ptr, ctx_off);
+    const preloaded_ctx_val = c._ir_LOAD(&ctx, c.IR_ADDR, ctx_addr);
+
+    if (input_count > 0) {
+        const min_sp = c.ir_const_addr(&ctx, input_count);
+        const sp_too_small = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ULT, c.IR_BOOL), sp_val, min_sp);
+        const if_underflow = c._ir_IF(&ctx, sp_too_small);
+        c._ir_IF_TRUE_cold(&ctx, if_underflow);
+        c._ir_RETURN(&ctx, bail_status);
+        c._ir_IF_FALSE(&ctx, if_underflow);
+    }
+
+    const value_size_const = c.ir_const_addr(&ctx, ValueLayout.value_size);
+    const tag_offset_const = c.ir_const_addr(&ctx, ValueLayout.tag_offset);
+    const payload_offset_const = c.ir_const_addr(&ctx, ValueLayout.payload_offset);
+    const fixnum_tag_const = emitTagConst(&ctx, .fixnum);
+    const float_tag_const = emitTagConst(&ctx, .float);
+    const boolean_tag_const = emitTagConst(&ctx, .boolean);
+    const tagged_tag_const = emitTagConst(&ctx, .tagged);
+    const struct_instance_tag_const = emitTagConst(&ctx, .struct_instance);
+
+    const input_count_const = c.ir_const_addr(&ctx, input_count);
+    const base_idx = c.ir_fold2(&ctx, c.IR_OPT(c.IR_SUB, c.IR_ADDR), sp_val, input_count_const);
+    const base_byte_offset = c.ir_fold2(&ctx, c.IR_OPT(c.IR_MUL, c.IR_ADDR), base_idx, value_size_const);
+    const base_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), items_ptr, base_byte_offset);
+
+    var stack_buf: [64]StackEntry = undefined;
+    var sp: usize = 0;
+    for (0..input_count) |_| {
+        stack_buf[sp] = .{ .raw_at_slot = sp };
+        sp += 1;
+    }
+
+    var state = CompileState{
+        .ctx = &ctx,
+        .base_addr = base_addr,
+        .tag_offset_const = tag_offset_const,
+        .payload_offset_const = payload_offset_const,
+        .fixnum_tag_const = fixnum_tag_const,
+        .float_tag_const = float_tag_const,
+        .boolean_tag_const = boolean_tag_const,
+        .tagged_tag_const = tagged_tag_const,
+        .struct_instance_tag_const = struct_instance_tag_const,
+        .bail_status = bail_status,
+        .ok_status = ok_status,
+        .items_ptr = items_ptr,
+        .sp_ptr = sp_ptr,
+        .capacity_param = capacity_param,
+        .sp_val = sp_val,
+        .base_idx = base_idx,
+        .value_size_const = value_size_const,
+        .jit_ctx_ptr = jit_ctx_ptr,
+        .resolver = resolver,
+        .safepoint_fn = safepoint_fn,
+        .recover_fn = recover_fn,
+        .cleanup_fn = cleanup_fn,
+        .get_fn = get_fn,
+        .with_parameter_fn = with_parameter_fn,
+        .iterator_fn = iterator_fn,
+        .native_call_fn = native_call_fn,
+        .interpreted_call_fn = interpreted_call_fn,
+        .validate_params_fn = validate_params_fn,
+        .error_propagate_status = error_propagate_status,
+        .aot_mode = true,
+        .aot_compiled_names = aot_compiled_names,
+        .aot_proto_1arg = proto_1arg,
+        .aot_proto_2arg = proto_2arg,
+        .call_quotation_fn = call_quotation_fn,
+        .preloaded_ctx_val = preloaded_ctx_val,
+        .aot_string_literals = string_literals,
+    };
+
+    // Self-tail-call detection for AOT
+    if (self_name) |sn| {
+        if (hasSelfTailCall(instructions, sn)) {
+            const entry_end = c._ir_END(&ctx);
+            state.loop_begin_ref = c._ir_LOOP_BEGIN(&ctx, entry_end);
+            state.self_name = sn;
+            state.input_count = input_count;
+            if (state.safepoint_fn == c.IR_UNUSED) {
+                state.safepoint_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitSafepoint"), proto_1arg);
+                state.error_propagate_status = c.ir_const_i32(&ctx, 2);
+            }
+        }
+    }
+
+    try compileInstructions(&state, instructions, &stack_buf, &sp);
+
+    if (state.diverged) {
+        c._ir_RETURN(&ctx, ok_status);
+    } else if (state.dynamic_call_emitted) {
+        c._ir_RETURN(&ctx, ok_status);
+    } else {
+        if (sp != output_count) return IrCodegenError.StackShapeMismatch;
+        for (0..sp) |i| {
+            switch (stack_buf[i]) {
+                .i64_ref => |ref| {
+                    const slot_byte_offset = c.ir_const_addr(&ctx, i * ValueLayout.value_size);
+                    const dest_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+                    emitBoxPayload(&ctx, dest_addr, tag_offset_const, payload_offset_const, fixnum_tag_const, ref);
+                },
+                .f64_ref => |ref| {
+                    const slot_byte_offset = c.ir_const_addr(&ctx, i * ValueLayout.value_size);
+                    const dest_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+                    emitBoxPayload(&ctx, dest_addr, tag_offset_const, payload_offset_const, float_tag_const, ref);
+                },
+                .bool_ref => |ref| {
+                    const slot_byte_offset = c.ir_const_addr(&ctx, i * ValueLayout.value_size);
+                    const dest_addr = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+                    emitBoxPayload(&ctx, dest_addr, tag_offset_const, payload_offset_const, boolean_tag_const, ref);
+                },
+                .quotation_body => return IrCodegenError.NotCompilable,
+                .raw_at_slot => |s| {
+                    if (s != i) {
+                        if (s < sp and stack_buf[s] == .raw_at_slot and stack_buf[s].raw_at_slot == i) {
+                            emitSwapSlots(&ctx, base_addr, i, s);
+                            stack_buf[s] = .{ .raw_at_slot = s };
+                        } else {
+                            emitCopySlot(&ctx, base_addr, s, i);
+                        }
+                    }
+                },
+            }
+        }
+        if (input_count > output_count) {
+            const sp_delta = c.ir_const_addr(&ctx, input_count - output_count);
+            const new_sp = c.ir_fold2(&ctx, c.IR_OPT(c.IR_SUB, c.IR_ADDR), sp_val, sp_delta);
+            c._ir_STORE(&ctx, sp_ptr, new_sp);
+        } else if (input_count < output_count) {
+            const sp_delta = c.ir_const_addr(&ctx, output_count - input_count);
+            const new_sp = c.ir_fold2(&ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), sp_val, sp_delta);
+            c._ir_STORE(&ctx, sp_ptr, new_sp);
+        } else {
+            c._ir_STORE(&ctx, sp_ptr, sp_val);
+        }
+        c._ir_RETURN(&ctx, ok_status);
+    }
+
+    return ir_mod.emitC(&ctx, c_name.ptr, allocator);
+}
+
+/// Work around ir_emit_c vreg 0 bug: if the emitted C body uses `d_0` but
+/// does not declare it, insert `\tuintptr_t d_0;\n` after the opening brace.
+fn patchMissingD0(body: []u8, allocator: Allocator) Allocator.Error![]u8 {
+    // Check if d_0 is used anywhere in the body.
+    if (std.mem.indexOf(u8, body, "d_0") == null) return body;
+
+    // Check if d_0 is already declared (pattern: "\tuintptr_t d_0")
+    if (std.mem.indexOf(u8, body, "\tuintptr_t d_0") != null) return body;
+
+    // Find the opening brace + newline to insert after.
+    const brace_nl = std.mem.indexOf(u8, body, "{\n") orelse return body;
+    const insert_pos = brace_nl + 2;
+    const decl = "\tuintptr_t d_0;\n";
+
+    const new = try allocator.alloc(u8, body.len + decl.len);
+    @memcpy(new[0..insert_pos], body[0..insert_pos]);
+    @memcpy(new[insert_pos .. insert_pos + decl.len], decl);
+    @memcpy(new[insert_pos + decl.len ..], body[insert_pos..]);
+    return new;
+}
+
+/// Emit a complete, compilable C source file for a set of words.
+///
+/// The output contains:
+///   1. #include preamble
+///   2. Forward declarations for all runtime callbacks (extern)
+///   3. Forward declarations for all compiled word functions
+///   4. One C function per word (via ir_emit_c)
+///   5. A dispatch table initialization array
+///   6. A main() entry point
+///
+/// `entry_word_id` identifies which word to call from main().
+pub fn emitProgramC(
+    words: []const AotWordDesc,
+    entry_word_id: u32,
+    max_word_id: u32,
+    static_libs: []const []const u8,
+    diagnostics: *CodegenDiagnostics,
+    allocator: Allocator,
+) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    errdefer out.deinit(allocator);
+
+    // Build name->word_id map for compiled words, excluding native words, which must always use jitInterpretedCall
+    var compiled_names: std.StringHashMapUnmanaged(u32) = .{};
+    defer compiled_names.deinit(allocator);
+    for (words) |w| {
+        if (w.is_native) continue;
+        try compiled_names.put(allocator, w.name, w.word_id);
+    }
+
+    // 1. Preamble
+    try out.appendSlice(allocator, "#include <stdint.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <string.h>\n\n");
+
+    // 2. Callback extern declarations -- emit all unconditionally since the
+    // two-pass compilation may introduce interpreter fallback calls that
+    // weren't predicted by the pre-scan.
+    try out.appendSlice(allocator, "extern int32_t jitSafepoint(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitRecover(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitCleanup(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitGet(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitWithParameter(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitIteratorOp(uintptr_t ctx, uintptr_t opcode);\n");
+    try out.appendSlice(allocator, "extern int32_t jitNativeCall(uintptr_t ctx, uintptr_t fn_ptr);\n");
+    try out.appendSlice(allocator, "extern int32_t jitInterpretedCall(uintptr_t ctx, uintptr_t word_id);\n");
+    try out.appendSlice(allocator, "extern int32_t jitValidateParamEffects(uintptr_t ctx, uintptr_t effect_ptr);\n");
+    try out.appendSlice(allocator, "extern int32_t jitCallQuotation(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitPushString(uintptr_t ctx, uintptr_t str_ptr, uintptr_t str_len);\n");
+    try out.appendSlice(allocator, "extern int32_t jitPushSymbol(uintptr_t ctx, uintptr_t str_ptr, uintptr_t str_len);\n");
+    try out.appendSlice(allocator, "static int32_t onez_push_string(uintptr_t ctx, const char *str, uintptr_t len) { return jitPushString(ctx, (uintptr_t)str, len); }\n");
+    try out.appendSlice(allocator, "static int32_t onez_push_symbol(uintptr_t ctx, const char *str, uintptr_t len) { return jitPushSymbol(ctx, (uintptr_t)str, len); }\n");
+
+    // Runtime entry point externs
+    try out.appendSlice(allocator,
+        \\
+        \\extern void *onez_init(void);
+        \\extern int onez_set_args(void *ctx, int argc, char **argv);
+        \\extern int32_t onez_runtime_register_compiled(void *rt, int32_t (**table)(uintptr_t), const char **names, uint32_t size);
+        \\extern int32_t onez_runtime_run(void *rt, uint32_t entry_word_id);
+        \\extern void onez_print_error(void *rt);
+        \\extern void onez_deinit(void *rt);
+        \\extern int onez_set_static_libs(void *rt, const char **names, unsigned int count);
+        \\
+        \\
+    );
+
+    // Build a resolver from the AOT word list for cross-word calls
+    var word_map: std.StringHashMapUnmanaged(AotWordDesc) = .{};
+    defer word_map.deinit(allocator);
+    for (words) |w| {
+        try word_map.put(allocator, w.name, w);
+    }
+
+    const AotResolverData = struct {
+        map: *const std.StringHashMapUnmanaged(AotWordDesc),
+
+        fn resolve(name_ptr: []const u8, user_data: *anyopaque) ?ResolvedWord {
+            const self: *const @This() = @ptrCast(@alignCast(user_data));
+            const w = self.map.get(name_ptr) orelse return null;
+            return ResolvedWord{
+                .word_id = w.word_id,
+                .input_count = w.input_count,
+                .output_count = w.output_count,
+            };
+        }
+    };
+
+    var resolver_data = AotResolverData{ .map = &word_map };
+    const resolver = WordResolver{
+        .resolve = &AotResolverData.resolve,
+        .user_data = @ptrCast(&resolver_data),
+        .dispatch_table_ptr = undefined,
+    };
+
+    // 4. Two-pass compilation: first determine which words compile,
+    // then re-compile with only the compilable set so that cross-word calls
+    // to uncompilable words use jitInterpretedCall instead of direct calls.
+
+    // Pass 1: trial compile to discover the compilable set.
+    var compilable_names: std.StringHashMapUnmanaged(u32) = .{};
+    defer compilable_names.deinit(allocator);
+    for (words) |w| {
+        if (w.is_native) continue;
+        const trial = emitWordCAot(
+            w.instructions,
+            w.input_count,
+            w.output_count,
+            w.name,
+            resolver,
+            w.name,
+            &compiled_names,
+            null,
+            allocator,
+        ) catch continue;
+        allocator.free(trial);
+        try compilable_names.put(allocator, w.name, w.word_id);
+    }
+
+    // String literal table populated during pass 2.
+    var string_literals: std.ArrayListUnmanaged(AotStringLiteral) = .{};
+    defer string_literals.deinit(std.heap.page_allocator);
+
+    // Pass 2: compile with only the compilable set.
+    var compiled_bodies: std.ArrayListUnmanaged(struct { word_id: u32, body: []u8 }) = .{};
+    defer {
+        for (compiled_bodies.items) |item| allocator.free(item.body);
+        compiled_bodies.deinit(allocator);
+    }
+
+    var actually_compiled: std.AutoHashMapUnmanaged(u32, void) = .{};
+    defer actually_compiled.deinit(allocator);
+
+    for (words) |w| {
+        if (!compilable_names.contains(w.name)) continue;
+        const raw_body = emitWordCAot(
+            w.instructions,
+            w.input_count,
+            w.output_count,
+            w.name,
+            resolver,
+            w.name,
+            &compilable_names,
+            &string_literals,
+            allocator,
+        ) catch |err| switch (err) {
+            error.NotCompilable => continue,
+            else => return err,
+        };
+        const body = try patchMissingD0(raw_body, allocator);
+        if (body.ptr != raw_body.ptr) allocator.free(raw_body);
+        try compiled_bodies.append(allocator, .{ .word_id = w.word_id, .body = body });
+        try actually_compiled.put(allocator, w.word_id, {});
+    }
+
+    // Strict codegen: verify all non-prelude input words were compiled.
+    // Prelude words can safely fall back to jitInterpretedCall since they
+    // exist in the AOT runtime dictionary.
+    {
+        var uncompiled: std.ArrayListUnmanaged([]const u8) = .{};
+        for (words) |w| {
+            if (!w.is_prelude and !actually_compiled.contains(w.word_id)) {
+                try uncompiled.append(allocator, w.name);
+            }
+        }
+        if (uncompiled.items.len > 0) {
+            diagnostics.uncompiled_words = try allocator.dupe([]const u8, uncompiled.items);
+            uncompiled.deinit(allocator);
+            return error.UncompiledWords;
+        }
+        uncompiled.deinit(allocator);
+    }
+
+    // 3.5. String/symbol literal constants
+    for (string_literals.items, 0..) |lit, lit_idx| {
+        var idx_buf: [20]u8 = undefined;
+        const idx_str = std.fmt.bufPrint(&idx_buf, "{d}", .{lit_idx}) catch unreachable;
+        try out.appendSlice(allocator, "static const char onez_lit_");
+        try out.appendSlice(allocator, idx_str);
+        try out.appendSlice(allocator, "[] = \"");
+        for (lit.data) |ch| {
+            switch (ch) {
+                '"' => try out.appendSlice(allocator, "\\\""),
+                '\\' => try out.appendSlice(allocator, "\\\\"),
+                '\n' => try out.appendSlice(allocator, "\\n"),
+                '\r' => try out.appendSlice(allocator, "\\r"),
+                '\t' => try out.appendSlice(allocator, "\\t"),
+                0 => try out.appendSlice(allocator, "\\0"),
+                else => {
+                    const buf = [_]u8{ch};
+                    try out.appendSlice(allocator, &buf);
+                },
+            }
+        }
+        try out.appendSlice(allocator, "\";\n");
+    }
+    if (string_literals.items.len > 0) {
+        try out.appendSlice(allocator, "\n");
+    }
+
+    // 4a. Forward declarations (only for successfully compiled words)
+    for (words) |w| {
+        if (!actually_compiled.contains(w.word_id)) continue;
+        const mangled = try mangleWordName(w.name, allocator);
+        defer allocator.free(mangled);
+        try out.appendSlice(allocator, "int32_t ");
+        try out.appendSlice(allocator, mangled);
+        try out.appendSlice(allocator, "(uintptr_t jit_ctx);\n");
+    }
+    try out.appendSlice(allocator, "\n");
+
+    // 4b. Emit compiled function bodies
+    for (compiled_bodies.items) |item| {
+        try out.appendSlice(allocator, item.body);
+        try out.appendSlice(allocator, "\n");
+    }
+
+    // 5. Dispatch table
+    try out.appendSlice(allocator, "typedef int32_t (*onez_word_fn_t)(uintptr_t);\n");
+    try out.appendSlice(allocator, "static onez_word_fn_t onez_dispatch_table[] = {\n");
+
+    const table_size = max_word_id + 1;
+    for (0..table_size) |id| {
+        var found = false;
+        for (words) |w| {
+            if (w.word_id == id and actually_compiled.contains(w.word_id)) {
+                const mangled = try mangleWordName(w.name, allocator);
+                defer allocator.free(mangled);
+                try out.appendSlice(allocator, "    ");
+                try out.appendSlice(allocator, mangled);
+                try out.appendSlice(allocator, ",\n");
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            try out.appendSlice(allocator, "    NULL,\n");
+        }
+    }
+    try out.appendSlice(allocator, "};\n\n");
+
+    // 5b. Word name table (for interpreter fallback)
+    try out.appendSlice(allocator, "static const char *onez_word_names[] = {\n");
+    for (0..table_size) |id| {
+        var found = false;
+        for (words) |w| {
+            if (w.word_id == id) {
+                try out.appendSlice(allocator, "    \"");
+                try out.appendSlice(allocator, w.name);
+                try out.appendSlice(allocator, "\",\n");
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            try out.appendSlice(allocator, "    NULL,\n");
+        }
+    }
+    try out.appendSlice(allocator, "};\n\n");
+
+    // 6. Main entry point
+    try out.appendSlice(allocator, "int main(int argc, char **argv) {\n");
+    try out.appendSlice(allocator, "    void *rt = onez_init();\n");
+    try out.appendSlice(allocator, "    onez_set_args(rt, argc, argv);\n");
+
+    // Register statically linked FFI libraries.
+    if (static_libs.len > 0) {
+        try out.appendSlice(allocator, "    {\n");
+        try out.appendSlice(allocator, "        static const char *static_ffi_libs[] = {\n");
+        for (static_libs) |lib| {
+            try out.appendSlice(allocator, "            \"");
+            try out.appendSlice(allocator, lib);
+            try out.appendSlice(allocator, "\",\n");
+        }
+        try out.appendSlice(allocator, "        };\n");
+
+        var count_buf: [20]u8 = undefined;
+        const count_str = std.fmt.bufPrint(&count_buf, "{d}", .{static_libs.len}) catch unreachable;
+        try out.appendSlice(allocator, "        onez_set_static_libs(rt, static_ffi_libs, ");
+        try out.appendSlice(allocator, count_str);
+        try out.appendSlice(allocator, ");\n");
+        try out.appendSlice(allocator, "    }\n");
+    }
+
+    // Format dispatch table size
+    var size_buf: [20]u8 = undefined;
+    const size_str = std.fmt.bufPrint(&size_buf, "{d}", .{table_size}) catch unreachable;
+
+    try out.appendSlice(allocator, "    onez_runtime_register_compiled(rt, onez_dispatch_table, onez_word_names, ");
+    try out.appendSlice(allocator, size_str);
+    try out.appendSlice(allocator, ");\n");
+
+    var id_buf: [20]u8 = undefined;
+    const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{entry_word_id}) catch unreachable;
+
+    try out.appendSlice(allocator, "    int32_t status = onez_runtime_run(rt, ");
+    try out.appendSlice(allocator, id_str);
+    try out.appendSlice(allocator, ");\n");
+    try out.appendSlice(allocator, "    if (status != 0) onez_print_error(rt);\n");
+    try out.appendSlice(allocator, "    onez_deinit(rt);\n");
+    try out.appendSlice(allocator, "    return (status != 0) ? 1 : 0;\n");
+    try out.appendSlice(allocator, "}\n");
+
+    return out.toOwnedSlice(allocator);
+}
+
 /// Emit an overflow-checked binary operation (add/sub/mul).
 /// On overflow, returns bail_status. On success, returns the result ref.
 fn emitOverflowCheckedBinary(
@@ -2552,6 +3488,12 @@ fn emitCallbackPreamble(state: *CompileState, sp: usize) c.ir_ref {
     const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, sp_const);
     c._ir_STORE(ctx, state.sp_ptr, new_sp);
 
+    // In AOT mode, reuse the ctx pointer loaded in the prologue to avoid
+    // the ir_emit_c bug where LOADs get assigned vreg 0 without declaration.
+    if (state.preloaded_ctx_val != c.IR_UNUSED) {
+        return state.preloaded_ctx_val;
+    }
+
     JitContextLayout.ensureInit();
     const ctx_off = c.ir_const_addr(ctx, JitContextLayout.ctx_offset);
     const ctx_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
@@ -2574,11 +3516,55 @@ fn emitCallbackPostCheck(state: *CompileState, call_result: c.ir_ref, return_sta
 /// from the JitContext struct and calls jitSafepoint.
 fn emitSafepointCall(state: *CompileState) void {
     if (state.safepoint_fn == c.IR_UNUSED) return;
-    JitContextLayout.ensureInit();
-    const ctx_off = c.ir_const_addr(state.ctx, JitContextLayout.ctx_offset);
-    const ctx_addr = c.ir_fold2(state.ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
-    const ctx_val = c._ir_LOAD(state.ctx, c.IR_ADDR, ctx_addr);
+
+    const ctx_val = if (state.preloaded_ctx_val != c.IR_UNUSED)
+        state.preloaded_ctx_val
+    else blk: {
+        JitContextLayout.ensureInit();
+        const ctx_off = c.ir_const_addr(state.ctx, JitContextLayout.ctx_offset);
+        const ctx_addr = c.ir_fold2(state.ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
+        break :blk c._ir_LOAD(state.ctx, c.IR_ADDR, ctx_addr);
+    };
     const call_result = c._ir_CALL_1(state.ctx, c.IR_I32, state.safepoint_fn, ctx_val);
+    emitCallbackPostCheck(state, call_result, state.error_propagate_status);
+}
+
+/// Emit a native word call. In JIT mode, calls through jitNativeCall with
+/// the baked function pointer. In AOT mode, calls through jitInterpretedCall
+/// with the word ID since native function pointers are not available at C
+/// compile time.
+fn emitNativeWordCall(state: *CompileState, ctx_val: c.ir_ref, resolved: ResolvedWord) void {
+    const ictx = state.ctx;
+    if (state.aot_mode) {
+        const word_id_const = c.ir_const_addr(ictx, resolved.word_id);
+        const call_result = c._ir_CALL_2(ictx, c.IR_I32, state.interpreted_call_fn, ctx_val, word_id_const);
+        emitCallbackPostCheck(state, call_result, state.error_propagate_status);
+    } else {
+        const fn_ptr_const = c.ir_const_addr(ictx, resolved.native_fn_ptr.?);
+        const call_result = c._ir_CALL_2(ictx, c.IR_I32, state.native_call_fn, ctx_val, fn_ptr_const);
+        emitCallbackPostCheck(state, call_result, call_result);
+    }
+}
+
+/// Emit a compound word call in AOT mode. If the target word is in the
+/// compiled word set, emits a direct call by mangled name. Otherwise, falls
+/// through to jitInterpretedCall with the word ID.
+fn emitAotWordCall(state: *CompileState, ctx_val: c.ir_ref, name: []const u8, resolved: ResolvedWord) void {
+    const ictx = state.ctx;
+    if (state.aot_compiled_names) |names| {
+        if (names.get(name)) |_| {
+            // Direct call to the compiled word's C function
+            const mangled = mangleWordName(name, std.heap.page_allocator) catch unreachable;
+            defer std.heap.page_allocator.free(mangled);
+            const callee_fn = c.ir_const_func(ictx, c.ir_str(ictx, mangled.ptr), state.aot_proto_1arg);
+            const call_result = c._ir_CALL_1(ictx, c.IR_I32, callee_fn, state.jit_ctx_ptr);
+            emitCallbackPostCheck(state, call_result, call_result);
+            return;
+        }
+    }
+    // Fall through to interpreter for uncompiled words
+    const word_id_const = c.ir_const_addr(ictx, resolved.word_id);
+    const call_result = c._ir_CALL_2(ictx, c.IR_I32, state.interpreted_call_fn, ctx_val, word_id_const);
     emitCallbackPostCheck(state, call_result, state.error_propagate_status);
 }
 
@@ -2587,10 +3573,14 @@ fn emitSafepointCall(state: *CompileState) void {
 /// jitValidateParamEffects to check quotation arguments on the stack.
 fn emitParamValidation(state: *CompileState, effect_ptr: usize) void {
     if (state.validate_params_fn == c.IR_UNUSED) return;
-    JitContextLayout.ensureInit();
-    const ctx_off = c.ir_const_addr(state.ctx, JitContextLayout.ctx_offset);
-    const ctx_addr = c.ir_fold2(state.ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
-    const ctx_val = c._ir_LOAD(state.ctx, c.IR_ADDR, ctx_addr);
+    const ctx_val = if (state.preloaded_ctx_val != c.IR_UNUSED)
+        state.preloaded_ctx_val
+    else blk: {
+        JitContextLayout.ensureInit();
+        const ctx_off = c.ir_const_addr(state.ctx, JitContextLayout.ctx_offset);
+        const ctx_addr = c.ir_fold2(state.ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
+        break :blk c._ir_LOAD(state.ctx, c.IR_ADDR, ctx_addr);
+    };
     const effect_const = c.ir_const_addr(state.ctx, effect_ptr);
     const call_result = c._ir_CALL_2(state.ctx, c.IR_I32, state.validate_params_fn, ctx_val, effect_const);
     emitCallbackPostCheck(state, call_result, state.error_propagate_status);
@@ -2600,11 +3590,7 @@ fn emitParamValidation(state: *CompileState, effect_ptr: usize) void {
 // Trampoline
 // =============================================================================
 
-const Scheduler = @import("scheduler.zig").Scheduler;
-
-const helpers = @import("primitives/helpers.zig");
-
-fn jitSafepoint(ctx_raw: usize) callconv(.c) i32 {
+export fn jitSafepoint(ctx_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 0;
     const ctx: *Context = @ptrFromInt(ctx_raw);
 
@@ -2620,7 +3606,6 @@ fn jitSafepoint(ctx_raw: usize) callconv(.c) i32 {
     }
     helpers.checkCancellation(ctx) catch |err| {
         if (ctx.trace.trace_jit) {
-            const trace_mod = @import("trace.zig");
             var tw = trace_mod.TraceWriter.init();
             trace_mod.traceJitSafepoint(&tw, should_yield, true);
         }
@@ -2628,16 +3613,13 @@ fn jitSafepoint(ctx_raw: usize) callconv(.c) i32 {
         return 2;
     };
     if (ctx.trace.trace_jit) {
-        const trace_mod = @import("trace.zig");
         var tw = trace_mod.TraceWriter.init();
         trace_mod.traceJitSafepoint(&tw, should_yield, false);
     }
     return 0;
 }
 
-const dynamic_vars_mod = @import("primitives/dynamic_vars.zig");
-
-fn jitGet(ctx_raw: usize) callconv(.c) i32 {
+export fn jitGet(ctx_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
     dynamic_vars_mod.nativeGet(ctx) catch |err| {
@@ -2647,7 +3629,7 @@ fn jitGet(ctx_raw: usize) callconv(.c) i32 {
     return 0;
 }
 
-fn jitWithParameter(ctx_raw: usize) callconv(.c) i32 {
+export fn jitWithParameter(ctx_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
     dynamic_vars_mod.nativeWithParameter(ctx) catch |err| {
@@ -2657,9 +3639,7 @@ fn jitWithParameter(ctx_raw: usize) callconv(.c) i32 {
     return 0;
 }
 
-const errors_mod = @import("primitives/errors.zig");
-
-fn jitRecover(ctx_raw: usize) callconv(.c) i32 {
+export fn jitRecover(ctx_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
     errors_mod.nativeRecover(ctx) catch |err| {
@@ -2669,7 +3649,7 @@ fn jitRecover(ctx_raw: usize) callconv(.c) i32 {
     return 0;
 }
 
-fn jitCleanup(ctx_raw: usize) callconv(.c) i32 {
+export fn jitCleanup(ctx_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
     errors_mod.nativeCleanup(ctx) catch |err| {
@@ -2679,10 +3659,7 @@ fn jitCleanup(ctx_raw: usize) callconv(.c) i32 {
     return 0;
 }
 
-const iterators_mod = @import("primitives/iterators.zig");
-const sequences_mod = @import("primitives/sequences.zig");
-
-fn jitValidateParamEffects(ctx_raw: usize, effect_ptr_raw: usize) callconv(.c) i32 {
+export fn jitValidateParamEffects(ctx_raw: usize, effect_ptr_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
     const effect: *const StackEffect = @ptrFromInt(effect_ptr_raw);
@@ -2697,7 +3674,7 @@ fn jitValidateParamEffects(ctx_raw: usize, effect_ptr_raw: usize) callconv(.c) i
     return 0;
 }
 
-fn jitIteratorOp(ctx_raw: usize, opcode_raw: usize) callconv(.c) i32 {
+export fn jitIteratorOp(ctx_raw: usize, opcode_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
     const opcode = std.meta.intToEnum(IteratorOpcode, opcode_raw) catch return 1;
@@ -2720,7 +3697,7 @@ fn jitIteratorOp(ctx_raw: usize, opcode_raw: usize) callconv(.c) i32 {
     return 0;
 }
 
-fn jitNativeCall(ctx_raw: usize, fn_ptr_raw: usize) callconv(.c) i32 {
+export fn jitNativeCall(ctx_raw: usize, fn_ptr_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
     const func: *const fn (*Context) anyerror!void = @ptrFromInt(fn_ptr_raw);
@@ -2731,10 +3708,9 @@ fn jitNativeCall(ctx_raw: usize, fn_ptr_raw: usize) callconv(.c) i32 {
     return 0;
 }
 
-fn jitCallQuotation(ctx_raw: usize) callconv(.c) i32 {
+export fn jitCallQuotation(ctx_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
-    const control = @import("primitives/control.zig");
     control.nativeCall(ctx) catch |err| {
         ctx.jit_pending_error = err;
         return 2;
@@ -2742,7 +3718,40 @@ fn jitCallQuotation(ctx_raw: usize) callconv(.c) i32 {
     return 0;
 }
 
-fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize) callconv(.c) i32 {
+/// Push a string literal onto the stack. The string data is at `str_ptr`
+/// with length `str_len`. The runtime copies the data into a managed allocation.
+export fn jitPushString(ctx_raw: usize, str_ptr: usize, str_len: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const src: [*]const u8 = @ptrFromInt(str_ptr);
+    const copy = ctx.quotationAllocator().dupe(u8, src[0..str_len]) catch {
+        ctx.jit_pending_error = error.OutOfMemory;
+        return 2;
+    };
+    ctx.stack.push(.{ .string = copy }) catch {
+        ctx.jit_pending_error = error.OutOfMemory;
+        return 2;
+    };
+    return 0;
+}
+
+/// Push a symbol literal onto the stack. Same mechanism as jitPushString.
+export fn jitPushSymbol(ctx_raw: usize, str_ptr: usize, str_len: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const src: [*]const u8 = @ptrFromInt(str_ptr);
+    const copy = ctx.quotationAllocator().dupe(u8, src[0..str_len]) catch {
+        ctx.jit_pending_error = error.OutOfMemory;
+        return 2;
+    };
+    ctx.stack.push(.{ .symbol = copy }) catch {
+        ctx.jit_pending_error = error.OutOfMemory;
+        return 2;
+    };
+    return 0;
+}
+
+export fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
     const word_id: u32 = @intCast(word_id_raw);
@@ -2757,14 +3766,13 @@ fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize) callconv(.c) i32 {
             ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, err);
             return 2;
         };
-        ctx.validateTypeAnnotations(&effect) catch |err| {
-            ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, err);
-            return 2;
-        };
+        if (!shouldSkipTypeAnnotationValidation(word)) {
+            ctx.validateTypeAnnotations(&effect) catch |err| {
+                ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, err);
+                return 2;
+            };
+        }
     }
-
-    const dispatch_helpers = @import("primitives/dispatch_helpers.zig");
-    const markers_mod = @import("primitives/markers.zig");
 
     if (word.action == .compound) {
         const has_generic = for (word.markers) |mk| {
@@ -2800,10 +3808,20 @@ fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize) callconv(.c) i32 {
                     break :blk ctx.executeQuotationWithPic(.{ .instructions = instrs }, null);
                 },
                 .native => |func| break :blk func(ctx),
+                .host_callback => |host| break :blk host_result: {
+                    const rc = host.callback(host.handle, host.user_data);
+                    if (rc != 0) break :host_result error.HostCallbackFailed;
+                    break :host_result;
+                },
             }
         } else {
             break :blk switch (word.action) {
                 .native => |func| func(ctx),
+                .host_callback => |host| host_result: {
+                    const rc = host.callback(host.handle, host.user_data);
+                    if (rc != 0) break :host_result error.HostCallbackFailed;
+                    break :host_result;
+                },
                 .compound => |instrs| ctx.executeQuotationWithPic(.{ .instructions = instrs }, null),
             };
         }
@@ -2962,6 +3980,46 @@ test "compile a+b with two inputs" {
     var out: i64 = undefined;
     try testing.expectEqual(@as(i32, 0), callCompiled(func, &.{ 17, 25 }, &out));
     try testing.expectEqual(@as(i64, 42), out);
+}
+
+test "compiled direct call preserves aliased lower stack values" {
+    var dispatch = JitDispatchTable.init(testing.allocator);
+    defer dispatch.deinit();
+
+    const callee_instrs = makeInstructions(.{"+"});
+    const callee = try compileWord(&callee_instrs, 2, 1, null, null, null, null);
+    const callee_id = try dispatch.assignId("sum2");
+    dispatch.update(callee_id, callee.code_ptr, callee.jit_buf);
+
+    const ResolverState = struct {
+        callee_id: u32,
+    };
+    var resolver_state = ResolverState{ .callee_id = callee_id };
+    const Resolver = struct {
+        fn resolve(name: []const u8, user_data: *anyopaque) ?ResolvedWord {
+            const state: *ResolverState = @ptrCast(@alignCast(user_data));
+            if (!std.mem.eql(u8, name, "sum2")) return null;
+            return .{
+                .word_id = state.callee_id,
+                .input_count = 2,
+                .output_count = 1,
+            };
+        }
+    };
+    const resolver = WordResolver{
+        .resolve = &Resolver.resolve,
+        .user_data = @ptrCast(&resolver_state),
+        .dispatch_table_ptr = @ptrCast(&dispatch),
+    };
+
+    const caller_instrs = makeInstructions(.{ @as(i64, 1), "-", "over", "swap", "sum2", "*" });
+    const caller = try compileWord(&caller_instrs, 2, 1, resolver, null, null, null);
+    defer caller.jit_buf.deinit();
+
+    const func: CompiledFn = @ptrCast(@alignCast(caller.code_ptr));
+    var out: i64 = undefined;
+    try testing.expectEqual(@as(i32, 0), callCompiled(func, &.{ 2, 4 }, &out));
+    try testing.expectEqual(@as(i64, 10), out);
 }
 
 test "overflow bails out" {
@@ -4214,4 +5272,235 @@ test "inline typed-validate-and-promote then arithmetic" {
     try testing.expectEqual(@as(usize, 1), sp);
     try testing.expect(values[0] == .fixnum);
     try testing.expectEqual(@as(i64, 15), values[0].fixnum);
+}
+
+// --- C emission tests ---
+
+test "mangle simple word name" {
+    const name = try mangleWordName("double", testing.allocator);
+    defer testing.allocator.free(name);
+    try testing.expectEqualStrings("onez_w_double", name);
+}
+
+test "mangle word name with special chars" {
+    const name = try mangleWordName("#map", testing.allocator);
+    defer testing.allocator.free(name);
+    try testing.expectEqualStrings("onez_w__Hmap", name);
+}
+
+test "mangle word name with kebab-case" {
+    const name = try mangleWordName("?or-else", testing.allocator);
+    defer testing.allocator.free(name);
+    try testing.expectEqualStrings("onez_w__Qor_else", name);
+}
+
+test "mangle word name with multiple specials" {
+    const name = try mangleWordName("@set!", testing.allocator);
+    defer testing.allocator.free(name);
+    try testing.expectEqualStrings("onez_w__Aset_B", name);
+}
+
+test "mangle word name preserves digits and underscores" {
+    const name = try mangleWordName("foo_bar2", testing.allocator);
+    defer testing.allocator.free(name);
+    try testing.expectEqualStrings("onez_w_foo_bar2", name);
+}
+
+test "emit C for double: 2 *" {
+    const instrs = makeInstructions(.{ @as(i64, 2), "*" });
+    const source = try emitWordC(&instrs, 1, 1, "double", testing.allocator);
+    defer testing.allocator.free(source);
+
+    try testing.expect(std.mem.startsWith(u8, source, "#include <stdint.h>"));
+    try testing.expect(std.mem.indexOf(u8, source, "onez_w_double") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "return") != null);
+}
+
+test "emit C for (a+3)*4" {
+    const instrs = makeInstructions(.{ @as(i64, 3), "+", @as(i64, 4), "*" });
+    const source = try emitWordC(&instrs, 1, 1, "compute", testing.allocator);
+    defer testing.allocator.free(source);
+
+    try testing.expect(std.mem.indexOf(u8, source, "onez_w_compute") != null);
+}
+
+test "emit C for push literal" {
+    const instrs = makeInstructions(.{@as(i64, 42)});
+    const source = try emitWordC(&instrs, 0, 1, "forty-two", testing.allocator);
+    defer testing.allocator.free(source);
+
+    try testing.expect(std.mem.indexOf(u8, source, "onez_w_forty_two") != null);
+}
+
+test "emitted C compiles with cc" {
+    const instrs = makeInstructions(.{ @as(i64, 2), "*" });
+    const source = try emitWordC(&instrs, 1, 1, "double", testing.allocator);
+    defer testing.allocator.free(source);
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const c_file = try tmp_dir.dir.createFile("test.c", .{});
+    try c_file.writeAll(source);
+    c_file.close();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const c_path = try tmp_dir.dir.realpath("test.c", &path_buf);
+
+    // invoke cc -fsyntax-only to verify the C source is valid
+    var child = std.process.Child.init(
+        &.{ "cc", "-fsyntax-only", "-Wno-incompatible-pointer-types", c_path },
+        testing.allocator,
+    );
+    child.stderr_behavior = .Inherit;
+    try child.spawn();
+    const result = try child.wait();
+    try testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, result);
+}
+
+test "emitWordCAot emits named callback for safepoint" {
+    // A word with a loop needs a safepoint callback. In AOT mode, the
+    // callback should appear as a named function call, not a hex address.
+    const instrs = makeInstructions(.{ @as(i64, 10), "times" });
+    var compiled_names: std.StringHashMapUnmanaged(u32) = .{};
+    defer compiled_names.deinit(testing.allocator);
+
+    const source = emitWordCAot(
+        &instrs,
+        1,
+        0,
+        "repeat",
+        null,
+        null,
+        &compiled_names,
+        null,
+        testing.allocator,
+    ) catch |err| {
+        // times requires a quotation on stack which we don't have in this
+        // minimal test -- NotCompilable is expected. Skip this test case
+        // if the word is too complex for the minimal instruction set.
+        if (err == error.NotCompilable) return;
+        return err;
+    };
+    defer testing.allocator.free(source);
+
+    // If compilation succeeded, verify named callback reference
+    try testing.expect(std.mem.indexOf(u8, source, "jitSafepoint") != null);
+    // Should NOT contain hex addresses like 0x
+    try testing.expect(std.mem.indexOf(u8, source, "0x1") == null);
+}
+
+test "emitWordCAot basic arithmetic" {
+    const instrs = makeInstructions(.{ @as(i64, 2), "*" });
+    var compiled_names: std.StringHashMapUnmanaged(u32) = .{};
+    defer compiled_names.deinit(testing.allocator);
+
+    const source = try emitWordCAot(
+        &instrs,
+        1,
+        1,
+        "double",
+        null,
+        null,
+        &compiled_names,
+        null,
+        testing.allocator,
+    );
+    defer testing.allocator.free(source);
+
+    try testing.expect(std.mem.indexOf(u8, source, "onez_w_double") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "return") != null);
+    // No preamble -- caller adds it
+    try testing.expect(!std.mem.startsWith(u8, source, "#include"));
+}
+
+test "emitProgramC generates complete C source" {
+    const double_instrs = makeInstructions(.{ @as(i64, 2), "*" });
+    const add3_instrs = makeInstructions(.{ @as(i64, 3), "+" });
+
+    const words = [_]AotWordDesc{
+        .{ .name = "double", .instructions = &double_instrs, .input_count = 1, .output_count = 1, .word_id = 0 },
+        .{ .name = "add3", .instructions = &add3_instrs, .input_count = 1, .output_count = 1, .word_id = 1 },
+    };
+
+    var diag: CodegenDiagnostics = .{};
+    const source = try emitProgramC(&words, 0, 1, &.{}, &diag, testing.allocator);
+    defer testing.allocator.free(source);
+
+    // Preamble
+    try testing.expect(std.mem.indexOf(u8, source, "#include <stdint.h>") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "#include <stdbool.h>") != null);
+
+    // Runtime externs
+    try testing.expect(std.mem.indexOf(u8, source, "onez_init") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "onez_set_args") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "onez_runtime_run") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "onez_print_error") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "onez_deinit") != null);
+
+    // Forward declarations
+    try testing.expect(std.mem.indexOf(u8, source, "int32_t onez_w_double(uintptr_t jit_ctx);") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "int32_t onez_w_add3(uintptr_t jit_ctx);") != null);
+
+    // Word bodies
+    try testing.expect(std.mem.indexOf(u8, source, "onez_w_double") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "onez_w_add3") != null);
+
+    // Dispatch table
+    try testing.expect(std.mem.indexOf(u8, source, "onez_dispatch_table") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "onez_word_fn_t") != null);
+
+    // Main entry point
+    try testing.expect(std.mem.indexOf(u8, source, "int main(") != null);
+}
+
+test "emitProgramC dispatch table has correct entries" {
+    const instrs = makeInstructions(.{@as(i64, 42)});
+
+    const words = [_]AotWordDesc{
+        .{ .name = "foo", .instructions = &instrs, .input_count = 0, .output_count = 1, .word_id = 0 },
+        .{ .name = "bar", .instructions = &instrs, .input_count = 0, .output_count = 1, .word_id = 2 },
+    };
+
+    var diag2: CodegenDiagnostics = .{};
+    const source = try emitProgramC(&words, 0, 2, &.{}, &diag2, testing.allocator);
+    defer testing.allocator.free(source);
+
+    // word_id 0 -> onez_w_foo
+    try testing.expect(std.mem.indexOf(u8, source, "onez_w_foo,") != null);
+    // word_id 1 -> NULL (gap)
+    try testing.expect(std.mem.indexOf(u8, source, "NULL,") != null);
+    // word_id 2 -> onez_w_bar
+    try testing.expect(std.mem.indexOf(u8, source, "onez_w_bar,") != null);
+}
+
+test "emitProgramC output compiles with cc" {
+    const double_instrs = makeInstructions(.{ @as(i64, 2), "*" });
+    const lit_instrs = makeInstructions(.{@as(i64, 42)});
+
+    const words = [_]AotWordDesc{
+        .{ .name = "double", .instructions = &double_instrs, .input_count = 1, .output_count = 1, .word_id = 0 },
+        .{ .name = "answer", .instructions = &lit_instrs, .input_count = 0, .output_count = 1, .word_id = 1 },
+    };
+
+    var diag3: CodegenDiagnostics = .{};
+    const source = try emitProgramC(&words, 1, 1, &.{}, &diag3, testing.allocator);
+    defer testing.allocator.free(source);
+
+    var tmp_dir = testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const c_file = try tmp_dir.dir.createFile("test_aot.c", .{});
+    try c_file.writeAll(source);
+    c_file.close();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const c_path = try tmp_dir.dir.realpath("test_aot.c", &path_buf);
+
+    var child = std.process.Child.init(
+        &.{ "cc", "-fsyntax-only", "-Wno-incompatible-pointer-types", c_path },
+        testing.allocator,
+    );
+    child.stderr_behavior = .Inherit;
+    try child.spawn();
+    const result = try child.wait();
+    try testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, result);
 }

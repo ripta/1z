@@ -10,6 +10,7 @@ const markers_mod = @import("markers.zig");
 const dispatch_mod = @import("../dispatch.zig");
 
 const helpers = @import("helpers.zig");
+const struct_field_spec = @import("struct_field_spec.zig");
 const virtual = @import("virtual.zig");
 
 const types_mod = @import("types.zig");
@@ -19,6 +20,10 @@ const RegistryEntry = types_mod.RegistryEntry;
 const dictionary_mod = @import("../dictionary.zig");
 const WordProvenance = dictionary_mod.WordProvenance;
 const WordDefinition = dictionary_mod.WordDefinition;
+
+const stack_effect_mod = @import("../stack_effect.zig");
+const StackEffect = stack_effect_mod.StackEffect;
+const StackEffectParam = stack_effect_mod.StackEffectParam;
 
 pub const primitives = [_]Primitive{
     .{ .name = "define-struct", .stack_effect = "name: descriptor markers --", .doc = "Define a struct type and its accessor words.", .func = nativeDefineStruct },
@@ -62,14 +67,14 @@ fn nativeDefineStruct(ctx: *Context) anyerror!void {
     const markers_slice = try markers_list.toOwnedSlice(alloc);
 
     const desc_val = try ctx.stack.pop();
-    const desc_map: *value_mod.MutableMap = switch (desc_val) {
+    const raw_desc_map: *value_mod.MutableMap = switch (desc_val) {
         .mutable_map => |m| m,
         else => {
             helpers.setTypeMismatchError(ctx, "mutable_map", desc_val);
             return error.TypeMismatch;
         },
     };
-    const fields_val = desc_map.get("fields") orelse return error.MissingField;
+    const fields_val = raw_desc_map.get("fields") orelse return error.MissingField;
     const fields_array = switch (fields_val) {
         .array => |arr| arr,
         else => {
@@ -77,24 +82,9 @@ fn nativeDefineStruct(ctx: *Context) anyerror!void {
             return error.TypeMismatch;
         },
     };
-
-    var fields_list = std.ArrayListUnmanaged([]const u8){};
-    for (fields_array) |f| {
-        const raw = switch (f) {
-            .string => |s| s,
-            .symbol => |s| s,
-            else => {
-                helpers.setTypeMismatchError(ctx, "string or symbol", f);
-                return error.TypeMismatch;
-            },
-        };
-        const field_name = if (raw.len > 1 and raw[raw.len - 1] == ':')
-            raw[0 .. raw.len - 1]
-        else
-            raw;
-        try fields_list.append(alloc, field_name);
-    }
-    const fields_slice = try fields_list.toOwnedSlice(alloc);
+    const parsed_fields = try struct_field_spec.parse(alloc, ctx, fields_array, "struct{");
+    const fields_slice = parsed_fields.names;
+    const field_types_slice = parsed_fields.types;
 
     const name_val = try ctx.stack.pop();
     const name = switch (name_val) {
@@ -105,16 +95,23 @@ fn nativeDefineStruct(ctx: *Context) anyerror!void {
         },
     };
 
+    const has_mutable = for (markers_slice) |mk| {
+        if (markers_mod.isMutableMarker(mk)) break true;
+    } else false;
+
+    const frozen_desc = try ctx.getOrCreateStructDescriptor(fields_slice, field_types_slice, has_mutable);
+
     const struct_type = try alloc.create(StructType);
     struct_type.* = .{
         .name = name,
         .fields = fields_slice,
+        .field_types = field_types_slice,
     };
     ctx.struct_type_count += 1;
 
     // Create a TypeValue for type-of lookups
     const tv = try alloc.create(value_mod.TypeValue);
-    tv.* = .{ .name = name, .descriptor = null };
+    tv.* = .{ .name = name, .descriptor = frozen_desc };
     struct_type.type_val = tv;
 
     // NAME: ( -- type ) - the struct type itself pushing a TypeValue
@@ -155,7 +152,8 @@ fn nativeDefineStruct(ctx: *Context) anyerror!void {
     const hash_instrs = try alloc.alloc(Instruction, 2);
     hash_instrs[0] = .{ .op = .{ .push_literal = .{ .struct_type = @constCast(struct_type) } }, .line = 0 };
     hash_instrs[1] = .{ .op = .{ .call_word = "native.struct-instance-to-hash" }, .line = 0 };
-    try virtual.registerHashDispatch(ctx, name, hash_instrs);
+    const struct_tv = struct_type.type_val orelse return error.TypeMismatch;
+    try virtual.registerHashDispatch(ctx, struct_tv, hash_instrs);
 
     // NAME?: ( val -- ? ) - type predicate
     const pred_name = try std.fmt.allocPrint(alloc, "{s}?", .{name});
@@ -168,9 +166,6 @@ fn nativeDefineStruct(ctx: *Context) anyerror!void {
     }
 
     // >>FIELD: ( instance value -- instance ) - field setter (only if mutable)
-    const has_mutable = for (markers_slice) |mk| {
-        if (markers_mod.isMutableMarker(mk)) break true;
-    } else false;
     if (has_mutable) {
         for (fields_slice, 0..) |field, i| {
             const setter_name = try std.fmt.allocPrint(alloc, ">>{s}", .{field});
@@ -197,10 +192,8 @@ fn nativeDefineStruct(ctx: *Context) anyerror!void {
         }
     }
     const gw_slice = try generated_words.toOwnedSlice(alloc);
-    try desc_map.put(alloc, "generated-words", .{ .array = gw_slice });
-    const frozen_desc: *value_mod.HashTable = @ptrCast(desc_map);
+    struct_tv.generated_words = gw_slice;
     try ctx.registerTypeDescriptor(name, frozen_desc);
-    struct_type.type_val.?.descriptor = frozen_desc;
 }
 
 /// Trampoline helper ( field1 .. fieldN struct-type -- instance )
@@ -214,6 +207,14 @@ fn makeStructInstanceHelper(ctx: *Context) anyerror!void {
     while (i > 0) {
         i -= 1;
         field_values[i] = try ctx.stack.pop();
+        if (st.field_types.len != 0) {
+            const expected_tv = st.field_types[i] orelse unreachable;
+            if (!helpers.valueMatchesType(ctx, field_values[i], expected_tv)) {
+                const actual_tv = helpers.resolveValueTypeValue(ctx, field_values[i]) orelse unreachable;
+                helpers.setErrorContext(ctx, "make-{s}: field '{s}' expects {s}, got {s}", .{ st.name, st.fields[i], expected_tv.name, actual_tv.name });
+                return error.TypeError;
+            }
+        }
     }
 
     const instance = try alloc.create(StructInstance);
@@ -242,6 +243,14 @@ fn hashToStructHelper(ctx: *Context) anyerror!void {
     const field_values = try alloc.alloc(Value, st.fields.len);
     for (st.fields, 0..) |field, i| {
         if (hash.get(field)) |val| {
+            if (st.field_types.len != 0) {
+                const expected_tv = st.field_types[i] orelse unreachable;
+                if (!helpers.valueMatchesType(ctx, val, expected_tv)) {
+                    const actual_tv = helpers.resolveValueTypeValue(ctx, val) orelse unreachable;
+                    helpers.setErrorContext(ctx, ">{s}: field '{s}' expects {s}, got {s}", .{ st.name, field, expected_tv.name, actual_tv.name });
+                    return error.TypeError;
+                }
+            }
             field_values[i] = val;
         } else {
             helpers.setErrorContext(ctx, "field '{s}' missing in hash for struct '{s}'", .{ field, st.name });
@@ -264,7 +273,7 @@ fn structTypePredicateHelper(ctx: *Context) anyerror!void {
 
     const val = try ctx.stack.pop();
     const is_instance = switch (val) {
-        .struct_instance => |si| si.struct_type == st,
+        .struct_instance => |si| si.struct_type.type_val.?.descriptor.? == st.type_val.?.descriptor.?,
         else => false,
     };
 
@@ -277,7 +286,7 @@ fn structFieldGetHelper(ctx: *Context) anyerror!void {
     const st = try helpers.popStructType(ctx);
     const inst = try helpers.popStructInstance(ctx);
 
-    if (inst.struct_type != st) {
+    if (inst.struct_type.type_val.?.descriptor.? != st.type_val.?.descriptor.?) {
         helpers.setErrorContext(ctx, "expected struct '{s}', got struct '{s}'", .{ st.name, inst.struct_type.name });
         return error.TypeMismatch;
     }
@@ -292,9 +301,18 @@ fn structFieldSetHelper(ctx: *Context) anyerror!void {
     const new_val = try ctx.stack.pop();
     const inst = try helpers.popStructInstance(ctx);
 
-    if (inst.struct_type != st) {
+    if (inst.struct_type.type_val.?.descriptor.? != st.type_val.?.descriptor.?) {
         helpers.setErrorContext(ctx, "expected struct '{s}', got struct '{s}'", .{ st.name, inst.struct_type.name });
         return error.TypeMismatch;
+    }
+
+    if (st.field_types.len != 0) {
+        const expected_tv = st.field_types[idx] orelse unreachable;
+        if (!helpers.valueMatchesType(ctx, new_val, expected_tv)) {
+            const actual_tv = helpers.resolveValueTypeValue(ctx, new_val) orelse unreachable;
+            helpers.setErrorContext(ctx, ">>{s}: field '{s}' expects {s}, got {s}", .{ st.fields[idx], st.fields[idx], expected_tv.name, actual_tv.name });
+            return error.TypeError;
+        }
     }
 
     inst.fields[idx] = new_val;
@@ -344,17 +362,16 @@ fn defineConstructor(ctx: *Context, name: []const u8, struct_type: *const Struct
     instrs[0] = .{ .op = .{ .push_literal = .{ .struct_type = @constCast(struct_type) } }, .line = 0 };
     instrs[1] = .{ .op = .{ .call_word = "native.make-struct-instance" }, .line = 0 };
 
-    const effect_str = try helpers.buildConstructorEffectStr(alloc, struct_type.fields, struct_type.name);
     try ctx.defineWord(name, .{
         .name = name,
-        .stack_effect = try helpers.makeSimpleEffect(alloc, effect_str),
+        .stack_effect = try buildConstructorEffect(alloc, struct_type),
         .markers = markers,
         .provenance = .{ .generator = "struct", .parent = struct_type.name, .role = "constructor" },
         .action = .{ .compound = instrs },
     });
 }
 
-// >NAME: ( hash -- instance ) - hash-to-struct converter
+// >NAME: ( hash -- instance ) - hash-to-struct converter (generic, extensible via method{)
 fn defineHashConverter(ctx: *Context, name: []const u8, struct_type: *const StructType, markers: []const *Marker) !void {
     const alloc = ctx.quotationAllocator();
 
@@ -362,14 +379,25 @@ fn defineHashConverter(ctx: *Context, name: []const u8, struct_type: *const Stru
     instrs[0] = .{ .op = .{ .push_literal = .{ .struct_type = @constCast(struct_type) } }, .line = 0 };
     instrs[1] = .{ .op = .{ .call_word = "native.hash-to-struct" }, .line = 0 };
 
+    const generic_markers = try alloc.alloc(*Marker, markers.len + 1);
+    for (markers, 0..) |mk, i| generic_markers[i] = mk;
+    generic_markers[markers.len] = @constCast(&markers_mod.generic_marker);
+
     const effect_str = try std.fmt.allocPrint(alloc, "hash -- {s}", .{struct_type.name});
     try ctx.defineWord(name, .{
         .name = name,
         .stack_effect = try helpers.makeSimpleEffect(alloc, effect_str),
-        .markers = markers,
+        .markers = generic_markers,
         .provenance = .{ .generator = "struct", .parent = struct_type.name, .role = "hash-converter" },
         .action = .{ .compound = instrs },
     });
+
+    const hash_tv = ctx.lookupBuiltinTypeValue("hash") orelse return;
+    try ctx.registerDispatch(.{
+        .dispatch_id = ctx.lookupWord(name).?.dispatch_id,
+        .type_a = hash_tv.descriptor.?,
+        .type_b = ctx.getDispatchUnarySentinel().descriptor.?,
+    }, .{ .body = .{ .quotation = instrs } }, true);
 }
 
 /// unmake-NAME: ( instance -- field1 field2 ... ) - positional destructor
@@ -441,22 +469,23 @@ fn defineFieldGetter(ctx: *Context, name: []const u8, struct_type: *const Struct
         break :blk false;
     } else false;
 
-    if (!is_generic) {
-        const generic_markers = try alloc.alloc(*Marker, 1);
-        generic_markers[0] = @constCast(&markers_mod.generic_marker);
+    const generic_markers = try alloc.alloc(*Marker, 1);
+    generic_markers[0] = @constCast(&markers_mod.generic_marker);
 
+    if (!is_generic) {
         try ctx.defineWord(name, .{
             .name = name,
-            .stack_effect = try helpers.makeSimpleEffect(alloc, "instance -- value"),
+            .stack_effect = try buildGetterEffect(alloc, struct_type, field_index),
             .markers = generic_markers,
             .action = .{ .compound = &.{} },
         });
     }
 
+    const type_tv = struct_type.type_val orelse return error.TypeMismatch;
     try ctx.registerDispatch(.{
-        .word_name = name,
-        .type_a = struct_type.name,
-        .type_b = dispatch_mod.unary_sentinel,
+        .dispatch_id = ctx.lookupWord(name).?.dispatch_id,
+        .type_a = type_tv.descriptor.?,
+        .type_b = ctx.getDispatchUnarySentinel().descriptor.?,
     }, .{
         .body = .{ .quotation = instrs },
         .provenance = .{ .generator = "struct", .parent = struct_type.name, .role = "getter", .field = field },
@@ -483,22 +512,23 @@ fn defineFieldSetter(ctx: *Context, name: []const u8, struct_type: *const Struct
         break :blk false;
     } else false;
 
-    if (!is_generic) {
-        const generic_markers = try alloc.alloc(*Marker, 1);
-        generic_markers[0] = @constCast(&markers_mod.generic_marker);
+    const generic_markers = try alloc.alloc(*Marker, 1);
+    generic_markers[0] = @constCast(&markers_mod.generic_marker);
 
+    if (!is_generic) {
         try ctx.defineWord(name, .{
             .name = name,
-            .stack_effect = try helpers.makeSimpleEffect(alloc, "instance value -- instance"),
+            .stack_effect = try buildSetterEffect(alloc, struct_type, field_index),
             .markers = generic_markers,
             .action = .{ .compound = &.{} },
         });
     }
 
+    const type_tv = struct_type.type_val orelse return error.TypeMismatch;
     try ctx.registerDispatch(.{
-        .word_name = name,
-        .type_a = struct_type.name,
-        .type_b = dispatch_mod.any_sentinel,
+        .dispatch_id = ctx.lookupWord(name).?.dispatch_id,
+        .type_a = type_tv.descriptor.?,
+        .type_b = ctx.getDispatchAnySentinel().descriptor.?,
     }, .{
         .body = .{ .quotation = instrs },
         .provenance = .{ .generator = "struct", .parent = struct_type.name, .role = "setter", .field = field },
@@ -509,7 +539,7 @@ pub fn getStructTypeFromMaker(ctx: *const Context, maker_name: []const u8) ?*con
     const word = ctx.lookupWord(maker_name) orelse return null;
     const instrs = switch (word.action) {
         .compound => |c| c,
-        .native => return null,
+        .native, .host_callback => return null,
     };
 
     if (instrs.len == 0) return null;
@@ -521,4 +551,58 @@ pub fn getStructTypeFromMaker(ctx: *const Context, maker_name: []const u8) ?*con
         },
         else => null,
     };
+}
+
+fn buildConstructorEffect(alloc: std.mem.Allocator, struct_type: *const StructType) !StackEffect {
+    const inputs = try alloc.alloc(StackEffectParam, struct_type.fields.len);
+    for (struct_type.fields, 0..) |field, i| {
+        inputs[i] = .{
+            .name = field,
+            .type_annotation = if (struct_type.field_types.len != 0) struct_type.field_types[i] else null,
+        };
+    }
+
+    const outputs = try alloc.alloc(StackEffectParam, 1);
+    outputs[0] = .{
+        .name = struct_type.name,
+        .type_annotation = struct_type.type_val,
+    };
+
+    return .{ .inputs = inputs, .outputs = outputs };
+}
+
+fn buildGetterEffect(alloc: std.mem.Allocator, struct_type: *const StructType, field_index: usize) !StackEffect {
+    const inputs = try alloc.alloc(StackEffectParam, 1);
+    inputs[0] = .{
+        .name = "instance",
+        .type_annotation = struct_type.type_val,
+    };
+
+    const outputs = try alloc.alloc(StackEffectParam, 1);
+    outputs[0] = .{
+        .name = struct_type.fields[field_index],
+        .type_annotation = if (struct_type.field_types.len != 0) struct_type.field_types[field_index] else null,
+    };
+
+    return .{ .inputs = inputs, .outputs = outputs };
+}
+
+fn buildSetterEffect(alloc: std.mem.Allocator, struct_type: *const StructType, field_index: usize) !StackEffect {
+    const inputs = try alloc.alloc(StackEffectParam, 2);
+    inputs[0] = .{
+        .name = "instance",
+        .type_annotation = struct_type.type_val,
+    };
+    inputs[1] = .{
+        .name = struct_type.fields[field_index],
+        .type_annotation = if (struct_type.field_types.len != 0) struct_type.field_types[field_index] else null,
+    };
+
+    const outputs = try alloc.alloc(StackEffectParam, 1);
+    outputs[0] = .{
+        .name = "instance",
+        .type_annotation = struct_type.type_val,
+    };
+
+    return .{ .inputs = inputs, .outputs = outputs };
 }

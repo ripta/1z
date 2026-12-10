@@ -14,10 +14,13 @@ const Marker = value_mod.Marker;
 const StructType = value_mod.StructType;
 const StructInstance = value_mod.StructInstance;
 const Task = @import("../task.zig").Task;
+const Channel = @import("../channel.zig").Channel;
+const dispatch_mod = @import("../dispatch.zig");
 
 const stack_effect_mod = @import("../stack_effect.zig");
 const StackEffect = stack_effect_mod.StackEffect;
 const StackEffectParam = stack_effect_mod.StackEffectParam;
+const TypeValue = value_mod.TypeValue;
 
 /// Create a stack effect from a raw string at runtime.
 /// Supports quotation annotations like "seq quot: ( elem -- elem' ) -- seq'"
@@ -104,6 +107,110 @@ pub fn makeSimpleEffect(allocator: Allocator, raw: []const u8) !StackEffect {
     };
 }
 
+/// Resolve the runtime TypeValue for an arbitrary value using the same rules as
+/// dispatch and `type-of`.
+pub fn resolveValueTypeValue(ctx: *Context, val: Value) ?*const TypeValue {
+    return dispatch_mod.dispatchTypeValue(val, ctx);
+}
+
+/// Check whether an actual type satisfies an expected type constraint. Supports anonymous union constraints
+/// on the expected type.
+pub fn typeMatchesConstraint(actual_tv: *const TypeValue, expected_tv: *const TypeValue) bool {
+    if (actual_tv == expected_tv) return true;
+
+    if (expected_tv.member_types) |members| {
+        for (members) |member_tv| {
+            if (typeMatchesConstraint(actual_tv, member_tv)) return true;
+        }
+        return false;
+    }
+
+    return false;
+}
+
+/// Check whether a value satisfies an expected type annotation.
+/// Supports `any`, enum parent types, and tagged base types.
+pub fn valueMatchesType(ctx: *Context, val: Value, expected_tv: *const TypeValue) bool {
+    if (ctx.any_type_sentinel) |any_tv| {
+        if (expected_tv == any_tv) return true;
+    }
+
+    const actual_tv = resolveValueTypeValue(ctx, val) orelse return false;
+    if (typeMatchesConstraint(actual_tv, expected_tv)) return true;
+
+    if (val == .tagged) {
+        if (val.tagged.tag.parent_type) |pt| {
+            if (typeMatchesConstraint(pt, expected_tv)) return true;
+        }
+        if (val.tagged.tag.base_type) |bt| {
+            if (typeMatchesConstraint(bt, expected_tv)) return true;
+        }
+    }
+
+    return false;
+}
+
+const testing = std.testing;
+
+test "valueMatchesType accepts values matching anonymous union members" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    const string_tv = ctx.lookupBuiltinTypeValue("string").?;
+    const union_tv = try ctx.getOrCreateAnonymousUnionTypeValue(&.{ string_tv, fixnum_tv });
+
+    try testing.expect(valueMatchesType(&ctx, .{ .fixnum = 42 }, union_tv));
+    try testing.expect(valueMatchesType(&ctx, .{ .string = "ok" }, union_tv));
+    try testing.expect(!valueMatchesType(&ctx, .{ .boolean = true }, union_tv));
+}
+
+test "typeMatchesConstraint accepts exact and anonymous union matches" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    const string_tv = ctx.lookupBuiltinTypeValue("string").?;
+    const boolean_tv = ctx.lookupBuiltinTypeValue("boolean").?;
+    const union_tv = try ctx.getOrCreateAnonymousUnionTypeValue(&.{ string_tv, fixnum_tv });
+
+    try testing.expect(typeMatchesConstraint(fixnum_tv, fixnum_tv));
+    try testing.expect(typeMatchesConstraint(fixnum_tv, union_tv));
+    try testing.expect(typeMatchesConstraint(string_tv, union_tv));
+    try testing.expect(!typeMatchesConstraint(boolean_tv, union_tv));
+}
+
+test "valueMatchesType preserves tagged parent and base type checks" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    const array_tv = ctx.lookupBuiltinTypeValue("array").?;
+
+    var parent_tv = TypeValue{ .name = "color", .descriptor = null };
+    var base_tv = TypeValue{ .name = "array(fixnum)", .descriptor = null };
+    const variant_virtual = try testing.allocator.create(value_mod.VirtualType);
+    defer testing.allocator.destroy(variant_virtual);
+    variant_virtual.* = .{
+        .name = "color:red",
+        .inner_type = "symbol",
+        .parent_type = &parent_tv,
+        .base_type = array_tv,
+    };
+
+    const tagged_inner = try testing.allocator.create(Value);
+    defer testing.allocator.destroy(tagged_inner);
+    tagged_inner.* = .{ .symbol = "red" };
+
+    const tagged = Value{ .tagged = .{
+        .tag = variant_virtual,
+        .inner = tagged_inner,
+    } };
+
+    try testing.expect(valueMatchesType(&ctx, tagged, &parent_tv));
+    try testing.expect(valueMatchesType(&ctx, tagged, array_tv));
+    try testing.expect(!valueMatchesType(&ctx, tagged, &base_tv));
+}
+
 // =============================================================================
 // Type utilities
 // =============================================================================
@@ -185,7 +292,7 @@ pub fn formatValueBrief(allocator: Allocator, val: Value, max_len: usize) ![]con
         .quotation => |q| std.fmt.allocPrint(allocator, "quotation[{d}]", .{q.instructions.len}),
         .hash => |h| std.fmt.allocPrint(allocator, "hash[{d}]", .{h.count()}),
         .vector => |v| std.fmt.allocPrint(allocator, "vector[{d}]", .{v.items.len}),
-        .byte_array => |b| std.fmt.allocPrint(allocator, "byte-array[{d}]", .{b.items.len}),
+        .byte_array => |b| std.fmt.allocPrint(allocator, "byte-array[{d}]", .{b.slice().len}),
         .set => |s| std.fmt.allocPrint(allocator, "set[{d}]", .{s.count()}),
         .mutable_map => |m| std.fmt.allocPrint(allocator, "mutable-map[{d}]", .{m.count()}),
         .stream => allocator.dupe(u8, "<stream>"),
@@ -333,7 +440,7 @@ pub fn popTask(ctx: *Context) !*Task {
     return popAs(.task, ctx);
 }
 
-pub fn popChannel(ctx: *Context) !*@import("../channel.zig").Channel {
+pub fn popChannel(ctx: *Context) !*Channel {
     return popAs(.channel, ctx);
 }
 

@@ -162,8 +162,15 @@ pub fn validateProtocolObligation(
 
             try validateTypedMethod(ctx, method_name, effect, type_name, protocol_name);
         } else {
-            const has_method = ctx.dispatch.lookupUnary(method_name, type_name) != null or
-                ctx.dispatch.lookupBinary(method_name, type_name, type_name) != null;
+            const type_tv = ctx.lookupTypeValueByName(type_name) orelse {
+                helpers.setErrorContext(ctx, "unknown type '{s}' in protocol validation", .{type_name});
+                return error.TypeMismatch;
+            };
+            const has_method = if (ctx.resolveDispatchId(method_name)) |did|
+                ctx.lookupUnaryDispatch(did, type_tv.descriptor.?) != null or
+                    ctx.lookupBinaryDispatch(did, type_tv.descriptor.?, type_tv.descriptor.?) != null
+            else
+                false;
 
             if (!has_method) {
                 throwProtocolError(ctx, type_name, method_name, protocol_name);
@@ -211,12 +218,19 @@ fn validateObligationSameTypeOnly(
             const effect = methods_array[i].stack_effect;
             i += 1;
 
-            if (isCrossTypeMethod(effect)) continue;
+            if (isCrossTypeMethod(ctx, effect)) continue;
 
             try validateTypedMethod(ctx, method_name, effect, type_name, protocol_name);
         } else {
-            const has_method = ctx.dispatch.lookupUnary(method_name, type_name) != null or
-                ctx.dispatch.lookupBinary(method_name, type_name, type_name) != null;
+            const type_tv = ctx.lookupTypeValueByName(type_name) orelse {
+                helpers.setErrorContext(ctx, "unknown type '{s}' in protocol validation", .{type_name});
+                return error.TypeMismatch;
+            };
+            const has_method = if (ctx.resolveDispatchId(method_name)) |did|
+                ctx.lookupUnaryDispatch(did, type_tv.descriptor.?) != null or
+                    ctx.lookupBinaryDispatch(did, type_tv.descriptor.?, type_tv.descriptor.?) != null
+            else
+                false;
 
             if (!has_method) {
                 throwProtocolError(ctx, type_name, method_name, protocol_name);
@@ -228,12 +242,12 @@ fn validateObligationSameTypeOnly(
 
 /// Returns true if the stack effect has any non-self type annotation,
 /// i.e., the `any` sentinel or a concrete type that is not `self`.
-fn isCrossTypeMethod(effect: StackEffect) bool {
+fn isCrossTypeMethod(ctx: *Context, effect: StackEffect) bool {
     const n_inputs = @min(effect.inputs.len, 2);
     for (0..n_inputs) |pos| {
         if (effect.inputs[pos].type_annotation) |tv| {
-            if (tv == &markers_mod.any_type_sentinel) return true;
-            if (tv != &markers_mod.self_type_sentinel) return true;
+            if (tv == ctx.getAnyTypeSentinel()) return true;
+            if (tv != ctx.getSelfTypeSentinel()) return true;
         }
     }
     return false;
@@ -251,40 +265,50 @@ fn validateTypedMethod(
 ) !void {
     const inputs = effect.inputs;
 
-    // Determine concrete type names for each input position, substituting sentinels
+    // Look up the TypeValue for the implementing type
+    const type_tv = ctx.lookupTypeValueByName(type_name) orelse {
+        helpers.setErrorContext(ctx, "unknown type '{s}' in protocol validation", .{type_name});
+        return error.TypeMismatch;
+    };
+
+    // Determine concrete TypeValues for each input position, substituting sentinels
     var has_any = false;
     var any_position: usize = 0;
-    var concrete_types: [2][]const u8 = .{ "", "" };
+    var concrete_types: [2]*const value_mod.TypeValue = .{ ctx.getDispatchUnarySentinel(), ctx.getDispatchUnarySentinel() };
     const n_inputs = @min(inputs.len, 2);
 
     for (0..n_inputs) |pos| {
         if (inputs[pos].type_annotation) |tv| {
-            if (tv == &markers_mod.self_type_sentinel) {
-                concrete_types[pos] = type_name;
-            } else if (tv == &markers_mod.any_type_sentinel) {
+            if (tv == ctx.getSelfTypeSentinel()) {
+                concrete_types[pos] = type_tv;
+            } else if (tv == ctx.getAnyTypeSentinel()) {
                 has_any = true;
                 any_position = pos;
-                concrete_types[pos] = dispatch_mod.any_sentinel;
+                concrete_types[pos] = ctx.getDispatchAnySentinel();
             } else {
-                concrete_types[pos] = tv.name;
+                concrete_types[pos] = tv;
             }
         } else {
             // Unannotated input -- treat as `self`
-            concrete_types[pos] = type_name;
+            concrete_types[pos] = type_tv;
         }
     }
 
     if (n_inputs == 0 or n_inputs == 1) {
         // Unary dispatch
-        const type_a = if (n_inputs == 1) concrete_types[0] else type_name;
+        const type_a = if (n_inputs == 1) concrete_types[0] else type_tv;
         if (!has_any) {
-            if (ctx.dispatch.lookupUnary(method_name, type_a) == null) {
+            const unary_did = ctx.resolveDispatchId(method_name) orelse {
+                throwProtocolError(ctx, type_name, method_name, protocol_name);
+                return error.UserThrown;
+            };
+            if (ctx.lookupUnaryDispatch(unary_did, type_a.descriptor.?) == null) {
                 throwProtocolError(ctx, type_name, method_name, protocol_name);
                 return error.UserThrown;
             }
         } else {
             // `any` in unary position: check that at least one entry exists
-            if (!hasAnyMatchingEntry(ctx, method_name, type_name, true, 0)) {
+            if (!hasAnyMatchingEntry(ctx, method_name, type_tv, true, 0)) {
                 throwProtocolError(ctx, type_name, method_name, protocol_name);
                 return error.UserThrown;
             }
@@ -292,14 +316,18 @@ fn validateTypedMethod(
     } else {
         // Binary dispatch
         if (!has_any) {
-            if (ctx.dispatch.lookupBinary(method_name, concrete_types[0], concrete_types[1]) == null) {
+            const binary_did = ctx.resolveDispatchId(method_name) orelse {
+                throwProtocolError(ctx, type_name, method_name, protocol_name);
+                return error.UserThrown;
+            };
+            if (ctx.lookupBinaryDispatch(binary_did, concrete_types[0].descriptor.?, concrete_types[1].descriptor.?) == null) {
                 throwProtocolError(ctx, type_name, method_name, protocol_name);
                 return error.UserThrown;
             }
         } else {
             // `any` in one position: check that at least one dispatch entry exists
             // where the non-any position matches the implementing type
-            if (!hasAnyMatchingEntry(ctx, method_name, type_name, false, any_position)) {
+            if (!hasAnyMatchingEntry(ctx, method_name, type_tv, false, any_position)) {
                 throwProtocolError(ctx, type_name, method_name, protocol_name);
                 return error.UserThrown;
             }
@@ -312,7 +340,7 @@ fn validateTypedMethod(
 fn hasAnyMatchingEntry(
     ctx: *Context,
     method_name: []const u8,
-    type_name: []const u8,
+    type_tv: *const value_mod.TypeValue,
     is_unary: bool,
     any_position: usize,
 ) bool {
@@ -322,26 +350,26 @@ fn hasAnyMatchingEntry(
 
     for (keys) |key| {
         if (is_unary) {
-            if (std.mem.eql(u8, key.type_b, dispatch_mod.unary_sentinel)) {
-                if (std.mem.eql(u8, key.type_a, type_name) or
-                    std.mem.eql(u8, key.type_a, dispatch_mod.any_sentinel))
+            if (key.type_b == ctx.getDispatchUnarySentinel().descriptor.?) {
+                if (key.type_a == type_tv.descriptor.? or
+                    key.type_a == ctx.getDispatchAnySentinel().descriptor.?)
                 {
                     return true;
                 }
             }
         } else {
-            if (std.mem.eql(u8, key.type_b, dispatch_mod.unary_sentinel)) continue;
+            if (key.type_b == ctx.getDispatchUnarySentinel().descriptor.?) continue;
             if (any_position == 0) {
                 // any is first position, self must be in second
-                if (std.mem.eql(u8, key.type_b, type_name) or
-                    std.mem.eql(u8, key.type_b, dispatch_mod.any_sentinel))
+                if (key.type_b == type_tv.descriptor.? or
+                    key.type_b == ctx.getDispatchAnySentinel().descriptor.?)
                 {
                     return true;
                 }
             } else {
                 // any is second position, self must be in first
-                if (std.mem.eql(u8, key.type_a, type_name) or
-                    std.mem.eql(u8, key.type_a, dispatch_mod.any_sentinel))
+                if (key.type_a == type_tv.descriptor.? or
+                    key.type_a == ctx.getDispatchAnySentinel().descriptor.?)
                 {
                     return true;
                 }

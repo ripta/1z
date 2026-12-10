@@ -1,0 +1,132 @@
+=== tai-timestamp type ===
+Stack: [ ]
+PASS: type-name is tai-timestamp
+Stack: [ ]
+PASS: tai-timestamp? returns true
+Stack: [ ]
+PASS: timestamp? on tai-timestamp is false
+Stack: [ ]
+PASS: tai-timestamp? on timestamp is false
+Stack: [ ]
+=== tai-timestamp accessors ===
+Stack: [ ]
+PASS: tai-timestamp-sec
+Stack: [ ]
+PASS: tai-timestamp-nsec
+Stack: [ ]
+=== >tai-timestamp known offsets ===
+Stack: [ ]
+PASS: epoch: TAI sec = 10
+Stack: [ ]
+PASS: epoch: nsec preserved
+Stack: [ ]
+PASS: 1972-07-01: offset 11
+Stack: [ ]
+PASS: 1999-01-01: offset 32
+Stack: [ ]
+PASS: 2000-01-01: offset 32
+Stack: [ ]
+PASS: 2017-01-01: offset 37
+Stack: [ ]
+PASS: nsec preserved in >tai-timestamp
+Stack: [ ]
+=== >timestamp round-trip ===
+Stack: [ ]
+PASS: round-trip epoch sec
+Stack: [ ]
+PASS: round-trip epoch nsec
+Stack: [ ]
+PASS: round-trip 1972-07-01 sec
+Stack: [ ]
+PASS: round-trip 2000-01-01 sec
+Stack: [ ]
+PASS: round-trip 2000-01-01 nsec
+Stack: [ ]
+PASS: round-trip 2017-01-01 sec
+Stack: [ ]
+=== boundary cases ===
+Stack: [ ]
+PASS: pre-1972: offset 10
+Stack: [ ]
+PASS: at 1972-01-01: offset 10
+Stack: [ ]
+PASS: just before 1972-07-01: offset 10
+Stack: [ ]
+PASS: future: offset 37
+Stack: [ ]
+PASS: future round-trip
+Stack: [ ]
+=== inspect ===
+Stack: [ ]
+PASS: inspect format
+Stack: [ ]
+=== tai-timestamp + duration ===
+Stack: [ ]
+Stack: [ <tai-timestamp tai-inner{ tai-sec: 1005 tai-nsec: 0 }> ]
+PASS: tai + 5s: sec
+Stack: [ <tai-timestamp tai-inner{ tai-sec: 1005 tai-nsec: 0 }> ]
+PASS: tai + 5s: nsec
+Stack: [ ]
+Stack: [ <tai-timestamp tai-inner{ tai-sec: 1000 tai-nsec: 500000000 }> ]
+PASS: tai + 500ms: sec
+Stack: [ <tai-timestamp tai-inner{ tai-sec: 1000 tai-nsec: 500000000 }> ]
+PASS: tai + 500ms: nsec
+Stack: [ ]
+Stack: [ <tai-timestamp tai-inner{ tai-sec: 1001 tai-nsec: 100000000 }> ]
+PASS: tai nsec overflow: sec
+Stack: [ <tai-timestamp tai-inner{ tai-sec: 1001 tai-nsec: 100000000 }> ]
+PASS: tai nsec overflow: nsec
+Stack: [ ]
+Stack: [ <tai-timestamp tai-inner{ tai-sec: 1005 tai-nsec: 0 }> ]
+PASS: duration + tai: sec
+Stack: [ ]
+=== tai-timestamp - duration ===
+Stack: [ ]
+Stack: [ <tai-timestamp tai-inner{ tai-sec: 997 tai-nsec: 500000000 }> ]
+PASS: tai - 3s: sec
+Stack: [ <tai-timestamp tai-inner{ tai-sec: 997 tai-nsec: 500000000 }> ]
+PASS: tai - 3s: nsec
+Stack: [ ]
+Stack: [ <tai-timestamp tai-inner{ tai-sec: 999 tai-nsec: 900000000 }> ]
+PASS: tai nsec underflow: sec
+Stack: [ <tai-timestamp tai-inner{ tai-sec: 999 tai-nsec: 900000000 }> ]
+PASS: tai nsec underflow: nsec
+Stack: [ ]
+=== tai-timestamp - tai-timestamp ===
+Stack: [ ]
+Stack: [ <duration 10000000000> ]
+PASS: tai - tai is duration
+Stack: [ <duration 10000000000> ]
+PASS: tai - tai = 10s in nanos
+Stack: [ ]
+Stack: [ <duration 300000000> ]
+PASS: tai sub-second diff
+Stack: [ ]
+=== tai-timestamp comparison ===
+Stack: [ ]
+PASS: equal tai-timestamps
+Stack: [ ]
+PASS: unequal tai-timestamps
+Stack: [ ]
+PASS: unequal nsec
+Stack: [ ]
+PASS: tai < by sec
+Stack: [ ]
+PASS: tai not < by sec
+Stack: [ ]
+PASS: tai < by nsec
+Stack: [ ]
+PASS: tai > by sec
+Stack: [ ]
+PASS: tai not > by sec
+Stack: [ ]
+PASS: tai > by nsec
+Stack: [ ]
+=== tai-now ===
+Stack: [ ]
+PASS: tai-now returns tai-timestamp
+Stack: [ ]
+PASS: tai-now sec is positive
+Stack: [ ]
+PASS: consecutive tai-now is monotonic
+Stack: [ ]
