@@ -18,6 +18,9 @@ const jit_dispatch_mod = @import("jit_dispatch.zig");
 const JitDispatchTable = jit_dispatch_mod.JitDispatchTable;
 const JitEntry = jit_dispatch_mod.JitEntry;
 
+const pic_mod = @import("pic.zig");
+const dispatch_mod = @import("dispatch.zig");
+
 const Context = @import("context.zig").Context;
 const bail_stats_mod = @import("bail_stats.zig");
 const stack_effect_mod = @import("stack_effect.zig");
@@ -160,11 +163,17 @@ pub const UncompiledQuotation = struct {
     c_name: []const u8,
 };
 
+pub const PicStats = struct {
+    sites_attempted: u32 = 0,
+    sites_emitted: u32 = 0,
+};
+
 pub const CodegenDiagnostics = struct {
     uncompiled_words: []const []const u8 = &.{},
     uncompiled_quotations: []const UncompiledQuotation = &.{},
     quotation_fallbacks: []const QuotationFallbackWarning = &.{},
     prelude_stats: PreludeStats = .{},
+    pic_stats: PicStats = .{},
     resolved_interpreter_fallback: ?InterpreterFallbackMode = null,
     has_interpreter_callbacks: bool = false,
 };
@@ -202,6 +211,10 @@ pub const AotWordDesc = struct {
     /// so that non-prelude words calling them are not rejected, but they
     /// must not enter compiled_names or be trial-compiled.
     is_native: bool = false,
+    /// Address of the native function for native generic words.
+    /// Used by the AOT resolver to populate ResolvedWord.native_fn_ptr
+    /// so emitInlinePicCheck can fire at generic call sites.
+    native_fn_ptr: ?usize = null,
     /// Full stack effect declaration for this word. Used by the compiler
     /// to track stack shapes through quotation calls.
     stack_effect: ?StackEffect = null,
@@ -209,6 +222,10 @@ pub const AotWordDesc = struct {
     /// never-returns marker). The compiler emits terminal control flow
     /// instead of continuing in the current block after the call.
     never_returns: bool = false,
+    /// Snapshot of interpreter PIC data for this word's instructions.
+    /// Captured during freeze so the AOT compiler can emit inline type
+    /// checks preseeded from interpreter profiling.
+    pic_snapshot: ?*pic_mod.PicTable = null,
 };
 
 const supported_binary_ops = [_][]const u8{ "+", "-", "*", "/", "div", "rem", "%" };
@@ -583,6 +600,37 @@ const DispatchLayout = struct {
     }
 };
 
+/// Offsets for loading ctx.dispatch.generation at runtime.
+const DispatchGenerationLayout = struct {
+    var dispatch_offset: usize = 0;
+    var generation_offset: usize = 0;
+    var initialized: bool = false;
+
+    fn ensureInit() void {
+        if (initialized) return;
+        dispatch_offset = @offsetOf(Context, "dispatch");
+        generation_offset = @offsetOf(dispatch_mod.DispatchTable, "generation");
+        initialized = true;
+    }
+};
+
+/// Given a dispatch descriptor pointer, search the builtin_type_array to find
+/// which Value tag it corresponds to. Returns null for non-builtin types
+/// (tagged, struct_instance, resource with instance-specific descriptors).
+fn reverseMapDescriptorToTag(
+    interp_ctx: *const Context,
+    descriptor: *const HashTable,
+) ?std.meta.Tag(Value) {
+    for (interp_ctx.builtin_type_array, 0..) |slot, i| {
+        if (slot) |tv| {
+            if (tv.descriptor) |desc| {
+                if (desc == descriptor) return @enumFromInt(i);
+            }
+        }
+    }
+    return null;
+}
+
 // =============================================================================
 // Emit helpers
 // =============================================================================
@@ -878,8 +926,8 @@ fn emitPerOperationFallback(
 
     // Call the polymorphic native: use jitNativeCall when a function pointer
     // is available (JIT mode), jitInterpretedCall with word_id otherwise (AOT).
-    if (resolved.native_fn_ptr) |fn_ptr| {
-        const fn_ptr_const = c.ir_const_addr(ctx, fn_ptr);
+    if (!state.aot_mode and resolved.native_fn_ptr != null) {
+        const fn_ptr_const = c.ir_const_addr(ctx, resolved.native_fn_ptr.?);
         const call_result = c._ir_CALL_2(ctx, c.IR_I32, state.native_call_fn, ctx_val, fn_ptr_const);
         emitCallbackPostCheck(state, call_result, call_result, null, .{ .named = .{ .name = op_name, .line = line } });
     } else {
@@ -1364,6 +1412,14 @@ const CompileState = struct {
     refresh_stack_fn: c.ir_ref = c.IR_UNUSED,
     validate_params_fn: c.ir_ref = c.IR_UNUSED,
     interp_ctx: ?*const Context = null,
+    /// Interpreter PIC table for the word being compiled. Each instruction
+    /// index maps to a PolymorphicCache recording observed type pairs.
+    /// Read at compile time to emit inline type-check-and-branch IR.
+    pic_table: ?*pic_mod.PicTable = null,
+    pic_dispatch_fn: c.ir_ref = c.IR_UNUSED,
+    pic_native_call_fn: c.ir_ref = c.IR_UNUSED,
+    pic_match_fn: c.ir_ref = c.IR_UNUSED,
+    pic_stats: ?*PicStats = null,
     error_propagate_status: c.ir_ref = c.IR_UNUSED,
     self_name: ?[]const u8 = null,
     loop_begin_ref: c.ir_ref = c.IR_UNUSED,
@@ -4752,7 +4808,17 @@ fn compileInstructions(
                             emitParamValidation(state, eff_ptr);
                         }
 
-                        emitNativeWordCall(state, ctx_val, name, resolved, instr.line);
+                        // Try inline PIC (from interpreter profiling) or
+                        // dispatch-table-driven inline checks (from frozen
+                        // dispatch table) before falling back to generic
+                        // native call. Both include the slow-path fallback
+                        // internally, so when either succeeds no separate
+                        // call is needed.
+                        if (!emitInlinePicCheck(state, idx, ctx_val, name, resolved, effective_in, instr.line) and
+                            !emitInlineDispatchTableCheck(state, ctx_val, name, resolved, effective_in, instr.line))
+                        {
+                            emitNativeWordCall(state, ctx_val, name, resolved, instr.line);
+                        }
 
                         if (exitFallsThrough(state.exit_kind)) {
                             // Adjust abstract stack by specialized effect
@@ -4995,6 +5061,7 @@ const PreScanFlags = struct {
     needs_native_call: bool = false,
     needs_param_validation: bool = false,
     needs_poly_fallback: bool = false,
+    needs_pic_dispatch: bool = false,
 
     fn needsErrorPropagation(self: PreScanFlags) bool {
         return self.needs_error_handling or self.needs_safepoint or
@@ -5079,8 +5146,22 @@ pub fn compileWord(
     mutual_group: ?[]const []const u8,
     stack_effect: ?*const StackEffect,
 ) IrCodegenError!CompiledWord {
-    const discovered = try compileWordPass(instructions, input_count, output_count, resolver, self_name, interp_ctx, mutual_group, stack_effect, null);
-    const second = try compileWordPass(instructions, input_count, output_count, resolver, self_name, interp_ctx, mutual_group, stack_effect, discovered.peak_stack_depth);
+    return compileWordWithPicSnapshot(instructions, input_count, output_count, resolver, self_name, null, interp_ctx, mutual_group, stack_effect);
+}
+
+pub fn compileWordWithPicSnapshot(
+    instructions: []const Instruction,
+    input_count: u8,
+    output_count: u8,
+    resolver: ?WordResolver,
+    self_name: ?[]const u8,
+    pic_table: ?*pic_mod.PicTable,
+    interp_ctx: ?*const Context,
+    mutual_group: ?[]const []const u8,
+    stack_effect: ?*const StackEffect,
+) IrCodegenError!CompiledWord {
+    const discovered = try compileWordPass(instructions, input_count, output_count, resolver, self_name, pic_table, interp_ctx, mutual_group, stack_effect, null);
+    const second = try compileWordPass(instructions, input_count, output_count, resolver, self_name, pic_table, interp_ctx, mutual_group, stack_effect, discovered.peak_stack_depth);
     return second.compiled orelse IrCodegenError.CompilationFailed;
 }
 
@@ -5095,6 +5176,7 @@ fn compileWordPass(
     output_count: u8,
     resolver: ?WordResolver,
     self_name: ?[]const u8,
+    pic_table: ?*pic_mod.PicTable,
     interp_ctx: ?*const Context,
     mutual_group: ?[]const []const u8,
     stack_effect: ?*const StackEffect,
@@ -5300,6 +5382,7 @@ fn compileWordPass(
         .refresh_stack_fn = refresh_stack_fn,
         .validate_params_fn = validate_params_fn,
         .interp_ctx = interp_ctx,
+        .pic_table = pic_table,
         .error_propagate_status = error_propagate_status,
         .type_mismatch_error_fn = type_mismatch_error_fn,
         .overflow_error_fn = overflow_error_fn,
@@ -5595,8 +5678,11 @@ pub fn emitWordCAot(
     stack_effect: ?*const StackEffect,
     reason_out: ?*?NotCompilableReason,
     quotation_id_map: ?*const std.AutoHashMapUnmanaged(usize, u32),
+    pic_table: ?*pic_mod.PicTable,
+    interp_ctx: ?*const Context,
+    pic_stats_out: ?*PicStats,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
-    return emitWordCAotWithCName(instructions, input_count, output_count, name, null, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, reason_out, quotation_id_map);
+    return emitWordCAotWithCName(instructions, input_count, output_count, name, null, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, reason_out, quotation_id_map, pic_table, interp_ctx, pic_stats_out);
 }
 
 /// Like emitWordCAot but with a pre-mangled C function name override.
@@ -5618,15 +5704,18 @@ fn emitWordCAotWithCName(
     stack_effect: ?*const StackEffect,
     reason_out: ?*?NotCompilableReason,
     quotation_id_map: ?*const std.AutoHashMapUnmanaged(usize, u32),
+    pic_table: ?*pic_mod.PicTable,
+    interp_ctx: ?*const Context,
+    pic_stats_out: ?*PicStats,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
     var reason: ?NotCompilableReason = null;
-    const discovered = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, null, &reason, quotation_id_map) catch |err| {
+    const discovered = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, null, &reason, quotation_id_map, pic_table, interp_ctx, null) catch |err| {
         if (reason_out) |ro| ro.* = reason;
         return err;
     };
     if (discovered.body) |b| allocator.free(b);
     reason = null;
-    const result = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, discovered.peak_stack_depth, &reason, quotation_id_map) catch |err| {
+    const result = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, discovered.peak_stack_depth, &reason, quotation_id_map, pic_table, interp_ctx, pic_stats_out) catch |err| {
         if (reason_out) |ro| ro.* = reason;
         return err;
     };
@@ -5655,6 +5744,9 @@ fn emitWordCAotPass(
     known_peak: ?u32,
     nc_reason_out: ?*?NotCompilableReason,
     quotation_id_map: ?*const std.AutoHashMapUnmanaged(usize, u32),
+    pic_table: ?*pic_mod.PicTable,
+    interp_ctx_param: ?*const Context,
+    pic_stats_out: ?*PicStats,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)!EmitWordCAotPassResult {
     ValueLayout.ensureInit();
 
@@ -5739,6 +5831,16 @@ fn emitWordCAotPass(
 
     const interpreted_call_fn = if (scan_flags.needs_dispatch or scan_flags.needs_native_call or scan_flags.needs_poly_fallback)
         c.ir_const_func(&ctx, c.ir_str(&ctx, "jitInterpretedCall"), proto_3arg)
+    else
+        c.IR_UNUSED;
+
+    const proto_4arg = c.ir_proto_4(&ctx, 0, c.IR_I32, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR);
+    const pic_dispatch_fn = if (scan_flags.needs_native_call or interp_ctx_param != null)
+        c.ir_const_func(&ctx, c.ir_str(&ctx, "jitPicDispatch"), proto_4arg)
+    else
+        c.IR_UNUSED;
+    const pic_match_fn = if (scan_flags.needs_native_call or interp_ctx_param != null)
+        c.ir_const_func(&ctx, c.ir_str(&ctx, "jitPicTopTagsMatch"), proto_3arg)
     else
         c.IR_UNUSED;
 
@@ -5862,8 +5964,13 @@ fn emitWordCAotPass(
         .iterator_fn = iterator_fn,
         .native_call_fn = native_call_fn,
         .interpreted_call_fn = interpreted_call_fn,
+        .pic_dispatch_fn = pic_dispatch_fn,
+        .pic_match_fn = pic_match_fn,
         .refresh_stack_fn = refresh_stack_fn,
         .validate_params_fn = validate_params_fn,
+        .pic_table = pic_table,
+        .pic_stats = pic_stats_out,
+        .interp_ctx = interp_ctx_param,
         .error_propagate_status = error_propagate_status,
         .type_mismatch_error_fn = type_mismatch_error_fn,
         .overflow_error_fn = overflow_error_fn,
@@ -5991,6 +6098,7 @@ pub fn emitProgramC(
     interpreter_fallback: InterpreterFallbackMode,
     lock_interpreter_setting: bool,
     diagnostics: *CodegenDiagnostics,
+    interp_ctx: ?*const Context,
     allocator: Allocator,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .{};
@@ -6026,6 +6134,8 @@ pub fn emitProgramC(
     try out.appendSlice(allocator, "extern int32_t jitWithParameter(uintptr_t ctx);\n");
     try out.appendSlice(allocator, "extern int32_t jitIteratorOp(uintptr_t ctx, uintptr_t opcode);\n");
     try out.appendSlice(allocator, "extern int32_t jitNativeCall(uintptr_t ctx, uintptr_t fn_ptr);\n");
+    try out.appendSlice(allocator, "extern int32_t jitPicTopTagsMatch(uintptr_t ctx, uintptr_t tag_a, uintptr_t tag_b);\n");
+    try out.appendSlice(allocator, "extern int32_t jitPicDispatch(uintptr_t ctx, uintptr_t word_id, uintptr_t tag_a, uintptr_t tag_b);\n");
     try out.appendSlice(allocator, "extern int32_t jitInterpretedCall(uintptr_t ctx, uintptr_t word_id, uintptr_t line);\n");
     try out.appendSlice(allocator, "extern int32_t jitRefreshStack(uintptr_t jit_ctx);\n");
     try out.appendSlice(allocator, "extern int32_t jitEnsureStackCapacity(uintptr_t jit_ctx, uintptr_t needed);\n");
@@ -6086,6 +6196,7 @@ pub fn emitProgramC(
                 .input_count = entry.input_count,
                 .output_count = entry.output_count,
                 .never_returns = entry.never_returns,
+                .native_fn_ptr = entry.native_fn_ptr,
             };
             if (entry.stack_effect) |*eff| {
                 if (stack_effect_mod.hasAnyRowVariable(eff.*)) {
@@ -6130,6 +6241,9 @@ pub fn emitProgramC(
             if (w.stack_effect != null) &w.stack_effect.? else null,
             &reason,
             null,
+            w.pic_snapshot,
+            interp_ctx,
+            null,
         ) catch |err| {
             if (reason) |r| {
                 try failure_reasons.put(allocator, w.name, r);
@@ -6162,6 +6276,9 @@ pub fn emitProgramC(
             allocator,
             null,
             null,
+            null,
+            null,
+            interp_ctx,
             null,
         ) catch continue;
         allocator.free(trial);
@@ -6201,6 +6318,8 @@ pub fn emitProgramC(
     var actually_compiled: std.AutoHashMapUnmanaged(u32, void) = .{};
     defer actually_compiled.deinit(allocator);
 
+    var pic_stats = PicStats{};
+
     for (words) |*w| {
         if (!compilable_names.contains(w.name)) continue;
         const raw_body = emitWordCAot(
@@ -6218,6 +6337,9 @@ pub fn emitProgramC(
             if (w.stack_effect != null) &w.stack_effect.? else null,
             null,
             &quotation_id_map,
+            w.pic_snapshot,
+            interp_ctx,
+            &pic_stats,
         ) catch |err| switch (err) {
             error.NotCompilable => continue,
             else => return err,
@@ -6253,6 +6375,9 @@ pub fn emitProgramC(
             null,
             null,
             &quotation_id_map,
+            null,
+            interp_ctx,
+            null,
         ) catch |err| switch (err) {
             error.NotCompilable => continue,
             else => return err,
@@ -6262,6 +6387,8 @@ pub fn emitProgramC(
         try compiled_quotation_bodies.append(allocator, .{ .id = q.quotation_id, .body = body });
         q.compiled = true;
     }
+
+    diagnostics.pic_stats = pic_stats;
 
     // Collect quotation fallback warnings for all words with stack effects.
     {
@@ -6882,6 +7009,261 @@ fn emitSafepointCall(state: *CompileState) void {
     emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
 }
 
+/// A compile-time-filtered PIC entry ready for inline emission.
+const InlinePicEntry = struct {
+    tag_a: std.meta.Tag(Value),
+    tag_b: std.meta.Tag(Value),
+    native_fn_ptr: usize,
+};
+
+/// Emit inline type-check-and-branch IR for a set of qualified PIC entries.
+/// Shared between PIC-sourced and dispatch-table-sourced inline checks.
+/// Returns true if at least one entry was emitted.
+fn emitInlinePicEntries(
+    state: *CompileState,
+    ctx_val: c.ir_ref,
+    name: []const u8,
+    resolved: ResolvedWord,
+    line: usize,
+    qualified: []const InlinePicEntry,
+    generation: u32,
+) bool {
+    if (qualified.len == 0) return false;
+
+    // In AOT mode, pic_dispatch_fn is pre-allocated in the prologue
+    // (emitWordCAotPass). In JIT mode, pic_native_call_fn is allocated
+    // lazily here on first use.
+    if (!state.aot_mode and state.pic_native_call_fn == c.IR_UNUSED) {
+        state.pic_native_call_fn = c.ir_const_addr(state.ctx, @intFromPtr(&jitPicNativeCall));
+    }
+
+    const ictx = state.ctx;
+    ValueLayout.ensureInit();
+    DispatchGenerationLayout.ensureInit();
+
+    // --- Generation guard ---
+    // Load ctx.dispatch.generation at runtime and compare against the
+    // compile-time value. If the dispatch table was modified since
+    // capture, skip inline checks.
+    const dispatch_off = c.ir_const_addr(ictx, DispatchGenerationLayout.dispatch_offset);
+    const dispatch_addr = c.ir_fold2(ictx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), ctx_val, dispatch_off);
+    const gen_off = c.ir_const_addr(ictx, DispatchGenerationLayout.generation_offset);
+    const gen_addr = c.ir_fold2(ictx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), dispatch_addr, gen_off);
+    const runtime_gen = c._ir_LOAD(ictx, c.IR_U32, gen_addr);
+    const compile_gen = c.ir_const_u32(ictx, generation);
+    const gen_matches = c.ir_fold2(ictx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), runtime_gen, compile_gen);
+    const if_gen = c._ir_IF(ictx, gen_matches);
+
+    // --- Cold path: generation mismatch → slow dispatch ---
+    c._ir_IF_FALSE_cold(ictx, if_gen);
+    {
+        emitNativeWordCall(state, ctx_val, name, resolved, line);
+    }
+    const end_gen_miss = c._ir_END(ictx);
+
+    // --- Hot path: generation matches → try entries ---
+    c._ir_IF_TRUE(ictx, if_gen);
+
+    // In AOT mode, use the pre-allocated named extern reference.
+    // In JIT mode, bake the function pointer address directly.
+    const pic_match_fn = if (state.pic_match_fn != c.IR_UNUSED)
+        state.pic_match_fn
+    else
+        c.ir_const_addr(ictx, @intFromPtr(&jitPicTopTagsMatch));
+
+    // Emit nested type checks for each qualified entry. The pattern
+    // is a chain of IF/TRUE/FALSE with the slow path at the innermost FALSE.
+    // Collect END refs from each branch for the final MERGE.
+    var end_refs: [pic_mod.max_pic_entries + 1]c.ir_ref = .{c.IR_UNUSED} ** (pic_mod.max_pic_entries + 1);
+    var end_count: usize = 0;
+
+    // Save state refs before entering branches, since each branch's
+    // emitCallbackPostCheck will update them independently.
+    const saved_items_ptr = state.items_ptr;
+    const saved_base_addr = state.base_addr;
+
+    for (qualified) |entry| {
+        const tag_a_const = c.ir_const_addr(ictx, @intFromEnum(entry.tag_a));
+        const tag_b_const = c.ir_const_addr(ictx, @intFromEnum(entry.tag_b));
+        const match_status = c._ir_CALL_3(ictx, c.IR_I32, pic_match_fn, ctx_val, tag_a_const, tag_b_const);
+        const matched = c.ir_fold2(ictx, c.IR_OPT(c.IR_NE, c.IR_BOOL), match_status, state.ok_status);
+        const if_match = c._ir_IF(ictx, matched);
+
+        // Hit path: call the cached native method body directly
+        c._ir_IF_TRUE(ictx, if_match);
+        {
+            if (state.aot_mode) {
+                // AOT: can't bake function pointers; dispatch via
+                // jitPicDispatch with the pre-verified type tags.
+                const word_id_const = c.ir_const_addr(ictx, resolved.word_id);
+                const tag_a_int = c.ir_const_addr(ictx, @intFromEnum(entry.tag_a));
+                const tag_b_int = c.ir_const_addr(ictx, @intFromEnum(entry.tag_b));
+                const call_result = c._ir_CALL_4(ictx, c.IR_I32, state.pic_dispatch_fn, ctx_val, word_id_const, tag_a_int, tag_b_int);
+                emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
+            } else {
+                const fn_ptr_const = c.ir_const_addr(ictx, entry.native_fn_ptr);
+                const name_ptr_const = c.ir_const_addr(ictx, @intFromPtr(name.ptr));
+                const name_len_const = c.ir_const_addr(ictx, name.len);
+                const call_result = c._ir_CALL_4(ictx, c.IR_I32, state.pic_native_call_fn, ctx_val, fn_ptr_const, name_ptr_const, name_len_const);
+                emitCallbackPostCheck(state, call_result, call_result, null, .{ .named = .{ .name = name, .line = line } });
+            }
+            // Restore state for next branch
+            state.items_ptr = saved_items_ptr;
+            state.base_addr = saved_base_addr;
+        }
+        end_refs[end_count] = c._ir_END(ictx);
+        end_count += 1;
+
+        // Miss path: continue to next entry (or fall through to slow path)
+        c._ir_IF_FALSE(ictx, if_match);
+    }
+
+    // Innermost miss: slow path, call the generic native function
+    {
+        emitNativeWordCall(state, ctx_val, name, resolved, line);
+        state.items_ptr = saved_items_ptr;
+        state.base_addr = saved_base_addr;
+    }
+    end_refs[end_count] = c._ir_END(ictx);
+    end_count += 1;
+
+    // Merge all hit branches + slow path
+    if (end_count == 2) {
+        c._ir_MERGE_2(ictx, end_refs[0], end_refs[1]);
+    } else {
+        var merge_inputs: [pic_mod.max_pic_entries + 1]c.ir_ref = undefined;
+        for (0..end_count) |i| merge_inputs[i] = end_refs[i];
+        c._ir_MERGE_N(ictx, @intCast(end_count), &merge_inputs);
+    }
+    const end_gen_hot = c._ir_END(ictx);
+
+    // --- Final merge: generation hot + generation miss ---
+    c._ir_MERGE_2(ictx, end_gen_hot, end_gen_miss);
+
+    // After merging branches that each refreshed the stack pointer
+    // independently, re-LOAD to get refs that dominate this point.
+    if (state.refresh_stack_fn != c.IR_UNUSED) {
+        refreshCachedStackPointer(state);
+    }
+
+    if (state.pic_stats) |ps| ps.sites_emitted += 1;
+    return true;
+}
+
+/// Try to emit inline PIC type checks at a generic call site. Reads the
+/// interpreter PIC data for instruction `idx` and emits tag-check-and-branch
+/// IR for entries that can be inlined (builtin types, native_fn bodies, no
+/// unwrap). Includes the fallback slow path; returns true if emission
+/// succeeded (caller should NOT emit a separate native call).
+///
+/// Returns false if no inline PIC is possible (no PIC data, no qualifying
+/// entries, unsupported configuration). The caller then falls through to the
+/// standard emitNativeWordCall path.
+fn emitInlinePicCheck(
+    state: *CompileState,
+    idx: usize,
+    ctx_val: c.ir_ref,
+    name: []const u8,
+    resolved: ResolvedWord,
+    effective_in: u8,
+    line: usize,
+) bool {
+    const pic_table = state.pic_table orelse return false;
+    const interp_ctx = state.interp_ctx orelse return false;
+    if (idx >= pic_table.entries.len) return false;
+    if (resolved.never_returns) return false;
+    if (effective_in < 2) return false;
+
+    const cache = pic_table.entries[idx];
+    if (cache.megamorphic or cache.count == 0) return false;
+
+    if (state.pic_stats) |ps| ps.sites_attempted += 1;
+
+    // Filter entries at compile time: only keep entries where both
+    // types reverse-map to builtin Value tags, the body is a native
+    // function, and no unwrap is needed.
+    var qualified: [pic_mod.max_pic_entries]InlinePicEntry = undefined;
+    var qualified_count: usize = 0;
+
+    for (cache.entries[0..cache.count]) |entry| {
+        if (entry.unwrap_a or entry.unwrap_b) continue;
+        const body_fn = switch (entry.entry.body) {
+            .native_fn => |f| @intFromPtr(f),
+            .quotation, .host_callback => continue,
+        };
+        const tag_a = reverseMapDescriptorToTag(interp_ctx, entry.type_a) orelse continue;
+        const tag_b = reverseMapDescriptorToTag(interp_ctx, entry.type_b) orelse continue;
+        qualified[qualified_count] = .{
+            .tag_a = tag_a,
+            .tag_b = tag_b,
+            .native_fn_ptr = body_fn,
+        };
+        qualified_count += 1;
+    }
+
+    return emitInlinePicEntries(state, ctx_val, name, resolved, line, qualified[0..qualified_count], cache.generation);
+}
+
+/// Try to emit inline dispatch-table-driven type checks at a generic call
+/// site. Reads all registered methods for the word from the frozen dispatch
+/// table and emits tag-check-and-branch IR for native-function entries with
+/// builtin type tags. This path does not require PIC observation data and
+/// works for all call sites regardless of whether they were exercised during
+/// interpretation.
+fn emitInlineDispatchTableCheck(
+    state: *CompileState,
+    ctx_val: c.ir_ref,
+    name: []const u8,
+    resolved: ResolvedWord,
+    effective_in: u8,
+    line: usize,
+) bool {
+    const interp_ctx = state.interp_ctx orelse return false;
+    if (resolved.never_returns) return false;
+    if (effective_in < 2) return false;
+
+    const dispatch_id = interp_ctx.resolveDispatchId(name) orelse return false;
+
+    // Skip sentinel descriptors so wildcard and unary entries are
+    // excluded from inline checks (they can't be matched by binary
+    // tag comparison).
+    const any_desc = if (interp_ctx.getDispatchAnySentinel().descriptor) |d| d else return false;
+    const unary_desc = if (interp_ctx.getDispatchUnarySentinel().descriptor) |d| d else return false;
+
+    if (state.pic_stats) |ps| ps.sites_attempted += 1;
+
+    // Collect native-function entries with builtin type tags from the
+    // dispatch table. Cap at max_pic_entries to match PIC path behavior
+    // and avoid excessive code bloat.
+    var qualified: [pic_mod.max_pic_entries]InlinePicEntry = undefined;
+    var qualified_count: usize = 0;
+
+    var iter = interp_ctx.dispatch.entries.iterator();
+    while (iter.next()) |entry| {
+        if (qualified_count >= pic_mod.max_pic_entries) break;
+        if (entry.key_ptr.dispatch_id != dispatch_id) continue;
+
+        // Skip wildcard and unary entries
+        if (entry.key_ptr.type_a == any_desc or entry.key_ptr.type_b == any_desc) continue;
+        if (entry.key_ptr.type_b == unary_desc) continue;
+
+        const body_fn = switch (entry.value_ptr.body) {
+            .native_fn => |f| @intFromPtr(f),
+            .quotation, .host_callback => continue,
+        };
+        const tag_a = reverseMapDescriptorToTag(interp_ctx, entry.key_ptr.type_a) orelse continue;
+        const tag_b = reverseMapDescriptorToTag(interp_ctx, entry.key_ptr.type_b) orelse continue;
+        qualified[qualified_count] = .{
+            .tag_a = tag_a,
+            .tag_b = tag_b,
+            .native_fn_ptr = body_fn,
+        };
+        qualified_count += 1;
+    }
+
+    return emitInlinePicEntries(state, ctx_val, name, resolved, line, qualified[0..qualified_count], interp_ctx.dispatch.generation);
+}
+
 /// Emit a native word call. In JIT mode, calls through jitNativeCall with
 /// the baked function pointer. In AOT mode, calls through jitInterpretedCall
 /// with the word ID since native function pointers are not available at C
@@ -6928,6 +7310,11 @@ fn emitAotWordCall(state: *CompileState, ctx_val: c.ir_ref, name: []const u8, re
 /// jitValidateParamEffects to check quotation arguments on the stack.
 fn emitParamValidation(state: *CompileState, effect_ptr: usize) void {
     if (state.validate_params_fn == c.IR_UNUSED) return;
+    // The effect_ptr is process-local; embedding it as a constant is safe
+    // for in-process JIT but produces a stale address in an AOT binary
+    // that runs in a fresh process. Compile-time effect tracking already
+    // validated the quotation arguments, so skip the runtime double-check.
+    if (state.aot_mode) return;
     const ctx_val = if (state.preloaded_ctx_val != c.IR_UNUSED)
         state.preloaded_ctx_val
     else blk: {
@@ -7050,6 +7437,98 @@ export fn jitIteratorOp(ctx_raw: usize, opcode_raw: usize) callconv(.c) i32 {
         return 2;
     };
     return 0;
+}
+
+/// Lightweight dispatch for AOT inline PIC hits. The generated C code
+/// already verified operand types via tag comparison; this callback
+/// converts the tags back to type descriptors and resolves the dispatch
+/// entry directly, skipping the interpreter loop, stack inspection, and
+/// PIC cache management that jitInterpretedCall performs.
+export fn jitPicDispatch(ctx_raw: usize, word_id_raw: usize, tag_a_raw: usize, tag_b_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const tag_a: u8 = @intCast(tag_a_raw);
+    const tag_b: u8 = @intCast(tag_b_raw);
+
+    // Convert tags to type descriptors via builtin_type_array
+    const desc_a = blk: {
+        if (tag_a < ctx.builtin_type_array.len) {
+            if (ctx.builtin_type_array[tag_a]) |tv| {
+                if (tv.descriptor) |d| break :blk d;
+            }
+        }
+        return 1;
+    };
+    const desc_b = blk: {
+        if (tag_b < ctx.builtin_type_array.len) {
+            if (ctx.builtin_type_array[tag_b]) |tv| {
+                if (tv.descriptor) |d| break :blk d;
+            }
+        }
+        return 1;
+    };
+
+    // Resolve word_id → word_name → dispatch_id
+    const word_id: u32 = @intCast(word_id_raw);
+    const entry = ctx.jit_dispatch.get(word_id) orelse blk: {
+        var parent = ctx.parent_context;
+        while (parent) |p| : (parent = p.parent_context) {
+            if (p.jit_dispatch.get(word_id)) |e| break :blk e;
+        }
+        return 1;
+    };
+    const word_name = entry.word_name;
+    const dispatch_id = ctx.resolveDispatchId(word_name) orelse return 1;
+
+    // Direct dispatch table lookup with known descriptors
+    const dispatch_entry = ctx.lookupBinaryDispatch(dispatch_id, desc_a, desc_b) orelse return 1;
+
+    switch (dispatch_entry.body) {
+        .native_fn => |f| {
+            f(ctx) catch |err| {
+                ctx.jit_pending_error = err;
+                return 2;
+            };
+            if (ctx.trace.trace_pic) {
+                var tw = trace_mod.TraceWriter.init();
+                trace_mod.tracePicHit(&tw, word_name);
+            }
+            return 0;
+        },
+        .quotation, .host_callback => return 1,
+    }
+}
+
+/// Lightweight PIC-hit native call for JIT mode. Same as jitNativeCall but
+/// emits a PIC hit trace event when --trace-pic is enabled. The word name
+/// is passed as a pointer+length pair baked into the compiled code.
+export fn jitPicNativeCall(ctx_raw: usize, fn_ptr_raw: usize, name_ptr_raw: usize, name_len_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const fn_ptr: *const fn (*Context) anyerror!void = @ptrFromInt(fn_ptr_raw);
+    fn_ptr(ctx) catch |err| {
+        ctx.jit_pending_error = err;
+        return 2;
+    };
+    if (ctx.trace.trace_pic) {
+        const name: []const u8 = if (name_len_raw > 0 and name_ptr_raw != 0)
+            @as([*]const u8, @ptrFromInt(name_ptr_raw))[0..name_len_raw]
+        else
+            "<unknown>";
+        var tw = trace_mod.TraceWriter.init();
+        trace_mod.tracePicHit(&tw, name);
+    }
+    return 0;
+}
+
+export fn jitPicTopTagsMatch(ctx_raw: usize, tag_a_raw: usize, tag_b_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 0;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const items = ctx.stack.items.items;
+    if (items.len < 2) return 0;
+    const actual_a = @intFromEnum(std.meta.activeTag(items[items.len - 2]));
+    const actual_b = @intFromEnum(std.meta.activeTag(items[items.len - 1]));
+    return if (actual_a == tag_a_raw and actual_b == tag_b_raw) 1 else 0;
 }
 
 export fn jitNativeCall(ctx_raw: usize, fn_ptr_raw: usize) callconv(.c) i32 {
@@ -7397,7 +7876,15 @@ export fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize, line_raw: usize
         } else false;
 
         if (has_generic) {
-            const dispatched = dispatch_helpers.tryDispatchGenericWithPic(ctx, word_name, null) catch |err| {
+            const dispatch_pic: ?*pic_mod.PolymorphicCache = blk: {
+                const em = ctx.jit_dispatch.getMut(word_id) orelse break :blk null;
+                if (em.dispatch_pic) |p| break :blk p;
+                const p = ctx.allocator.create(pic_mod.PolymorphicCache) catch break :blk null;
+                p.* = .{};
+                em.dispatch_pic = p;
+                break :blk p;
+            };
+            const dispatched = dispatch_helpers.tryDispatchGenericWithPic(ctx, word_name, dispatch_pic) catch |err| {
                 ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, err);
                 return 2;
             };
@@ -7423,7 +7910,7 @@ export fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize, line_raw: usize
                 .compound => |instrs| {
                     ctx.pushModuleDepsFrame(mod) catch |e| break :blk @as(anyerror!void, e);
                     defer ctx.popModuleDepsFrameTraced(mod);
-                    break :blk ctx.executeQuotationWithPic(.{ .instructions = instrs }, null);
+                    break :blk ctx.executeQuotationWithPic(.{ .instructions = instrs }, entry.pic_snapshot);
                 },
                 .native => |func| break :blk func(ctx),
                 .host_callback => |host| break :blk host_result: {
@@ -7440,7 +7927,7 @@ export fn jitInterpretedCall(ctx_raw: usize, word_id_raw: usize, line_raw: usize
                     if (rc != 0) break :host_result error.HostCallbackFailed;
                     break :host_result;
                 },
-                .compound => |instrs| ctx.executeQuotationWithPic(.{ .instructions = instrs }, null),
+                .compound => |instrs| ctx.executeQuotationWithPic(.{ .instructions = instrs }, entry.pic_snapshot),
             };
         }
     };
@@ -9082,6 +9569,9 @@ test "emitWordCAot emits named callback for safepoint" {
         null,
         null,
         null,
+        null,
+        null,
+        null,
     ) catch |err| {
         // times requires a quotation on stack which we don't have in this
         // minimal test -- NotCompilable is expected. Skip this test case
@@ -9117,6 +9607,9 @@ test "emitWordCAot basic arithmetic" {
         null,
         null,
         null,
+        null,
+        null,
+        null,
     );
     defer testing.allocator.free(source);
 
@@ -9149,6 +9642,9 @@ test "emitWordCAot quotation call emits code_ptr dispatch" {
         null,
         null,
         null,
+        null,
+        null,
+        null,
     ) catch |err| {
         if (err == error.NotCompilable) return;
         return err;
@@ -9171,7 +9667,7 @@ test "emitProgramC generates complete C source" {
     };
 
     var diag: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &.{}, 0, 1, &.{}, .auto, false, &diag, testing.allocator);
+    const source = try emitProgramC(&words, &.{}, 0, 1, &.{}, .auto, false, &diag, null, testing.allocator);
     defer testing.allocator.free(source);
 
     // Preamble
@@ -9210,7 +9706,7 @@ test "emitProgramC dispatch table has correct entries" {
     };
 
     var diag2: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &.{}, 0, 2, &.{}, .auto, false, &diag2, testing.allocator);
+    const source = try emitProgramC(&words, &.{}, 0, 2, &.{}, .auto, false, &diag2, null, testing.allocator);
     defer testing.allocator.free(source);
 
     // word_id 0 -> onez_w_foo
@@ -9235,7 +9731,7 @@ test "emitProgramC quotation table with all compiled entries" {
     };
 
     var diag: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &quotations, 0, 0, &.{}, .auto, false, &diag, testing.allocator);
+    const source = try emitProgramC(&words, &quotations, 0, 0, &.{}, .auto, false, &diag, null, testing.allocator);
     defer testing.allocator.free(source);
 
     // Table exists with all entries
@@ -9265,7 +9761,7 @@ test "emitProgramC rejects uncompiled quotation bodies with inferred effects" {
     };
 
     var diag: CodegenDiagnostics = .{};
-    const result = emitProgramC(&words, &quotations, 0, 0, &.{}, .auto, false, &diag, testing.allocator);
+    const result = emitProgramC(&words, &quotations, 0, 0, &.{}, .auto, false, &diag, null, testing.allocator);
     try testing.expectError(error.UncompiledQuotations, result);
 
     // Diagnostics report the uncompiled quotation
@@ -9283,7 +9779,7 @@ test "emitProgramC no quotation table when quotations empty" {
     };
 
     var diag: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &.{}, 0, 0, &.{}, .auto, false, &diag, testing.allocator);
+    const source = try emitProgramC(&words, &.{}, 0, 0, &.{}, .auto, false, &diag, null, testing.allocator);
     defer testing.allocator.free(source);
 
     // No quotation table emitted (extern decl exists but table and call do not)
@@ -9301,7 +9797,7 @@ test "emitProgramC output compiles with cc" {
     };
 
     var diag3: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &.{}, 1, 1, &.{}, .auto, false, &diag3, testing.allocator);
+    const source = try emitProgramC(&words, &.{}, 1, 1, &.{}, .auto, false, &diag3, null, testing.allocator);
     defer testing.allocator.free(source);
 
     var tmp_dir = testing.tmpDir(.{});
