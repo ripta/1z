@@ -94,7 +94,7 @@ enum{: parse-time [
 
 \\ Parse-time validated exhaustive match on enum variants.
 match{: parse-time [
-  "}" parse-values-until validate-match-block
+  "}" parse-values-until native.validate-match-block
   unchecked-match: emit-call
 ] ;
 
@@ -186,7 +186,7 @@ input-stream: define-parameter [ stdin ] ;
 \\ The current error stream, defaulting to `stderr`.
 error-stream: define-parameter [ stderr ] ;
 \\ The module cache M{}, used by `load` and `use` for caching loaded modules.
-module-cache: define-parameter [ module-cache-value ] ;
+module-cache: define-parameter [ native.module-cache-value ] ;
 \\ Scoped hooks for word-defined events (array of quotations).
 word-defined-hooks: define-parameter [ { } ] ;
 \\ Scoped hooks for module-loaded events (array of quotations).
@@ -553,32 +553,48 @@ use: parse-time [
     "reload" #in? [ reload ] [ load ] if
   ] ;
 
+  (record-use): ( filename words-or-f -- ) [
+    over native.resolve-load-path  \ filename words-or-f resolved
+    native.record-import
+  ] ;
+
   parse-literal
   dup string?
   [
     \ use "filename" [modifiers] ;
-    ";" parse-values-until dup (validate-use-tail)
-    dup [ (use-load) ] dip
-    shadow-ok #in? not
-    [ dup dup @keys assert-no-shadow ] when
-    import
+    dup  \ filename filename
+    [
+      ";" parse-values-until dup (validate-use-tail)
+      dup [ (use-load) ] dip
+      shadow-ok #in? not
+      [ dup dup @keys assert-no-shadow ] when
+      import
+    ] dip  \ filename
+    f (record-use)
   ]
   [
     \ use { selection } "filename" [modifiers] ;
-    parse-literal
-    ";" parse-values-until dup (validate-use-tail)
-    dup [ (use-load) ] dip  \ { sel } module { mods }
-    shadow-ok #in? not      \ { sel } module no-shadow?
-    [ over over swap assert-no-shadow ] when
-    swap import
+    parse-literal  \ selection filename
+    over over      \ selection filename selection filename
+    [
+      ";" parse-values-until dup (validate-use-tail)
+      dup [ (use-load) ] dip  \ { sel } module { mods }
+      shadow-ok #in? not      \ { sel } module no-shadow?
+      [ over over swap assert-no-shadow ] when
+      swap import
+    ] 2dip  \ selection filename
+    swap (record-use)
   ]
   if
 ] ;
 
 \\ Reexport all words from a module as public definitions.
 reexport: ( module -- ) [
-  dup @keys swap import
-  [ export ] #each
+  dup native.module-name swap  \ module-name module
+  dup @keys swap import        \ module-name
+  [ export ] #each             \ module-name
+  dup f swap                   \ module-name f module-name
+  native.record-import
 ] ;
 
 \ Loops
@@ -849,5 +865,14 @@ all-words: ( -- array ) [ native.all-words [ (raw>word-info) ] #map #collect ] ;
 \\ Safe variant of >word-info that returns an option instead of throwing.
 >word-info?: ( symbol -- option ) [ [ >word-info >option:some ] [ drop option:none ] recover ] ;
 
-\\ Return the value of a pragma as an option.
-pragma-get: ( name -- option ) [ pragma-get-raw [ >option:some ] [ option:none ] if ] ;
+\\ Return the value of a pragma as an option, or none if unset.
+pragma-get?: ( name -- option ) [ native.pragma-get-raw [ >option:some ] [ option:none ] if ] ;
+
+\\ Return the value of a pragma, or throw if unset.
+pragma-get: ( name -- value ) [
+  pragma-get?
+  dup option:some?
+  [ option:some> ]
+  [ drop f "pragma not set" EKeyNotFound make-error throw ]
+  if
+] ;

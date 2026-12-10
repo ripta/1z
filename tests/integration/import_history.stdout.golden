@@ -1,0 +1,44 @@
+=== import-history: wildcard import ===
+Stack: [ ]
+PASS: at least one record exists
+PASS: module-path is testing
+PASS: wildcard import has f for imported-words
+PASS: resolved-path is absolute
+PASS: source-file is string
+Stack: [ ]
+=== import-history: record structure ===
+Stack: [ ]
+PASS: source-file is string
+PASS: source-line is fixnum
+PASS: source-line is positive
+PASS: source-column is fixnum
+PASS: source-column is positive
+PASS: module-path is string
+PASS: resolved-path is string
+Stack: [ ]
+=== import-history: selective import ===
+Stack: [ ]
+PASS: selective module-path is testing
+PASS: two words selected
+Stack: [ ]
+=== import-history: ordering ===
+Stack: [ ]
+PASS: at least two records after two imports
+Stack: [ ]
+=== import-history: source location for this file ===
+Stack: [ ]
+PASS: source-file ends with test filename
+PASS: first import is at line 1
+Stack: [ ]
+=== import-history: reexport records ===
+Stack: [ ]
+PASS: reexport produced a record for mod_a.1z
+Stack: [ ]
+=== import-history: library wrapper ===
+Stack: [ ]
+PASS: struct module-path is string
+PASS: struct source-file is string
+PASS: struct source-line is fixnum
+PASS: struct source-column is fixnum
+PASS: struct resolved-path is string
+Stack: [ ]
