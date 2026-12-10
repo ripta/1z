@@ -1,0 +1,85 @@
+=== zig>ffi-type simple types ===
+PASS: c_int maps to i32
+PASS: c_uint maps to u32
+PASS: c_short maps to i16
+PASS: c_ushort maps to u16
+PASS: c_long maps to i64
+PASS: c_ulong maps to u64
+PASS: c_longlong maps to i64
+PASS: c_ulonglong maps to u64
+PASS: i32 passes through
+PASS: u8 passes through
+PASS: f32 passes through
+PASS: f64 passes through
+PASS: usize passes through
+PASS: isize passes through
+PASS: bool passes through
+PASS: void passes through
+=== zig>ffi-type pointer types ===
+PASS: const u8 ptr maps to cstring
+PASS: u8 ptr maps to cstring
+PASS: opaque ptr maps to ptr:T
+PASS: non-opaque ptr maps to ptr
+PASS: non-opaque f64 ptr maps to ptr
+=== parse-zig-decls functions ===
+PASS: parses one function declaration
+PASS: fn decl has kind fn:
+PASS: fn decl has correct name
+PASS: fn return type is i32
+PASS: fn is not variadic
+PASS: fn has two params
+PASS: first param is a
+PASS: first param type is i32
+PASS: second param is b
+PASS: second param type is i32
+=== parse-zig-decls pointer params ===
+PASS: cstring param type
+PASS: opaque ptr param type
+=== parse-zig-decls variadic functions ===
+PASS: variadic has kind fn:
+PASS: variadic flag is true
+PASS: variadic fn has one named param
+PASS: variadic param name
+=== parse-zig-decls void return ===
+PASS: void return type
+=== parse-zig-decls no-arg function ===
+PASS: no-arg fn has empty params
+PASS: no-arg fn return type
+=== parse-zig-decls structs ===
+PASS: parses one struct declaration
+PASS: struct decl has kind struct:
+PASS: struct name is toy_vec2
+PASS: struct has two fields
+PASS: first field is x
+PASS: first field type is f32
+PASS: second field is y
+PASS: second field type is f32
+=== parse-zig-decls opaque types ===
+PASS: parses one opaque declaration
+PASS: opaque decl has kind opaque:
+PASS: opaque name is struct_toy_counter
+=== parse-zig-decls enums ===
+PASS: parses one enum declaration
+PASS: enum decl has kind enum:
+PASS: enum name is Alignment
+PASS: enum has three variants
+PASS: first variant name
+PASS: first variant value
+PASS: last variant name
+PASS: last variant value
+=== parse-zig-decls filters non-declarations ===
+PASS: only the extern fn is parsed, builtins are ignored
+PASS: parsed declaration is toy_add
+=== parse-zig-decls mixed declarations ===
+PASS: parses four declarations total
+PASS: first is opaque
+PASS: second is fn
+PASS: third is struct
+PASS: fourth is fn (variadic)
+=== parse-zig-decls with real translate-c output ===
+PASS: parses at least one function from toy.h
+PASS: parses at least one struct from toy.h
+PASS: parses at least one opaque type from toy.h
+PASS: finds toy_add
+PASS: finds toy_vec2 struct
+PASS: toy_sum_variadic is variadic
