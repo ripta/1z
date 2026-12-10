@@ -22,9 +22,20 @@ steps:
     args:
       - -c
       - |
-        set -eux
+        set -x
         mkdir -p /home/build/.cache/zig
         mkdir -p /home/build/.zig-cache
         make build
-        make test TARGET_TIMEOUT=300 VERBOSE=1
-        make run ARGS=./examples/showcase.1z
+        grep -E 'U_ICU_VERSION_(MAJOR_NUM|SUFFIX)' /usr/include/unicode/uvernum.h | head
+        echo "=== http_static under gdb ==="
+        timeout 120 gdb -batch -ex run -ex 'thread apply all bt 40' -ex 'info registers' --args ./zig-out/bin/1z --show-stack --stdlib-path=lib --test-timeout=60 tests/integration/http_static.1z 2>&1 | grep -v '^Stack:' | tail -n 300
+        echo "=== i18n_linux_unsupported ==="
+        ./zig-out/bin/1z --stdlib-path=lib tests/integration/i18n_linux_unsupported.1z
+        echo "exit $?"
+        echo "=== integration suite ==="
+        time make integration-test TARGET_TIMEOUT=3000 TEST_CASE_TIMEOUT=120 2>&1 | grep -v '^Stack:' | tail -n 60
+        echo "=== slowest cases ==="
+        cat /home/build/.zig-cache/o/*/status_*.tsv | sort -t "$(printf '\t')" -k3 -n | tail -n 30
+        echo "=== case count and total ms ==="
+        cat /home/build/.zig-cache/o/*/status_*.tsv | awk -F '\t' '{n++; s+=$3} END {print n, s}'
+        exit 1
