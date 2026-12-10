@@ -368,7 +368,10 @@ test "epoll can reärm oneshot fd" {
 
     var events = try mux.poll(10 * std.time.ns_per_ms);
     try std.testing.expectEqual(@as(usize, 1), events.len);
-    try std.testing.expectEqual(fds[0], events[0].fd);
+    switch (events[0]) {
+        .io => |ready| try std.testing.expectEqual(fds[0], ready.fd),
+        else => return error.TestUnexpectedResult,
+    }
 
     var drain_buf: [1]u8 = undefined;
     _ = try std.posix.read(fds[0], &drain_buf);
@@ -378,5 +381,8 @@ test "epoll can reärm oneshot fd" {
 
     events = try mux.poll(10 * std.time.ns_per_ms);
     try std.testing.expectEqual(@as(usize, 1), events.len);
-    try std.testing.expectEqual(fds[0], events[0].fd);
+    switch (events[0]) {
+        .io => |ready| try std.testing.expectEqual(fds[0], ready.fd),
+        else => return error.TestUnexpectedResult,
+    }
 }
