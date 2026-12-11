@@ -361,8 +361,13 @@ pub const Scheduler = struct {
 
     /// Yield back to the scheduler without reënqueuing the current task.
     /// Used by nested `task-scope` to block the calling task until its scope completes.
+    ///
+    /// A cancel that reached this task while it ran found no parked state to reroute. The caller has
+    /// already recorded the state it is about to park in, so apply that cancel now; otherwise nothing
+    /// would wake the task.
     pub fn suspendCurrentTask(self: *Scheduler) void {
-        if (self.current_task != null) {
+        if (self.current_task) |task| {
+            if (task.getCancellationPhase() == .pending) self.cancelTaskLocal(task);
             task_mod.coroYield();
         }
     }
@@ -839,8 +844,17 @@ pub const Scheduler = struct {
 
         task.setCancellationPhase(.pending);
 
-        if (task.blocked_on_channel != null) {
-            self.run_queue.append(self.allocator, task) catch {};
+        if (task.blocked_on_channel) |ch_ptr| {
+            // Unwire the task from the channel's waiter list before enqueuing,
+            // mirroring the io/process branches below. Leaving a stale entry
+            // lets a later send re-wake the task, enqueuing it a second time
+            // and resuming a coroutine that is no longer suspended. Enqueue
+            // only if the task was still parked; a false return means a
+            // concurrent send/receive already woke it.
+            const ch: *Channel = @ptrCast(@alignCast(ch_ptr));
+            if (ch.removeWaiter(task)) {
+                self.run_queue.append(self.allocator, task) catch {};
+            }
         } else if (task.blocked_on_io_fd) |fd| {
             if (self.io_wait_map.fetchRemove(fd)) |kv| {
                 self.multiplexer.unregister(fd, kv.value.event) catch {};
@@ -857,6 +871,10 @@ pub const Scheduler = struct {
         } else if (task.blocked_on_scope) |scope| {
             scope.children_mu.lock();
             defer scope.children_mu.unlock();
+
+            // The scope body may still be running and spawning. Latching under the same lock as
+            // `addChild` means every child is either cancelled by this walk or starts cancelled.
+            scope.owner_cancelled.store(true, .release);
             for (scope.children.items) |child| {
                 self.cancelTask(child);
             }

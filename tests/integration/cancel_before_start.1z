@@ -1,0 +1,30 @@
+use "testing" ;
+use "time" ;
+
+\ Regression: a cancel-task that reaches a task before it starts must not be
+\ lost. Under one worker, `spawn` only queues the task, so each cancel below
+\ lands before the target has run. Before the fix, the target ran its body and
+\ then parked on a nested scope or a channel with the cancel never acted on,
+\ hanging the enclosing scope.
+
+"a task cancelled before it starts drains its nested scope" test-section
+
+[
+  [
+    [
+      4 [ [ 100 seconds sleep ] spawn drop ] times
+    ] task-scope
+  ] spawn
+  cancel-task
+] task-scope
+t "nested scope drained" assert-true
+
+"a task cancelled before it starts drains a channel receive" test-section
+
+[
+  <channel> [ receive drop ] curry spawn
+  cancel-task
+] task-scope
+t "channel receiver drained" assert-true
+
+"done" print-line

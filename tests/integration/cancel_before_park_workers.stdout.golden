@@ -1,0 +1,8 @@
+Stack: [ ]
+=== an early cancel drains a nested scope across workers ===
+Stack: [ ]
+Stack: [ ]
+PASS: every round drained
+Stack: [ ]
+done
+Stack: [ ]
