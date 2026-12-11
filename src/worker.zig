@@ -78,7 +78,7 @@ fn nextTaskIdCb(owner: *anyopaque) u64 {
 
 fn recordPoolProgressCb(owner: *anyopaque, now_ns: i128) void {
     const w: *Worker = @ptrCast(@alignCast(owner));
-    w.pool.?.last_progress_ns.store(now_ns, .release);
+    w.pool.?.last_progress_ns.store(@intCast(now_ns), .release);
 }
 
 fn poolLastProgressNsCb(owner: *anyopaque) i128 {
@@ -265,7 +265,10 @@ pub const WorkerPool = struct {
     /// Read by every worker's stall-detect computation so a busy
     /// background worker correctly suppresses a stall warning on an idle
     /// primary.
-    last_progress_ns: std.atomic.Value(i128) = std.atomic.Value(i128).init(0),
+    ///
+    /// Stored as i64 because baseline x86_64 has no lock-free 128-bit atomic. Monotonic
+    /// nanoseconds fit in i64 for about 292 years of uptime.
+    last_progress_ns: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
     /// Stall detection threshold, propagated from `ctx.deadlock_detect_ns`
     /// by `task-scope`. Null disables stall detection. Read by every
     /// worker; never mutated after `task-scope` writes it.
@@ -565,6 +568,24 @@ test "WorkerPool.next_task_id allocates unique ids across workers" {
     try std.testing.expectEqual(@as(u64, 2), id1);
     try std.testing.expectEqual(@as(u64, 3), id2);
     try std.testing.expectEqual(@as(u64, 4), id3);
+}
+
+// Catches a pool-shared atomic widened past 64 bits. Baseline x86_64 has no lock-free 128-bit
+// atomic, and the self-hosted x86_64 backend fails to compile one, which this aarch64 host cannot
+// show directly.
+test "WorkerPool.last_progress_ns stays within a lock-free atomic width" {
+    const Counter = @FieldType(WorkerPool, "last_progress_ns");
+    try std.testing.expect(@bitSizeOf(@FieldType(Counter, "raw")) <= 64);
+}
+
+test "WorkerPool progress round-trips a monotonic timestamp through the scheduler ops" {
+    var pool: WorkerPool = undefined;
+    try pool.init(std.testing.allocator, 2);
+    defer pool.deinit();
+
+    const now: i128 = 1_700_000_000_123_456_789;
+    recordPoolProgressCb(&pool.workers[1], now);
+    try std.testing.expectEqual(now, poolLastProgressNsCb(&pool.workers[0]));
 }
 
 test "Worker.signalShutdown causes runThread to return" {
