@@ -8,7 +8,7 @@ const VirtualType = value_mod.VirtualType;
 const StructInstance = value_mod.StructInstance;
 const StructType = value_mod.StructType;
 const TypeValue = value_mod.TypeValue;
-const HashTable = value_mod.HashTable;
+const TypeDescriptor = value_mod.TypeDescriptor;
 
 const ir_mod = @import("ffi/ir.zig");
 const JitBuffer = ir_mod.JitBuffer;
@@ -22,12 +22,20 @@ const pic_mod = @import("pic.zig");
 const dispatch_mod = @import("dispatch.zig");
 
 const Context = @import("context.zig").Context;
+
+const aot_image_mod = @import("aot_image.zig");
+const aot_image_emit_mod = @import("aot_image_emit.zig");
 const bail_stats_mod = @import("bail_stats.zig");
+const ibc = @import("instruction_bytecode.zig");
+
 const stack_effect_mod = @import("stack_effect.zig");
 const StackEffect = stack_effect_mod.StackEffect;
+
 const signal = @import("signal.zig");
 const trace_mod = @import("trace.zig");
+
 const Scheduler = @import("scheduler.zig").Scheduler;
+
 const helpers = @import("primitives/helpers.zig");
 const dynamic_vars_mod = @import("primitives/dynamic_vars.zig");
 const errors_mod = @import("primitives/errors.zig");
@@ -181,6 +189,10 @@ pub const CodegenDiagnostics = struct {
     pic_stats: PicStats = .{},
     resolved_interpreter_fallback: ?InterpreterFallbackMode = null,
     has_interpreter_callbacks: bool = false,
+    /// Populated when `emit_runtime_image=true`. Drives the
+    /// `runtime-image-*` metadata fields and lets tests confirm the
+    /// emission wiring without inspecting the generated C source.
+    image_stats: ?aot_image_emit_mod.ImageEmissionStats = null,
 };
 
 pub const CompiledWord = struct {
@@ -454,10 +466,10 @@ const ValueLayout = struct {
             .fixnum => .i64_,
             .float => .f64_,
             .boolean => .bool_,
-            .hash, .vector, .byte_array, .set, .mutable_map, .stream, .resource, .parameter, .module, .marker, .struct_type, .struct_instance, .benchmark_report, .task, .channel, .iterator, .type_val, .sandbox_spec => .ptr,
+            .hash, .vector, .byte_array, .set, .mutable_map, .stream, .resource, .parameter, .module, .marker, .struct_type, .struct_instance, .benchmark_report, .task, .channel, .iterator, .type_val, .sandbox_spec, .error_value, .bignum => .ptr,
             .string, .symbol, .array, .doc_string, .template => .slice,
             .tagged => .dual_ptr,
-            .bignum, .quotation, .stack_effect, .error_value => .inline_,
+            .quotation, .stack_effect => .inline_,
         };
     }
 
@@ -646,7 +658,7 @@ const DispatchGenerationLayout = struct {
 /// (tagged, struct_instance, resource with instance-specific descriptors).
 fn reverseMapDescriptorToTag(
     interp_ctx: *const Context,
-    descriptor: *const HashTable,
+    descriptor: *const TypeDescriptor,
 ) ?std.meta.Tag(Value) {
     for (interp_ctx.builtin_type_array, 0..) |slot, i| {
         if (slot) |tv| {
@@ -2191,250 +2203,14 @@ const AotArrayLiteral = struct {
     data: []const u8,
 };
 
-/// Serialize a quotation's instruction slice into a portable byte array
-/// suitable for embedding as a C constant. The format is:
-///   [u32 instruction_count]
-///   per instruction:
-///     [u32 line] [u32 column] [u8 op_tag: 0=push_literal, 1=call_word]
-///     push_literal: [u8 value_tag] + payload
-///       0=fixnum: [i64]  1=float: [f64]  2=bool: [u8]
-///       3=string: [u32 len][bytes]  4=symbol: [u32 len][bytes]
-///       5=quotation: [recursive]
-///       6=array: [u32 elem_count][recursive values...]
-///       7=hash: [u32 entry_count][per entry: u32 key_len, key_bytes, recursive value]
-///     call_word: [u32 name_len][bytes]
-fn serializeQuotationInstructions(instructions: []const Instruction, allocator: Allocator) ![]u8 {
-    var buf = std.ArrayListUnmanaged(u8){};
-    errdefer buf.deinit(allocator);
-    try serializeInstructionsInto(&buf, instructions, allocator);
-    return buf.toOwnedSlice(allocator);
-}
-
-const SerializeError = Allocator.Error || error{NotCompilable};
-
-fn serializeInstructionsInto(buf: *std.ArrayListUnmanaged(u8), instructions: []const Instruction, allocator: Allocator) SerializeError!void {
-    const count: u32 = @intCast(instructions.len);
-    try buf.appendSlice(allocator, std.mem.asBytes(&count));
-    for (instructions) |instr| {
-        const line: u32 = @intCast(instr.line);
-        const col: u32 = @intCast(instr.column);
-        try buf.appendSlice(allocator, std.mem.asBytes(&line));
-        try buf.appendSlice(allocator, std.mem.asBytes(&col));
-        switch (instr.op) {
-            .push_literal => |val| {
-                // Non-simple literals (type values, enum variants, parameter
-                // definitions) are rewritten as call_word instructions so the
-                // quotation body dispatches to the named word at runtime.
-                if (val == .type_val) {
-                    const name = val.type_val.name;
-                    try buf.append(allocator, 1); // op tag: call_word
-                    const len: u32 = @intCast(name.len);
-                    try buf.appendSlice(allocator, std.mem.asBytes(&len));
-                    try buf.appendSlice(allocator, name);
-                } else if (val == .tagged) {
-                    const name = val.tagged.tag.name;
-                    try buf.append(allocator, 1); // op tag: call_word
-                    const len: u32 = @intCast(name.len);
-                    try buf.appendSlice(allocator, std.mem.asBytes(&len));
-                    try buf.appendSlice(allocator, name);
-                } else if (val == .parameter) {
-                    const name = val.parameter.name;
-                    try buf.append(allocator, 1); // op tag: call_word
-                    const len: u32 = @intCast(name.len);
-                    try buf.appendSlice(allocator, std.mem.asBytes(&len));
-                    try buf.appendSlice(allocator, name);
-                } else if (val == .marker) {
-                    const name = val.marker.name;
-                    try buf.append(allocator, 1); // op tag: call_word
-                    const len: u32 = @intCast(name.len);
-                    try buf.appendSlice(allocator, std.mem.asBytes(&len));
-                    try buf.appendSlice(allocator, name);
-                } else {
-                    try buf.append(allocator, 0); // op tag: push_literal
-                    try serializeValueInto(buf, val, allocator);
-                }
-            },
-            .call_word => |name| {
-                try buf.append(allocator, 1); // op tag: call_word
-                const len: u32 = @intCast(name.len);
-                try buf.appendSlice(allocator, std.mem.asBytes(&len));
-                try buf.appendSlice(allocator, name);
-            },
-        }
-    }
-}
-
-fn serializeValueInto(buf: *std.ArrayListUnmanaged(u8), val: Value, allocator: Allocator) SerializeError!void {
-    switch (val) {
-        .fixnum => |v| {
-            try buf.append(allocator, 0);
-            try buf.appendSlice(allocator, std.mem.asBytes(&v));
-        },
-        .float => |v| {
-            try buf.append(allocator, 1);
-            try buf.appendSlice(allocator, std.mem.asBytes(&v));
-        },
-        .boolean => |v| {
-            try buf.append(allocator, 2);
-            try buf.append(allocator, @intFromBool(v));
-        },
-        .string => |v| {
-            try buf.append(allocator, 3);
-            const len: u32 = @intCast(v.len);
-            try buf.appendSlice(allocator, std.mem.asBytes(&len));
-            try buf.appendSlice(allocator, v);
-        },
-        .symbol => |v| {
-            try buf.append(allocator, 4);
-            const len: u32 = @intCast(v.len);
-            try buf.appendSlice(allocator, std.mem.asBytes(&len));
-            try buf.appendSlice(allocator, v);
-        },
-        .quotation => |q| {
-            try buf.append(allocator, 5);
-            try serializeInstructionsInto(buf, q.instructions, allocator);
-        },
-        .array => |elems| {
-            try buf.append(allocator, 6);
-            const elem_count: u32 = @intCast(elems.len);
-            try buf.appendSlice(allocator, std.mem.asBytes(&elem_count));
-            for (elems) |elem| {
-                try serializeValueInto(buf, elem, allocator);
-            }
-        },
-        .hash => |h| {
-            try buf.append(allocator, 7);
-            const entry_count: u32 = @intCast(h.count());
-            try buf.appendSlice(allocator, std.mem.asBytes(&entry_count));
-            var iter = h.iterator();
-            while (iter.next()) |entry| {
-                const key = entry.key_ptr.*;
-                const key_len: u32 = @intCast(key.len);
-                try buf.appendSlice(allocator, std.mem.asBytes(&key_len));
-                try buf.appendSlice(allocator, key);
-                try serializeValueInto(buf, entry.value_ptr.*, allocator);
-            }
-        },
-        else => return IrCodegenError.NotCompilable, // D.4: non-simple AOT literal
-    }
-}
-
-fn deserializeQuotationInstructions(data: []const u8, allocator: Allocator) ![]Instruction {
-    var offset: usize = 0;
-    return deserializeInstructionsAt(data, &offset, allocator);
-}
-
-fn deserializeInstructionsAt(data: []const u8, offset: *usize, allocator: Allocator) Allocator.Error![]Instruction {
-    if (offset.* + 4 > data.len) return error.OutOfMemory;
-    const count = std.mem.readInt(u32, data[offset.*..][0..4], .little);
-    offset.* += 4;
-    const instructions = try allocator.alloc(Instruction, count);
-    for (instructions) |*instr| {
-        if (offset.* + 9 > data.len) return error.OutOfMemory; // line(4)+col(4)+op_tag(1)
-        const line = std.mem.readInt(u32, data[offset.*..][0..4], .little);
-        offset.* += 4;
-        const col = std.mem.readInt(u32, data[offset.*..][0..4], .little);
-        offset.* += 4;
-        const op_tag = data[offset.*];
-        offset.* += 1;
-        if (op_tag == 0) {
-            // push_literal
-            const val = try deserializeValueAt(data, offset, allocator);
-            instr.* = .{ .op = .{ .push_literal = val }, .line = line, .column = col };
-        } else if (op_tag == 1) {
-            // call_word
-            if (offset.* + 4 > data.len) return error.OutOfMemory;
-            const nlen = std.mem.readInt(u32, data[offset.*..][0..4], .little);
-            offset.* += 4;
-            if (offset.* + nlen > data.len) return error.OutOfMemory;
-            const name_copy = try allocator.dupe(u8, data[offset.*..][0..nlen]);
-            offset.* += nlen;
-            instr.* = .{ .op = .{ .call_word = name_copy }, .line = line, .column = col };
-        } else {
-            return error.OutOfMemory;
-        }
-    }
-    return instructions;
-}
-
-fn deserializeValueAt(data: []const u8, offset: *usize, allocator: Allocator) Allocator.Error!Value {
-    if (offset.* >= data.len) return error.OutOfMemory;
-    const val_tag = data[offset.*];
-    offset.* += 1;
-    return switch (val_tag) {
-        0 => blk: { // fixnum
-            if (offset.* + 8 > data.len) return error.OutOfMemory;
-            const v = std.mem.readInt(i64, data[offset.*..][0..8], .little);
-            offset.* += 8;
-            break :blk .{ .fixnum = v };
-        },
-        1 => blk: { // float
-            if (offset.* + 8 > data.len) return error.OutOfMemory;
-            const v = @as(f64, @bitCast(std.mem.readInt(u64, data[offset.*..][0..8], .little)));
-            offset.* += 8;
-            break :blk .{ .float = v };
-        },
-        2 => blk: { // bool
-            if (offset.* >= data.len) return error.OutOfMemory;
-            const v = data[offset.*] != 0;
-            offset.* += 1;
-            break :blk .{ .boolean = v };
-        },
-        3 => blk: { // string
-            if (offset.* + 4 > data.len) return error.OutOfMemory;
-            const slen = std.mem.readInt(u32, data[offset.*..][0..4], .little);
-            offset.* += 4;
-            if (offset.* + slen > data.len) return error.OutOfMemory;
-            const copy = try allocator.dupe(u8, data[offset.*..][0..slen]);
-            offset.* += slen;
-            break :blk .{ .string = copy };
-        },
-        4 => blk: { // symbol
-            if (offset.* + 4 > data.len) return error.OutOfMemory;
-            const slen = std.mem.readInt(u32, data[offset.*..][0..4], .little);
-            offset.* += 4;
-            if (offset.* + slen > data.len) return error.OutOfMemory;
-            const copy = try allocator.dupe(u8, data[offset.*..][0..slen]);
-            offset.* += slen;
-            break :blk .{ .symbol = copy };
-        },
-        5 => blk: { // quotation
-            const nested = try deserializeInstructionsAt(data, offset, allocator);
-            break :blk .{ .quotation = .{ .instructions = nested } };
-        },
-        6 => blk: { // array
-            if (offset.* + 4 > data.len) return error.OutOfMemory;
-            const elem_count = std.mem.readInt(u32, data[offset.*..][0..4], .little);
-            offset.* += 4;
-            const elems = try allocator.alloc(Value, elem_count);
-            for (elems) |*elem| {
-                elem.* = try deserializeValueAt(data, offset, allocator);
-            }
-            break :blk .{ .array = elems };
-        },
-        7 => blk: { // hash
-            if (offset.* + 4 > data.len) return error.OutOfMemory;
-            const entry_count = std.mem.readInt(u32, data[offset.*..][0..4], .little);
-            offset.* += 4;
-            var h = HashTable{};
-            try h.ensureTotalCapacity(allocator, entry_count);
-            for (0..entry_count) |_| {
-                if (offset.* + 4 > data.len) return error.OutOfMemory;
-                const klen = std.mem.readInt(u32, data[offset.*..][0..4], .little);
-                offset.* += 4;
-                if (offset.* + klen > data.len) return error.OutOfMemory;
-                const key = try allocator.dupe(u8, data[offset.*..][0..klen]);
-                offset.* += klen;
-                const value = try deserializeValueAt(data, offset, allocator);
-                h.putAssumeCapacity(key, value);
-            }
-            const h_ptr = try allocator.create(HashTable);
-            h_ptr.* = h;
-            break :blk .{ .hash = h_ptr };
-        },
-        else => return error.OutOfMemory,
-    };
-}
+/// Bytecode encoder/decoder for `Instruction` slices lives in
+/// `instruction_bytecode.zig`. The aliases below keep the call sites in
+/// this file readable while the implementation stays in one place. The
+/// wire format is documented at the top of that module.
+const serializeQuotationInstructions = ibc.serializeQuotationInstructions;
+const serializeValueInto = ibc.serializeValueInto;
+const deserializeQuotationInstructions = ibc.deserializeQuotationInstructions;
+const deserializeValueAt = ibc.deserializeValueAt;
 
 /// Materialize any quotation_body entries as raw Values on the physical stack.
 /// flushToPhysicalStack skips quotation_body since it's normally consumed by
@@ -3131,7 +2907,6 @@ fn compilePredBodyLoop(
     negate_cond: bool,
 ) IrCodegenError!void {
     const ctx = state.ctx;
-    const base_addr = state.base_addr;
 
     flushToPhysicalStack(state, stack, sp.*);
 
@@ -3147,6 +2922,11 @@ fn compilePredBodyLoop(
 
     const entry_end = c._ir_END(ctx);
     const loop_ref = c._ir_LOOP_BEGIN(ctx, entry_end);
+    // AOT loop back-edges can arrive after callbacks moved ctx.stack.items.
+    // Refresh at the header so predicate/body slot accesses use the live base.
+    if (state.aot_mode and state.refresh_stack_fn != c.IR_UNUSED) {
+        refreshCachedStackPointer(state);
+    }
 
     // Execute predicate
     const pre_body_sp = sp.*;
@@ -3172,7 +2952,7 @@ fn compilePredBodyLoop(
     const cond_entry = stack[sp.*];
     if (!symbolicShapeMatches(stack, sp.*, loop_entry_stack, loop_entry_sp)) return IrCodegenError.StackShapeMismatch;
 
-    const truthy = try emitTruthiness(state, cond_entry, base_addr);
+    const truthy = try emitTruthiness(state, cond_entry, state.base_addr);
     const continue_cond = if (negate_cond)
         c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), truthy, c.ir_const_bool(ctx, false))
     else
@@ -3664,7 +3444,6 @@ fn compileInstructions(
     sp: *usize,
 ) IrCodegenError!void {
     const ctx = state.ctx;
-    const base_addr = state.base_addr;
     const bail_status = state.bail_status;
 
     for (instructions, 0..) |instr, idx| {
@@ -3882,7 +3661,7 @@ fn compileInstructions(
                     return IrCodegenError.NotCompilable;
                 } else {
                     const sp_byte_offset = c.ir_const_addr(ctx, sp.* * ValueLayout.value_size);
-                    const dest_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, sp_byte_offset);
+                    const dest_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_addr, sp_byte_offset);
                     emitPushValue(ctx, &val, dest_addr);
                     stack[sp.*] = .{ .raw_at_slot = sp.* };
                     sp.* += 1;
@@ -3891,7 +3670,7 @@ fn compileInstructions(
             .call_word => |name| {
                 if (std.mem.eql(u8, name, "dup")) {
                     if (sp.* < 1) return IrCodegenError.StackUnderflow;
-                    stack[sp.*] = try cloneStackEntry(state, base_addr, stack[sp.* - 1], sp.*);
+                    stack[sp.*] = try cloneStackEntry(state, state.base_addr, stack[sp.* - 1], sp.*);
                     sp.* += 1;
                 } else if (std.mem.eql(u8, name, "drop")) {
                     if (sp.* < 1) return IrCodegenError.StackUnderflow;
@@ -3906,7 +3685,7 @@ fn compileInstructions(
                     stack[sp.* - 1] = second;
                 } else if (std.mem.eql(u8, name, "over")) {
                     if (sp.* < 2) return IrCodegenError.StackUnderflow;
-                    stack[sp.*] = try cloneStackEntry(state, base_addr, stack[sp.* - 2], sp.*);
+                    stack[sp.*] = try cloneStackEntry(state, state.base_addr, stack[sp.* - 2], sp.*);
                     sp.* += 1;
                 } else if (std.mem.eql(u8, name, "t")) {
                     stack[sp.*] = .{ .bool_ref = c.ir_const_bool(ctx, true) };
@@ -4091,7 +3870,7 @@ fn compileInstructions(
                             }
                             continue;
                         },
-                        .raw_at_slot => |s| emitSlotTruthiness(ctx, base_addr, s, state),
+                        .raw_at_slot => |s| emitSlotTruthiness(ctx, state.base_addr, s, state),
                         .row_region => {
                             state.not_compilable_reason = .quotation_truthiness;
                             return IrCodegenError.NotCompilable;
@@ -4247,7 +4026,7 @@ fn compileInstructions(
                         .raw_at_slot => |s| {
                             {
                                 const slot_byte_offset = c.ir_const_addr(ctx, s * ValueLayout.value_size);
-                                const elem_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, slot_byte_offset);
+                                const elem_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_addr, slot_byte_offset);
 
                                 // Check tag is quotation
                                 const quotation_tag_const = emitTagConst(ctx, .quotation);
@@ -4426,6 +4205,11 @@ fn compileInstructions(
 
                     const entry_end = c._ir_END(ctx);
                     const loop_ref = c._ir_LOOP_BEGIN(ctx, entry_end);
+                    // AOT loop back-edges can arrive after callbacks moved ctx.stack.items.
+                    // Refresh at the header so predicate slot accesses use the live base.
+                    if (state.aot_mode and state.refresh_stack_fn != c.IR_UNUSED) {
+                        refreshCachedStackPointer(state);
+                    }
 
                     // Execute predicate body
                     const pre_body_sp = sp.*;
@@ -4451,7 +4235,7 @@ fn compileInstructions(
                     const cond_entry = stack[sp.*];
                     if (!symbolicShapeMatches(stack, sp.*, loop_entry_stack, loop_entry_sp)) return IrCodegenError.StackShapeMismatch;
 
-                    const continue_cond = try emitTruthiness(state, cond_entry, base_addr);
+                    const continue_cond = try emitTruthiness(state, cond_entry, state.base_addr);
 
                     flushToPhysicalStack(state, stack, sp.*);
                     resetStackToPhysicalPreservingRows(stack, sp.*);
@@ -4497,8 +4281,8 @@ fn compileInstructions(
                             flushToPhysicalStack(state, stack, sp.*);
 
                             // Copy a1/a2 for quotation consumption.
-                            emitCopySlot(ctx, base_addr, output_slot, output_slot + 2);
-                            emitCopySlot(ctx, base_addr, output_slot + 1, output_slot + 3);
+                            emitCopySlot(ctx, state.base_addr, output_slot, output_slot + 2);
+                            emitCopySlot(ctx, state.base_addr, output_slot + 1, output_slot + 3);
                             stack[output_slot + 2] = .{ .raw_at_slot = output_slot + 2 };
                             stack[output_slot + 3] = .{ .raw_at_slot = output_slot + 3 };
                             sp.* = output_slot + 4;
@@ -4511,7 +4295,7 @@ fn compileInstructions(
                             // Pop the result and compute truthiness.
                             sp.* -= 1;
                             const result_entry = stack[sp.*];
-                            const cond_ref = try emitTruthiness(state, result_entry, base_addr);
+                            const cond_ref = try emitTruthiness(state, result_entry, state.base_addr);
 
                             // Branch: truthy keeps a1, falsy keeps a2.
                             const if_ref = c._ir_IF(ctx, cond_ref);
@@ -4521,7 +4305,7 @@ fn compileInstructions(
                             const true_end = c._ir_END(ctx);
 
                             c._ir_IF_FALSE(ctx, if_ref);
-                            emitCopySlot(ctx, base_addr, output_slot + 1, output_slot);
+                            emitCopySlot(ctx, state.base_addr, output_slot + 1, output_slot);
                             const false_end = c._ir_END(ctx);
 
                             c._ir_MERGE_2(ctx, true_end, false_end);
@@ -4532,7 +4316,7 @@ fn compileInstructions(
                         .raw_at_slot => |quot_slot| {
                             // Dynamic quotation: load code_ptr before rearranging.
                             const quot_byte_offset = c.ir_const_addr(ctx, quot_slot * ValueLayout.value_size);
-                            const quot_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), base_addr, quot_byte_offset);
+                            const quot_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_addr, quot_byte_offset);
 
                             // Tag-check: must be a quotation.
                             const quotation_tag_const = emitTagConst(ctx, .quotation);
@@ -4550,10 +4334,10 @@ fn compileInstructions(
                             flushToPhysicalStack(state, stack, sp.*);
 
                             // Copy a1/a2 for quotation consumption.
-                            emitCopySlot(ctx, base_addr, output_slot, output_slot + 2);
-                            emitCopySlot(ctx, base_addr, output_slot + 1, output_slot + 3);
+                            emitCopySlot(ctx, state.base_addr, output_slot, output_slot + 2);
+                            emitCopySlot(ctx, state.base_addr, output_slot + 1, output_slot + 3);
                             // Copy quotation to slot after the copies.
-                            emitCopySlot(ctx, base_addr, quot_slot, output_slot + 4);
+                            emitCopySlot(ctx, state.base_addr, quot_slot, output_slot + 4);
 
                             sp.* = output_slot + 4;
                             if (sp.* + 1 > state.peak_sp) state.peak_sp = @intCast(sp.* + 1);
@@ -4663,7 +4447,7 @@ fn compileInstructions(
                         const scratch = @max(dest_slot, @max(entry_a.raw_at_slot, entry_b.raw_at_slot)) + 1;
                         for (0..sp.*) |j| {
                             if (stack[j] == .raw_at_slot and stack[j].raw_at_slot == dest_slot) {
-                                emitCopySlot(ctx, base_addr, dest_slot, scratch);
+                                emitCopySlot(ctx, state.base_addr, dest_slot, scratch);
                                 stack[j] = .{ .raw_at_slot = scratch };
                                 break;
                             }
@@ -4804,7 +4588,7 @@ fn compileInstructions(
                     const arg_base = sp.* - ic;
                     if (arg_base > 0) {
                         for (0..ic) |i| {
-                            emitCopySlot(ctx, base_addr, arg_base + i, i);
+                            emitCopySlot(ctx, state.base_addr, arg_base + i, i);
                         }
                     }
 
@@ -4840,7 +4624,7 @@ fn compileInstructions(
                     const arg_base = sp.* - ic;
                     if (arg_base > 0) {
                         for (0..ic) |i| {
-                            emitCopySlot(ctx, base_addr, arg_base + i, i);
+                            emitCopySlot(ctx, state.base_addr, arg_base + i, i);
                         }
                     }
 
@@ -6292,7 +6076,8 @@ pub const AotMetadata = struct {
     /// builds.
     interpreter_fallback_mode: InterpreterFallbackMode,
     interpreter_setting_locked: bool,
-    /// Hard-coded false until a runtime image is actually emitted.
+    /// Caller hands in `false`; `emitProgramC` flips it to `true` when
+    /// a runtime image is actually emitted into the binary.
     runtime_image_present: bool,
     /// e.g. "aarch64-macos". Caller-owned slice; lifetime must outlive
     /// the call to emitProgramC.
@@ -6330,10 +6115,20 @@ pub fn emitProgramC(
     metadata: AotMetadata,
     diagnostics: *CodegenDiagnostics,
     interp_ctx: ?*const Context,
+    /// When true, walk `interp_ctx.module_cache_value`, build an image
+    /// manifest, and emit the `onez_image_v1` runtime image alongside
+    /// the dispatch table. Requires `interp_ctx` to be non-null.
+    emit_runtime_image: bool,
     allocator: Allocator,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .{};
     errdefer out.deinit(allocator);
+
+    // Local mutable copy of the caller's metadata. The runtime-image
+    // fields stay at the caller's defaults (present=false, version=0)
+    // unless `emitImageC` actually emits an image below; the caller has
+    // no visibility into that decision.
+    var meta = metadata;
 
     // Build name->word_id map for compiled words, excluding native words, which must always use jitInterpretedCall
     var compiled_names: std.StringHashMapUnmanaged(u32) = .{};
@@ -6406,6 +6201,7 @@ pub fn emitProgramC(
         \\extern void onez_deinit(void *rt);
         \\extern int onez_set_static_libs(void *rt, const char **names, unsigned int count);
         \\extern int32_t onez_set_interpreter_fallback(void *rt, _Bool allowed);
+        \\extern int onez_load_runtime_image(void *rt, const void *header, void *slot_table);
         \\
         \\
     );
@@ -6881,6 +6677,43 @@ pub fn emitProgramC(
         try out.appendSlice(allocator, "};\n\n");
     }
 
+    // Runtime image: emitted alongside the dispatch table when the
+    // caller opts in. The loader rehydrates this into the runtime
+    // Context so module-private words become resolvable at runtime.
+    if (emit_runtime_image) {
+        if (interp_ctx) |ctx| {
+            var manifest = try aot_image_mod.buildImageManifest(@constCast(ctx), allocator);
+            defer manifest.deinit(allocator);
+
+            var image_word_lookup: std.StringHashMapUnmanaged(u32) = .{};
+            defer image_word_lookup.deinit(allocator);
+            for (words) |w| {
+                try image_word_lookup.put(allocator, w.name, w.word_id);
+            }
+
+            const stats = aot_image_emit_mod.emitImageC(&out, allocator, ctx, manifest, &image_word_lookup) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // The freeze classifier already concluded each
+                // structural body is shaped for static-C-data, so a
+                // NotEncodable here points at a classifier/encoder
+                // mismatch -- surface as NotCompilable so the caller
+                // falls back to the existing codegen-failure pipeline.
+                error.NotEncodable => return IrCodegenError.NotCompilable,
+            };
+            diagnostics.image_stats = stats;
+
+            // Surface the freshly-emitted image through the embedded
+            // metadata record. `format_version` is the source of truth
+            // shared with `aot_image_emit.zig` and the loader, so the
+            // inspector reports the same number the binary actually
+            // carries in `onez_image_header.format_version`.
+            meta.runtime_image_present = true;
+            meta.runtime_image_format_version = aot_image_emit_mod.format_version;
+            meta.runtime_image_blob_present = stats.blob_present;
+            meta.runtime_image_word_count = stats.word_count;
+        }
+    }
+
     // Interpreter-free decision: an AOT binary can drop the interpreter when
     // either the user explicitly opted out and locked the setting, or auto
     // mode confirmed no fallback was emitted.
@@ -6940,7 +6773,7 @@ pub fn emitProgramC(
     // inspector a stable byte-scan target. Schema-version is the first
     // key after the open marker so future format changes can flip both
     // the open marker (V2) and the schema-version field together.
-    try emitAotMetadata(allocator, &out, metadata, !interpreter_free);
+    try emitAotMetadata(allocator, &out, meta, !interpreter_free);
 
     // 6. Main entry point. Interpreter-free binaries skip prelude loading
     // since every reachable word was compiled and registered explicitly via
@@ -6952,6 +6785,24 @@ pub fn emitProgramC(
         "    void *rt = onez_init_no_prelude();\n"
     else
         "    void *rt = onez_init();\n");
+
+    // Runtime-image hookup: rehydrate module-private dictionary
+    // entries, blob TypeValues, and the shared slot table before user
+    // code runs. The image symbols are emitted earlier in this file by
+    // `aot_image_emit.emitImageC` when `emit_runtime_image` is true.
+    if (emit_runtime_image) {
+        try out.appendSlice(allocator,
+            \\    extern const onez_image_header_t onez_image_v1;
+            \\    extern const struct onez_typevalue *onez_image_typevalue_slots[];
+            \\    if (onez_load_runtime_image(rt, &onez_image_v1, onez_image_typevalue_slots) != 0) {
+            \\        onez_print_error(rt);
+            \\        onez_deinit(rt);
+            \\        return 1;
+            \\    }
+            \\
+        );
+    }
+
     try out.appendSlice(allocator, "    onez_set_args(rt, argc, argv);\n");
 
     // Register statically linked FFI libraries.
@@ -8023,9 +7874,28 @@ fn recordWordNotFound(ctx: *Context, name: []const u8) void {
 /// compound. Shared by AOT runtime callbacks that need to read literal
 /// payloads out of word definitions.
 fn lookupWordCompoundInstrs(ctx: *Context, name: []const u8) ?[]const Instruction {
+    if (lookupWordCompoundEntry(ctx, name)) |entry| return entry.instrs;
+    return null;
+}
+
+const RuntimeImageWordEntry = struct {
+    instrs: []const Instruction,
+    /// Populated only when the word came from a runtime-image module
+    /// (loader-seeded `ModuleWord.word_id`). Words found via the local
+    /// dictionary go through their own JIT registration path and don't
+    /// need this fallback.
+    word_id: ?u32 = null,
+};
+
+/// Like `lookupWordCompoundInstrs` but also returns the runtime-image
+/// JIT word_id when the word came from `module_cache_value`. The
+/// runtime-image M1 stub bodies have `instrs.len == 0`; the AOT-side
+/// callers (`jitPushWordLiteral`, `jitPushStructType`) detect the stub
+/// case and fall through to compiled dispatch via `word_id`.
+fn lookupWordCompoundEntry(ctx: *Context, name: []const u8) ?RuntimeImageWordEntry {
     if (ctx.lookupWord(name)) |word| {
         switch (word.action) {
-            .compound => |instrs| return instrs,
+            .compound => |instrs| return .{ .instrs = instrs, .word_id = word.word_id },
             .native, .host_callback => {},
         }
     }
@@ -8035,12 +7905,42 @@ fn lookupWordCompoundInstrs(ctx: *Context, name: []const u8) ?[]const Instructio
         const module = entry.value_ptr.*.module;
         if (module.words.get(name)) |mw| {
             switch (mw.action) {
-                .compound => |instrs| return instrs,
+                .compound => |instrs| return .{ .instrs = instrs, .word_id = mw.word_id },
                 .native, .host_callback => {},
             }
         }
     }
     return null;
+}
+
+/// Invoke an AOT-compiled word by JIT dispatch id, pushing its results
+/// onto the runtime stack. Returns true on success. False means either
+/// the dispatch entry is missing/uncompiled, or the call bailed; the
+/// caller decides whether to surface that as an error.
+fn invokeCompiledWordById(ctx: *Context, word_id: u32) bool {
+    const entry = ctx.jit_dispatch.get(word_id) orelse return false;
+    const code_ptr = entry.code_ptr orelse return false;
+
+    const saved_sp = ctx.stack.items.items.len;
+    var jit_ctx = JitContext{
+        .items_ptr = ctx.stack.items.items.ptr,
+        .sp_ptr = &ctx.stack.items.items.len,
+        .capacity = ctx.stack.items.capacity,
+        .ctx = ctx,
+    };
+    const func: CompiledFn = @ptrCast(@alignCast(code_ptr));
+    const status = ExecResult.fromStatus(func(&jit_ctx));
+    return switch (status) {
+        .ok => true,
+        .error_propagate => false,
+        .bail => blk: {
+            // A bail from compiled code restores stack depth so the
+            // caller can fall through to its existing failure path
+            // without leaving the stack in an inconsistent state.
+            ctx.stack.items.items.len = saved_sp;
+            break :blk false;
+        },
+    };
 }
 
 /// Push a word's literal value onto the stack. The word must be a single
@@ -8057,13 +7957,13 @@ export fn jitPushWordLiteral(ctx_raw: usize, name_ptr: usize, name_len: usize) c
     const ctx: *Context = @ptrFromInt(ctx_raw);
     const src: [*]const u8 = @ptrFromInt(name_ptr);
     const name = src[0..name_len];
-    const instrs = lookupWordCompoundInstrs(ctx, name) orelse {
+    const entry = lookupWordCompoundEntry(ctx, name) orelse {
         recordWordNotFound(ctx, name);
         ctx.jit_pending_error = error.WordNotFound;
         return 2;
     };
-    if (instrs.len == 1) {
-        switch (instrs[0].op) {
+    if (entry.instrs.len == 1) {
+        switch (entry.instrs[0].op) {
             .push_literal => |val| {
                 ctx.stack.push(val) catch {
                     ctx.jit_pending_error = error.OutOfMemory;
@@ -8072,6 +7972,16 @@ export fn jitPushWordLiteral(ctx_raw: usize, name_ptr: usize, name_len: usize) c
                 return 0;
             },
             else => {},
+        }
+    }
+    // Runtime-image stub: an empty compound body whose word_id maps to
+    // an AOT-compiled dispatch entry. Calling the compiled word lets
+    // the variant constructor (or other literal-pushing word) push the
+    // right Value via its frozen body, which is what the structural
+    // path's M1 emission relies on.
+    if (entry.instrs.len == 0) {
+        if (entry.word_id) |word_id| {
+            if (invokeCompiledWordById(ctx, word_id)) return 0;
         }
     }
     ctx.jit_pending_error = error.TypeMismatch;
@@ -8100,14 +8010,14 @@ export fn jitPushStructType(ctx_raw: usize, name_ptr: usize, name_len: usize) ca
         return 2;
     };
 
-    const ctor_instrs = lookupWordCompoundInstrs(ctx, ctor_name) orelse {
+    const ctor_entry = lookupWordCompoundEntry(ctx, ctor_name) orelse {
         recordWordNotFound(ctx, ctor_name);
         ctx.jit_pending_error = error.WordNotFound;
         return 2;
     };
 
-    if (ctor_instrs.len >= 1) {
-        switch (ctor_instrs[0].op) {
+    if (ctor_entry.instrs.len >= 1) {
+        switch (ctor_entry.instrs[0].op) {
             .push_literal => |val| {
                 if (val == .struct_type) {
                     ctx.stack.push(val) catch {
@@ -8118,6 +8028,13 @@ export fn jitPushStructType(ctx_raw: usize, name_ptr: usize, name_len: usize) ca
                 }
             },
             else => {},
+        }
+    }
+    // Runtime-image stub: empty constructor body with an AOT word_id
+    // that pushes the struct_type when invoked.
+    if (ctor_entry.instrs.len == 0) {
+        if (ctor_entry.word_id) |word_id| {
+            if (invokeCompiledWordById(ctx, word_id)) return 0;
         }
     }
     ctx.jit_pending_error = error.TypeMismatch;
@@ -10298,7 +10215,7 @@ test "emitProgramC generates complete C source" {
     };
 
     var diag: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &.{}, 0, 1, &.{}, .auto, false, test_aot_metadata, &diag, null, testing.allocator);
+    const source = try emitProgramC(&words, &.{}, 0, 1, &.{}, .auto, false, test_aot_metadata, &diag, null, false, testing.allocator);
     defer testing.allocator.free(source);
 
     // Preamble
@@ -10337,7 +10254,7 @@ test "emitProgramC dispatch table has correct entries" {
     };
 
     var diag2: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &.{}, 0, 2, &.{}, .auto, false, test_aot_metadata, &diag2, null, testing.allocator);
+    const source = try emitProgramC(&words, &.{}, 0, 2, &.{}, .auto, false, test_aot_metadata, &diag2, null, false, testing.allocator);
     defer testing.allocator.free(source);
 
     // word_id 0 -> onez_w_foo
@@ -10362,7 +10279,7 @@ test "emitProgramC quotation table with all compiled entries" {
     };
 
     var diag: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &quotations, 0, 0, &.{}, .auto, false, test_aot_metadata, &diag, null, testing.allocator);
+    const source = try emitProgramC(&words, &quotations, 0, 0, &.{}, .auto, false, test_aot_metadata, &diag, null, false, testing.allocator);
     defer testing.allocator.free(source);
 
     // Table exists with all entries
@@ -10392,7 +10309,7 @@ test "emitProgramC rejects uncompiled quotation bodies with inferred effects" {
     };
 
     var diag: CodegenDiagnostics = .{};
-    const result = emitProgramC(&words, &quotations, 0, 0, &.{}, .auto, false, test_aot_metadata, &diag, null, testing.allocator);
+    const result = emitProgramC(&words, &quotations, 0, 0, &.{}, .auto, false, test_aot_metadata, &diag, null, false, testing.allocator);
     try testing.expectError(error.UncompiledQuotations, result);
 
     // Diagnostics report the uncompiled quotation
@@ -10410,7 +10327,7 @@ test "emitProgramC no quotation table when quotations empty" {
     };
 
     var diag: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &.{}, 0, 0, &.{}, .auto, false, test_aot_metadata, &diag, null, testing.allocator);
+    const source = try emitProgramC(&words, &.{}, 0, 0, &.{}, .auto, false, test_aot_metadata, &diag, null, false, testing.allocator);
     defer testing.allocator.free(source);
 
     // No quotation table emitted (extern decl exists but table and call do not)
@@ -10428,7 +10345,7 @@ test "emitProgramC output compiles with cc" {
     };
 
     var diag3: CodegenDiagnostics = .{};
-    const source = try emitProgramC(&words, &.{}, 1, 1, &.{}, .auto, false, test_aot_metadata, &diag3, null, testing.allocator);
+    const source = try emitProgramC(&words, &.{}, 1, 1, &.{}, .auto, false, test_aot_metadata, &diag3, null, false, testing.allocator);
     defer testing.allocator.free(source);
 
     var tmp_dir = testing.tmpDir(.{});
@@ -11150,272 +11067,6 @@ test "addOrCheckBinding: existing binding at capacity does not overflow" {
 }
 
 // ---------------------------------------------------------------------------
-// Quotation serialization/deserialization tests
-// ---------------------------------------------------------------------------
-
-test "serializeQuotationInstructions: roundtrip fixnum push + call" {
-    const instrs = makeInstructions(.{ @as(i64, 1), "+" });
-    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
-    defer testing.allocator.free(data);
-    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
-    defer {
-        for (decoded) |instr| {
-            switch (instr.op) {
-                .call_word => |n| testing.allocator.free(n),
-                else => {},
-            }
-        }
-        testing.allocator.free(decoded);
-    }
-    try testing.expectEqual(@as(usize, 2), decoded.len);
-    try testing.expect(decoded[0].op == .push_literal);
-    try testing.expectEqual(@as(i64, 1), decoded[0].op.push_literal.fixnum);
-    try testing.expect(decoded[1].op == .call_word);
-    try testing.expectEqualStrings("+", decoded[1].op.call_word);
-}
-
-test "serializeQuotationInstructions: roundtrip string literal" {
-    const str_val = Value{ .string = "hello" };
-    const instrs = [_]Instruction{.{ .op = .{ .push_literal = str_val }, .line = 1 }};
-    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
-    defer testing.allocator.free(data);
-    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
-    defer {
-        for (decoded) |instr| {
-            switch (instr.op) {
-                .push_literal => |v| {
-                    if (v == .string) testing.allocator.free(v.string);
-                },
-                .call_word => |n| testing.allocator.free(n),
-            }
-        }
-        testing.allocator.free(decoded);
-    }
-    try testing.expectEqual(@as(usize, 1), decoded.len);
-    try testing.expect(decoded[0].op.push_literal == .string);
-    try testing.expectEqualStrings("hello", decoded[0].op.push_literal.string);
-}
-
-test "serializeQuotationInstructions: roundtrip empty body" {
-    const instrs: [0]Instruction = .{};
-    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
-    defer testing.allocator.free(data);
-    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
-    defer testing.allocator.free(decoded);
-    try testing.expectEqual(@as(usize, 0), decoded.len);
-}
-
-test "serializeQuotationInstructions: roundtrip bool and float" {
-    const instrs = [_]Instruction{
-        .{ .op = .{ .push_literal = .{ .boolean = true } }, .line = 1 },
-        .{ .op = .{ .push_literal = .{ .float = 3.14 } }, .line = 2 },
-    };
-    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
-    defer testing.allocator.free(data);
-    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
-    defer testing.allocator.free(decoded);
-    try testing.expectEqual(@as(usize, 2), decoded.len);
-    try testing.expectEqual(true, decoded[0].op.push_literal.boolean);
-    try testing.expectEqual(@as(f64, 3.14), decoded[1].op.push_literal.float);
-}
-
-test "serializeQuotationInstructions: preserves line and column" {
-    const instrs = [_]Instruction{
-        .{ .op = .{ .push_literal = .{ .fixnum = 42 } }, .line = 5, .column = 10 },
-    };
-    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
-    defer testing.allocator.free(data);
-    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
-    defer testing.allocator.free(decoded);
-    try testing.expectEqual(@as(usize, 5), decoded[0].line);
-    try testing.expectEqual(@as(usize, 10), decoded[0].column);
-}
-
-test "serializeQuotationInstructions: roundtrip empty array" {
-    const instrs = [_]Instruction{
-        .{ .op = .{ .push_literal = .{ .array = &.{} } }, .line = 1 },
-    };
-    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
-    defer testing.allocator.free(data);
-    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
-    defer testing.allocator.free(decoded);
-    try testing.expectEqual(@as(usize, 1), decoded.len);
-    try testing.expect(decoded[0].op.push_literal == .array);
-    try testing.expectEqual(@as(usize, 0), decoded[0].op.push_literal.array.len);
-}
-
-test "serializeQuotationInstructions: roundtrip array with elements" {
-    const elems = [_]Value{
-        .{ .fixnum = 42 },
-        .{ .string = "hello" },
-        .{ .boolean = true },
-    };
-    const instrs = [_]Instruction{
-        .{ .op = .{ .push_literal = .{ .array = &elems } }, .line = 1 },
-    };
-    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
-    defer testing.allocator.free(data);
-    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
-    defer {
-        for (decoded) |instr| {
-            switch (instr.op) {
-                .push_literal => |v| {
-                    if (v == .array) {
-                        for (v.array) |elem| {
-                            if (elem == .string) testing.allocator.free(elem.string);
-                        }
-                        testing.allocator.free(v.array);
-                    }
-                },
-                .call_word => |n| testing.allocator.free(n),
-            }
-        }
-        testing.allocator.free(decoded);
-    }
-    try testing.expectEqual(@as(usize, 1), decoded.len);
-    const arr = decoded[0].op.push_literal.array;
-    try testing.expectEqual(@as(usize, 3), arr.len);
-    try testing.expectEqual(@as(i64, 42), arr[0].fixnum);
-    try testing.expectEqualStrings("hello", arr[1].string);
-    try testing.expectEqual(true, arr[2].boolean);
-}
-
-test "serializeQuotationInstructions: roundtrip nested array" {
-    const inner1 = [_]Value{ .{ .fixnum = 1 }, .{ .fixnum = 2 } };
-    const inner2 = [_]Value{.{ .fixnum = 3 }};
-    const outer = [_]Value{
-        .{ .array = &inner1 },
-        .{ .array = &inner2 },
-    };
-    const instrs = [_]Instruction{
-        .{ .op = .{ .push_literal = .{ .array = &outer } }, .line = 1 },
-    };
-    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
-    defer testing.allocator.free(data);
-    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
-    defer {
-        for (decoded) |instr| {
-            switch (instr.op) {
-                .push_literal => |v| {
-                    if (v == .array) {
-                        for (v.array) |elem| {
-                            if (elem == .array) testing.allocator.free(elem.array);
-                        }
-                        testing.allocator.free(v.array);
-                    }
-                },
-                .call_word => |n| testing.allocator.free(n),
-            }
-        }
-        testing.allocator.free(decoded);
-    }
-    const arr = decoded[0].op.push_literal.array;
-    try testing.expectEqual(@as(usize, 2), arr.len);
-    try testing.expectEqual(@as(usize, 2), arr[0].array.len);
-    try testing.expectEqual(@as(i64, 1), arr[0].array[0].fixnum);
-    try testing.expectEqual(@as(i64, 2), arr[0].array[1].fixnum);
-    try testing.expectEqual(@as(usize, 1), arr[1].array.len);
-    try testing.expectEqual(@as(i64, 3), arr[1].array[0].fixnum);
-}
-
-test "serializeQuotationInstructions: roundtrip empty hash" {
-    const h = HashTable{};
-    const h_ptr = try testing.allocator.create(HashTable);
-    h_ptr.* = h;
-    defer testing.allocator.destroy(h_ptr);
-    const instrs = [_]Instruction{
-        .{ .op = .{ .push_literal = .{ .hash = h_ptr } }, .line = 1 },
-    };
-    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
-    defer testing.allocator.free(data);
-    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
-    defer {
-        for (decoded) |instr| {
-            switch (instr.op) {
-                .push_literal => |v| {
-                    if (v == .hash) {
-                        v.hash.deinit(testing.allocator);
-                        testing.allocator.destroy(v.hash);
-                    }
-                },
-                .call_word => |n| testing.allocator.free(n),
-            }
-        }
-        testing.allocator.free(decoded);
-    }
-    try testing.expect(decoded[0].op.push_literal == .hash);
-    try testing.expectEqual(@as(u32, 0), decoded[0].op.push_literal.hash.count());
-}
-
-test "serializeQuotationInstructions: roundtrip hash with entries" {
-    var h = HashTable{};
-    try h.put(testing.allocator, "x", .{ .fixnum = 10 });
-    try h.put(testing.allocator, "y", .{ .boolean = false });
-    defer h.deinit(testing.allocator);
-    const h_ptr = try testing.allocator.create(HashTable);
-    h_ptr.* = h;
-    defer testing.allocator.destroy(h_ptr);
-    const instrs = [_]Instruction{
-        .{ .op = .{ .push_literal = .{ .hash = h_ptr } }, .line = 1 },
-    };
-    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
-    defer testing.allocator.free(data);
-    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
-    defer {
-        for (decoded) |instr| {
-            switch (instr.op) {
-                .push_literal => |v| {
-                    if (v == .hash) {
-                        var iter = v.hash.iterator();
-                        while (iter.next()) |entry| {
-                            testing.allocator.free(entry.key_ptr.*);
-                        }
-                        v.hash.deinit(testing.allocator);
-                        testing.allocator.destroy(v.hash);
-                    }
-                },
-                .call_word => |n| testing.allocator.free(n),
-            }
-        }
-        testing.allocator.free(decoded);
-    }
-    const dh = decoded[0].op.push_literal.hash;
-    try testing.expectEqual(@as(u32, 2), dh.count());
-    try testing.expectEqual(@as(i64, 10), dh.get("x").?.fixnum);
-    try testing.expectEqual(false, dh.get("y").?.boolean);
-}
-
-test "serializeQuotationInstructions: roundtrip array containing symbol" {
-    // Matches the `{ cond: }` pattern from prelude.1z
-    const elems = [_]Value{.{ .symbol = "cond" }};
-    const instrs = [_]Instruction{
-        .{ .op = .{ .push_literal = .{ .array = &elems } }, .line = 1 },
-    };
-    const data = try serializeQuotationInstructions(&instrs, testing.allocator);
-    defer testing.allocator.free(data);
-    const decoded = try deserializeQuotationInstructions(data, testing.allocator);
-    defer {
-        for (decoded) |instr| {
-            switch (instr.op) {
-                .push_literal => |v| {
-                    if (v == .array) {
-                        for (v.array) |elem| {
-                            if (elem == .symbol) testing.allocator.free(elem.symbol);
-                        }
-                        testing.allocator.free(v.array);
-                    }
-                },
-                .call_word => |n| testing.allocator.free(n),
-            }
-        }
-        testing.allocator.free(decoded);
-    }
-    const arr = decoded[0].op.push_literal.array;
-    try testing.expectEqual(@as(usize, 1), arr.len);
-    try testing.expectEqualStrings("cond", arr[0].symbol);
-}
-
-// ---------------------------------------------------------------------------
 // row_region tests
 // ---------------------------------------------------------------------------
 
@@ -11980,4 +11631,54 @@ test "rewriteIndexedStackOp: nip-n depth 1 preserves row_region" {
     try testing.expectEqual(StackEntry{ .row_region = 0 }, stack[0]);
     try testing.expectEqual(StackEntry{ .raw_at_slot = 1 }, stack[1]);
     try testing.expectEqual(StackEntry{ .raw_at_slot = 3 }, stack[2]);
+}
+
+test "emitAotMetadata renders runtime-image fields when present" {
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(testing.allocator);
+
+    var meta = test_aot_metadata;
+    meta.runtime_image_present = true;
+    meta.runtime_image_format_version = 2;
+    meta.runtime_image_blob_present = true;
+    meta.runtime_image_word_count = 42;
+
+    try emitAotMetadata(testing.allocator, &out, meta, true);
+
+    try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-present=yes\\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-format-version=2\\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-blob-present=yes\\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-word-count=42\\n") != null);
+}
+
+test "emitAotMetadata omits runtime-image conditional fields when absent" {
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(testing.allocator);
+
+    // test_aot_metadata.runtime_image_present is false by default; the
+    // three conditional keys must not appear at all so the inspector
+    // can keep them as nullable optional fields.
+    try emitAotMetadata(testing.allocator, &out, test_aot_metadata, true);
+
+    try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-present=no\\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-format-version=") == null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-blob-present=") == null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-word-count=") == null);
+}
+
+test "emitAotMetadata renders blob-present=no with non-zero word-count" {
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(testing.allocator);
+
+    var meta = test_aot_metadata;
+    meta.runtime_image_present = true;
+    meta.runtime_image_format_version = 2;
+    meta.runtime_image_blob_present = false;
+    meta.runtime_image_word_count = 7;
+
+    try emitAotMetadata(testing.allocator, &out, meta, true);
+
+    try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-present=yes\\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-blob-present=no\\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-word-count=7\\n") != null);
 }

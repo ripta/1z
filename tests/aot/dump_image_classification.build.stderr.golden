@@ -1,0 +1,7 @@
+image-manifest:
+  modules: 1
+  total: 8
+  structural: 8
+  blob: 0
+  per-module:
+    fixtures/dump_image_dep.1z: structural=8 blob=0 total=8

@@ -1,0 +1,27 @@
+--- timing: index variant on toy.h (translate-c output ~6000 lines) ---
+Name                   Iters        Elapsed   Elapsed/iter   Instrs/iter   Peak Stack
+--------------------   -----   ------------   ------------   -----------   ----------
+native-index (toy.h)       1   77717.416 ms   77717.416 ms       579,781           19
+
+=== Word Profile (top 20 by total time) ===
+  Word                   Calls    Total time     Self time   Time/call
+  #index-of-from         6,403      57334.630 ms  57334.630 ms    8.954 ms
+  if                     49,520     19800.440 ms   4710.747 ms  399.847 us
+  dip                    19,474     11711.388 ms   1971.761 ms  601.385 us
+  #slice                 6,890      11434.266 ms  11434.266 ms    1.659 ms
+  2dip                   6,010       5845.057 ms    242.675 ms  972.555 us
+  native-block-start?    5,920       2247.676 ms     14.480 ms  379.675 us
+  call                   194          641.142 ms      8.570 ms    3.304 ms
+  trim                   274          479.403 ms     40.221 ms    1.749 ms
+  native-line-contains?  6,859        388.507 ms     11.919 ms   56.641 us
+  keep                   116          344.655 ms      4.134 ms    2.971 ms
+  ltrim                  512          294.169 ms     25.747 ms  574.548 us
+  zig>ffi-type           125          256.081 ms     31.632 ms    2.048 ms
+  whitespace?            782          231.245 ms     56.943 ms  295.709 us
+  (dispatch-line)        52           168.010 ms      2.440 ms    3.230 ms
+  #collect               114          152.732 ms      6.325 ms    1.339 ms
+  (read-all-and-close)   2            150.625 ms    360.000 us   75.312 ms
+  stream-read-all        2            150.010 ms    150.010 ms   75.005 ms
+  or                     2,346        101.257 ms      4.024 ms   43.161 us
+  (parse-fn-decl)        38            90.672 ms      1.907 ms    2.386 ms
+  split                  77            87.628 ms     11.399 ms    1.138 ms

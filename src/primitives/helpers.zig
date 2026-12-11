@@ -248,6 +248,7 @@ pub fn valueTypeName(val: Value) []const u8 {
         .iterator => "iterator",
         .doc_string => "doc-string",
         .type_val => "type",
+        .type_descriptor => "type-descriptor",
         .sandbox_spec => "sandbox-spec",
         .unit => "unit",
     };
@@ -312,6 +313,11 @@ pub fn formatValueBrief(allocator: Allocator, val: Value, max_len: usize) ![]con
         .iterator => allocator.dupe(u8, "<iterator>"),
         .doc_string => |s| std.fmt.allocPrint(allocator, "<doc-string \"{s}\">", .{s}),
         .type_val => |tv| std.fmt.allocPrint(allocator, "<type:{s}>", .{tv.name}),
+        .type_descriptor => |desc| std.fmt.allocPrint(
+            allocator,
+            "<type-descriptor:{s}>",
+            .{value_mod.typeKindSymbol(desc.kind)},
+        ),
         .sandbox_spec => allocator.dupe(u8, "<sandbox-spec>"),
         .unit => allocator.dupe(u8, "unit"),
     };
@@ -503,12 +509,15 @@ pub fn popDuration(ctx: *Context) !struct { ns: i128, val: Value } {
     };
 }
 
-/// Return fixnum if the bignum fits in i64, otherwise bignum.
-pub fn demoteBignum(big: BigIntManaged) Value {
+/// Return fixnum if the bignum fits in i64, otherwise box the bignum on
+/// `alloc` and wrap it as a `bignum` Value. The boxed `BigIntManaged`
+/// header lives on `alloc`; its limb array continues to be owned by
+/// `big.allocator`. Both are typically `ctx.arena.allocator()`.
+pub fn demoteBignum(alloc: Allocator, big: BigIntManaged) !Value {
     if (big.fits(i64)) {
         return .{ .fixnum = big.toInt(i64) catch unreachable };
     }
-    return .{ .bignum = big };
+    return .{ .bignum = try value_mod.boxBigInt(alloc, big) };
 }
 
 /// Promote a fixnum to a Managed bignum. Bignums are cloned so the result
@@ -554,10 +563,10 @@ pub fn checkCancellation(ctx: *Context) error{UserThrown}!void {
     // point and unwind immediately.
     if (current.cancellation_phase == .pending) {
         current.cancellation_phase = .unwinding;
-        ctx.thrown_error = .{
+        ctx.thrown_error = value_mod.boxErrorObject(ctx.quotationAllocator(), .{
             .error_type = "task-cancelled",
             .message = "task was cancelled",
-        };
+        }) catch return error.UserThrown;
         return error.UserThrown;
     }
 
@@ -569,10 +578,10 @@ pub fn checkCancellation(ctx: *Context) error{UserThrown}!void {
         current != (current.scope.scope_task orelse current))
     {
         current.cancellation_phase = .unwinding;
-        ctx.thrown_error = .{
+        ctx.thrown_error = value_mod.boxErrorObject(ctx.quotationAllocator(), .{
             .error_type = "task-cancelled",
             .message = "task was cancelled",
-        };
+        }) catch return error.UserThrown;
         return error.UserThrown;
     }
 }

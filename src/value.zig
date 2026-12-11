@@ -178,6 +178,7 @@ pub fn valueContainsBorrowedBuffer(val: Value) bool {
         .parameter,
         .marker,
         .type_val,
+        .type_descriptor,
         .resource,
         .task,
         .iterator,
@@ -400,7 +401,7 @@ pub const TemplateSegment = union(enum) {
 /// Created when type names are used as words.
 pub const TypeValue = struct {
     name: []const u8,
-    descriptor: ?*HashTable,
+    descriptor: ?*TypeDescriptor,
     generated_words: ?[]Value = null,
     member_types: ?[]const *const TypeValue = null,
 };
@@ -412,34 +413,150 @@ pub const DescriptorFlags = struct {
     mutable: bool = false,
 };
 
-/// Allocate a normalized descriptor with the shared boolean property schema.
+/// TypeKind classifies the descriptor kinds. The variant chosen here
+/// determines which payload struct lives inside the `TypeKindData`
+/// tagged union.
+pub const TypeKind = enum {
+    builtin,
+    sentinel,
+    struct_,
+    virtual,
+    enum_,
+    enum_variant,
+    resource,
+    ffi_struct,
+    union_,
+};
+
+/// TypeDescriptor carries a type's metadata in a closed-vocabulary,
+/// statically-typed shape. The four universal boolean properties live
+/// as direct fields; kind-specific data lives in `kind`.
+pub const TypeDescriptor = struct {
+    numeric: bool = false,
+    exact: bool = false,
+    integer: bool = false,
+    mutable: bool = false,
+    kind: TypeKindData,
+};
+
+/// TypeKindData carries the kind-specific payload of a TypeDescriptor.
+pub const TypeKindData = union(TypeKind) {
+    builtin: void,
+    sentinel: void,
+    struct_: StructData,
+    virtual: VirtualData,
+    enum_: EnumData,
+    enum_variant: EnumVariantData,
+    resource: ResourceData,
+    ffi_struct: FfiStructData,
+    /// Anonymous union types carry their member list on `TypeValue.member_types`;
+    /// the descriptor itself has no extra kind-specific data beyond the
+    /// universal flags inferred from the union members.
+    union_: void,
+};
+
+/// StructData carries the metadata of a struct-defined type.
+pub const StructData = struct {
+    fields: []const []const u8 = &.{},
+    field_types: []const ?*const TypeValue = &.{},
+};
+
+/// VirtualData carries the metadata of a virtual-defined type.
+pub const VirtualData = struct {
+    /// Inner type for non-parameterized virtual types: the wrap target.
+    /// For struct-backed virtual types this is null; reach the anon
+    /// struct through `anon_struct` instead.
+    inner_type: ?*const TypeValue = null,
+    /// For struct-backed virtual types, the anonymous struct backing.
+    /// Mirrors `VirtualType.anon_struct` so descriptor-only readers can
+    /// reach the struct shape.
+    anon_struct: ?*const StructType = null,
+    /// Type parameters for parameterized types (e.g. `[fixnum]` for
+    /// `array(fixnum)`).
+    type_params: []const *const TypeValue = &.{},
+};
+
+/// EnumData carries the metadata of an enum-defined type.
+pub const EnumData = struct {
+    variants: []const Variant = &.{},
+};
+
+/// Variant pairs a variant name with its inner-type, mirroring the
+/// `(name, type)` shape carried by enum descriptors.
+pub const Variant = struct {
+    name: []const u8,
+    type_val: ?*const TypeValue = null,
+};
+
+/// EnumVariantData carries the metadata of a single enum variant's TypeValue.
+pub const EnumVariantData = struct {
+    parent: ?*const TypeValue = null,
+    inner_type: ?*const TypeValue = null,
+};
+
+/// ResourceData carries the metadata of a resource type.
+pub const ResourceData = struct {
+    resource_kind: []const u8 = &.{},
+};
+
+/// FfiStructData carries the metadata of an FFI struct type.
+pub const FfiStructData = struct {
+    fields: []const []const u8 = &.{},
+    field_types: []const ?*const TypeValue = &.{},
+    /// Pointer to the FFI layout object, encoded as a usize. The
+    /// previous `MutableMap` descriptor stored this as a fixnum
+    /// carrying the pointer; the value-level shape is preserved.
+    ffi_layout: usize = 0,
+};
+
+/// Allocate a TypeDescriptor with the given kind payload and universal
+/// boolean flags. Producers that build kind-specific payloads
+/// progressively can pass `.{ .builtin = {} }` (or the eventual kind
+/// with empty defaults) and mutate `desc.kind` afterwards.
 pub fn createTypeDescriptor(
     allocator: std.mem.Allocator,
-    category: []const u8,
+    kind: TypeKindData,
     flags: DescriptorFlags,
-) !*MutableMap {
-    const desc = try allocator.create(MutableMap);
-    desc.* = MutableMap{};
-    try desc.put(allocator, "type", .{ .symbol = category });
-    try desc.put(allocator, "numeric", .{ .boolean = flags.numeric });
-    try desc.put(allocator, "exact", .{ .boolean = flags.exact });
-    try desc.put(allocator, "integer", .{ .boolean = flags.integer });
-    try desc.put(allocator, "mutable", .{ .boolean = flags.mutable });
-
+) !*TypeDescriptor {
+    const desc = try allocator.create(TypeDescriptor);
+    desc.* = .{
+        .numeric = flags.numeric,
+        .exact = flags.exact,
+        .integer = flags.integer,
+        .mutable = flags.mutable,
+        .kind = kind,
+    };
     return desc;
 }
 
-pub fn createBuiltinTypeDescriptor(allocator: std.mem.Allocator, flags: DescriptorFlags) !*MutableMap {
-    return createTypeDescriptor(allocator, "builtin-type:", flags);
+pub fn createBuiltinTypeDescriptor(allocator: std.mem.Allocator, flags: DescriptorFlags) !*TypeDescriptor {
+    return createTypeDescriptor(allocator, .{ .builtin = {} }, flags);
 }
 
-pub fn createSentinelTypeDescriptor(allocator: std.mem.Allocator) !*MutableMap {
-    return createTypeDescriptor(allocator, "sentinel:", .{});
+pub fn createSentinelTypeDescriptor(allocator: std.mem.Allocator) !*TypeDescriptor {
+    return createTypeDescriptor(allocator, .{ .sentinel = {} }, .{});
 }
 
-pub fn destroyTypeDescriptor(allocator: std.mem.Allocator, desc: *MutableMap) void {
-    desc.deinit(allocator);
+pub fn destroyTypeDescriptor(allocator: std.mem.Allocator, desc: *TypeDescriptor) void {
     allocator.destroy(desc);
+}
+
+/// Returns the stored symbol name for a TypeKindData variant. The 1z
+/// symbol-literal syntax `name:` produces a symbol whose stored name is
+/// `name` (the trailing colon is syntactic), so these strings omit the
+/// colon. The 1z-level inspect form re-adds the colon when printing.
+pub fn typeKindSymbol(kind: TypeKindData) []const u8 {
+    return switch (kind) {
+        .builtin => "builtin-type",
+        .sentinel => "sentinel",
+        .struct_ => "struct-descriptor",
+        .virtual => "virtual",
+        .enum_ => "enum-descriptor",
+        .enum_variant => "enum-variant",
+        .resource => "resource-type",
+        .ffi_struct => "ffi-struct-type",
+        .union_ => "union-type",
+    };
 }
 
 /// StructInstance represents an instance of a struct type.
@@ -449,7 +566,7 @@ pub const StructInstance = struct {
     fields: []Value, // Field values in order (mutable for setter support)
 };
 
-fn structTypeDescriptor(st: *const StructType) ?*const HashTable {
+fn structTypeDescriptor(st: *const StructType) ?*const TypeDescriptor {
     const tv = st.type_val orelse return null;
     return tv.descriptor;
 }
@@ -468,6 +585,12 @@ pub const ModuleWord = struct {
     provenance: ?WordProvenance = null,
     capability: Capability = .none,
     dispatch_id: u32 = 0,
+    /// JIT dispatch table ID, populated when this word is registered for
+    /// AOT-compiled execution. The runtime-image loader sets this from
+    /// the embedded image so module-private dictionary entries can fall
+    /// through to compiled dispatch when their compound body is the M1
+    /// stub.
+    word_id: ?u32 = null,
     action: union(enum) {
         compound: []const Instruction,
         native: NativeFn,
@@ -559,6 +682,27 @@ pub const ErrorObject = struct {
         return true;
     }
 };
+
+/// Allocate an `ErrorObject` box on the given allocator and return its
+/// pointer. The `error_value` `Value` variant stores this pointer; the
+/// inner `error_type`, `message`, `data`, and `stack_trace` fields remain
+/// owned by whatever allocator the caller used for them (typically the
+/// per-context arena).
+pub fn boxErrorObject(alloc: std.mem.Allocator, obj: ErrorObject) !*ErrorObject {
+    const ptr = try alloc.create(ErrorObject);
+    ptr.* = obj;
+    return ptr;
+}
+
+/// Allocate a `BigIntManaged` box on the given allocator and return its
+/// pointer. The `bignum` `Value` variant stores this pointer; the limb
+/// array is still owned by `obj.allocator` (which is typically the same
+/// per-context arena). The box itself leaks until the arena is reclaimed.
+pub fn boxBigInt(alloc: std.mem.Allocator, obj: BigIntManaged) !*BigIntManaged {
+    const ptr = try alloc.create(BigIntManaged);
+    ptr.* = obj;
+    return ptr;
+}
 
 fn formatSpecEql(a: FormatSpec, b: FormatSpec) bool {
     return a.width == b.width and a.fill == b.fill and a.align_left == b.align_left;
@@ -661,7 +805,7 @@ fn writeFormatSpec(writer: anytype, spec: FormatSpec) !void {
 pub const Value = union(enum) {
     fixnum: i64,
     float: f64,
-    bignum: BigIntManaged,
+    bignum: *BigIntManaged,
     boolean: bool,
     string: []const u8,
     symbol: []const u8,
@@ -683,12 +827,13 @@ pub const Value = union(enum) {
     template: []const TemplateSegment,
     benchmark_report: *BenchmarkReportHandle,
     stack_effect: StackEffect,
-    error_value: ErrorObject,
+    error_value: *ErrorObject,
     task: *Task,
     channel: *Channel,
     iterator: *Iterator,
     doc_string: []const u8,
     type_val: *TypeValue,
+    type_descriptor: *const TypeDescriptor,
     sandbox_spec: *SandboxSpec,
     unit: void,
 
@@ -872,6 +1017,7 @@ pub const Value = union(enum) {
             },
             .doc_string => |s| try writer.print("<doc-string \"{s}\">", .{s}),
             .type_val => |tv| try writer.print("<type:{s}>", .{tv.name}),
+            .type_descriptor => |desc| try writer.print("<type-descriptor:{s}>", .{typeKindSymbol(desc.kind)}),
             .sandbox_spec => |spec| try spec.writeGranted(writer),
             .unit => try writer.writeAll("unit"),
         }
@@ -886,7 +1032,7 @@ pub const Value = union(enum) {
         return switch (self) {
             .fixnum => |a| a == other.fixnum,
             .float => |a| a == other.float,
-            .bignum => |a| a.toConst().eql(other.bignum.toConst()),
+            .bignum => |a| a.toConst().eql(other.bignum.*.toConst()),
             .boolean => |a| a == other.boolean,
             .string => |a| simd.eqlBytes(a, other.string),
             .symbol => |a| simd.eqlBytes(a, other.symbol),
@@ -995,7 +1141,7 @@ pub const Value = union(enum) {
             // Benchmark reports are equal if they refer to the same object
             .benchmark_report => |a| a == other.benchmark_report,
             .stack_effect => |a| a.eql(other.stack_effect),
-            .error_value => |a| a.eql(other.error_value),
+            .error_value => |a| a.eql(other.error_value.*),
             .task => |a| a == other.task,
             .channel => |a| a == other.channel,
             .iterator => |a| a == other.iterator,
@@ -1007,6 +1153,7 @@ pub const Value = union(enum) {
                 }
                 return b.descriptor == null and a == b;
             },
+            .type_descriptor => |a| a == other.type_descriptor,
             .sandbox_spec => |a| a == other.sandbox_spec,
             .unit => true,
         };
@@ -1196,6 +1343,10 @@ pub const Value = union(enum) {
                 const ptr_val = @intFromPtr(tv);
                 hasher.update(std.mem.asBytes(&ptr_val));
             },
+            .type_descriptor => |desc| {
+                const ptr_val = @intFromPtr(desc);
+                hasher.update(std.mem.asBytes(&ptr_val));
+            },
             .sandbox_spec => |spec| {
                 const ptr_val = @intFromPtr(spec);
                 hasher.update(std.mem.asBytes(&ptr_val));
@@ -1206,6 +1357,16 @@ pub const Value = union(enum) {
         return hasher.final();
     }
 };
+
+// Size budget for the Value union. The largest variants, which are currently ErrorObject and BigIntManaged,
+// are heap-indirected, so the union body is currently driven by Quotation and StackEffect at 32 bytes plus
+// the 4-byte tag and padding.
+//
+// A regression here multiplies across every stack slot, every array element, every hash bucket value, and
+// every push_literal instruction. If a new variant pushes the union wider, change this assertion deliberately.
+comptime {
+    std.debug.assert(@sizeOf(Value) == 40);
+}
 
 // =============================================================================
 // Tests
@@ -1518,7 +1679,7 @@ test "valueContainsBorrowedBuffer detects direct packed and nested borrowed buff
     };
 
     var err_data = borrowed_inner;
-    const err_obj = ErrorObject{
+    var err_obj = ErrorObject{
         .error_type = "borrowed-buffer-escape",
         .message = "test",
         .data = &err_data,
@@ -1529,7 +1690,7 @@ test "valueContainsBorrowedBuffer detects direct packed and nested borrowed buff
     try std.testing.expect(valueContainsBorrowedBuffer(packed_borrowed));
     try std.testing.expect(valueContainsBorrowedBuffer(.{ .array = nested_array[0..] }));
     try std.testing.expect(valueContainsBorrowedBuffer(.{ .struct_instance = &struct_instance }));
-    try std.testing.expect(valueContainsBorrowedBuffer(.{ .error_value = err_obj }));
+    try std.testing.expect(valueContainsBorrowedBuffer(.{ .error_value = &err_obj }));
     try std.testing.expect(!valueContainsBorrowedBuffer(.{ .fixnum = 42 }));
 }
 
@@ -1637,4 +1798,123 @@ test "resource hash consistent with equality" {
     const val1 = Value{ .resource = &r1 };
     const val2 = Value{ .resource = &r2 };
     try std.testing.expectEqual(val1.hashValue(), val2.hashValue());
+}
+
+test "TypeDescriptor default construction" {
+    const desc: TypeDescriptor = .{ .kind = .{ .builtin = {} } };
+    try std.testing.expectEqual(false, desc.numeric);
+    try std.testing.expectEqual(false, desc.exact);
+    try std.testing.expectEqual(false, desc.integer);
+    try std.testing.expectEqual(false, desc.mutable);
+    try std.testing.expectEqual(TypeKind.builtin, @as(TypeKind, desc.kind));
+}
+
+test "TypeKindData exhaustive switch over all variants" {
+    const variants = [_]TypeKindData{
+        .{ .builtin = {} },
+        .{ .sentinel = {} },
+        .{ .struct_ = .{} },
+        .{ .virtual = .{} },
+        .{ .enum_ = .{} },
+        .{ .enum_variant = .{} },
+        .{ .resource = .{} },
+        .{ .ffi_struct = .{} },
+        .{ .union_ = {} },
+    };
+    for (variants) |v| {
+        const tag: TypeKind = switch (v) {
+            .builtin => .builtin,
+            .sentinel => .sentinel,
+            .struct_ => .struct_,
+            .virtual => .virtual,
+            .enum_ => .enum_,
+            .enum_variant => .enum_variant,
+            .resource => .resource,
+            .ffi_struct => .ffi_struct,
+            .union_ => .union_,
+        };
+        try std.testing.expectEqual(@as(TypeKind, v), tag);
+    }
+}
+
+test "createTypeDescriptor preserves flags and kind" {
+    const desc = try createTypeDescriptor(
+        std.testing.allocator,
+        .{ .builtin = {} },
+        .{ .numeric = true, .integer = true },
+    );
+    defer destroyTypeDescriptor(std.testing.allocator, desc);
+    try std.testing.expect(desc.numeric);
+    try std.testing.expect(!desc.exact);
+    try std.testing.expect(desc.integer);
+    try std.testing.expect(!desc.mutable);
+    try std.testing.expectEqual(TypeKind.builtin, @as(TypeKind, desc.kind));
+}
+
+test "createBuiltinTypeDescriptor wires builtin kind" {
+    const desc = try createBuiltinTypeDescriptor(std.testing.allocator, .{ .mutable = true });
+    defer destroyTypeDescriptor(std.testing.allocator, desc);
+    try std.testing.expect(desc.mutable);
+    try std.testing.expectEqual(TypeKind.builtin, @as(TypeKind, desc.kind));
+}
+
+test "createSentinelTypeDescriptor wires sentinel kind" {
+    const desc = try createSentinelTypeDescriptor(std.testing.allocator);
+    defer destroyTypeDescriptor(std.testing.allocator, desc);
+    try std.testing.expectEqual(TypeKind.sentinel, @as(TypeKind, desc.kind));
+}
+
+test "StructData default fields are empty slices" {
+    const data: StructData = .{};
+    try std.testing.expectEqual(@as(usize, 0), data.fields.len);
+    try std.testing.expectEqual(@as(usize, 0), data.field_types.len);
+}
+
+test "VirtualData default fields are null and empty" {
+    const data: VirtualData = .{};
+    try std.testing.expectEqual(@as(?*const TypeValue, null), data.inner_type);
+    try std.testing.expectEqual(@as(?*const StructType, null), data.anon_struct);
+    try std.testing.expectEqual(@as(usize, 0), data.type_params.len);
+}
+
+test "EnumData and Variant round-trip" {
+    var fixnum_tv = TypeValue{ .name = "fixnum", .descriptor = null };
+    const variants = [_]Variant{
+        .{ .name = "red", .type_val = &fixnum_tv },
+        .{ .name = "green", .type_val = null },
+    };
+    const data: EnumData = .{ .variants = &variants };
+    try std.testing.expectEqual(@as(usize, 2), data.variants.len);
+    try std.testing.expectEqualStrings("red", data.variants[0].name);
+    try std.testing.expect(data.variants[0].type_val == &fixnum_tv);
+    try std.testing.expectEqualStrings("green", data.variants[1].name);
+    try std.testing.expectEqual(@as(?*const TypeValue, null), data.variants[1].type_val);
+}
+
+test "EnumVariantData carries parent and inner_type" {
+    var parent_tv = TypeValue{ .name = "color", .descriptor = null };
+    var inner_tv = TypeValue{ .name = "fixnum", .descriptor = null };
+    const data: EnumVariantData = .{ .parent = &parent_tv, .inner_type = &inner_tv };
+    try std.testing.expect(data.parent == &parent_tv);
+    try std.testing.expect(data.inner_type == &inner_tv);
+}
+
+test "ResourceData carries resource_kind" {
+    const data: ResourceData = .{ .resource_kind = "stream" };
+    try std.testing.expectEqualStrings("stream", data.resource_kind);
+}
+
+test "FfiStructData defaults" {
+    const data: FfiStructData = .{};
+    try std.testing.expectEqual(@as(usize, 0), data.fields.len);
+    try std.testing.expectEqual(@as(usize, 0), data.field_types.len);
+    try std.testing.expectEqual(@as(usize, 0), data.ffi_layout);
+}
+
+test "TypeValue carries TypeDescriptor pointer" {
+    const desc = try createBuiltinTypeDescriptor(std.testing.allocator, .{ .numeric = true });
+    defer destroyTypeDescriptor(std.testing.allocator, desc);
+    const tv = TypeValue{ .name = "fixnum", .descriptor = desc };
+    try std.testing.expectEqualStrings("fixnum", tv.name);
+    try std.testing.expect(tv.descriptor.?.numeric);
 }

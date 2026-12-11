@@ -31,6 +31,8 @@ const trace_mod = @import("trace.zig");
 const call_graph = @import("call_graph.zig");
 const effect_inference = @import("effect_inference.zig");
 const aot_freeze = @import("aot_freeze.zig");
+const aot_image = @import("aot_image.zig");
+const aot_image_emit = @import("aot_image_emit.zig");
 const ir_codegen = @import("ir_codegen.zig");
 const bail_stats_mod = @import("bail_stats.zig");
 
@@ -86,13 +88,13 @@ fn printErrorDetails(ctx: *Context, writer: anytype, err: anyerror) void {
         var kebab_buf: [128]u8 = undefined;
         const kebab_name = pascalToKebabRuntime(@errorName(err), &kebab_buf);
         const duped_name = alloc.dupe(u8, kebab_name) catch @errorName(err);
-        const error_obj = ErrorObject{
+        var error_obj = ErrorObject{
             .error_type = duped_name,
             .message = duped_name,
             .data = null,
             .stack_trace = stack_trace,
         };
-        hooks.fireHooks(ctx, "on:unhandled-error", &.{.{ .error_value = error_obj }});
+        hooks.fireHooks(ctx, "on:unhandled-error", &.{.{ .error_value = &error_obj }});
     }
 
     const details = ctx.error_details.items;
@@ -1855,6 +1857,9 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
     var compilation_stats = false;
     var compile_all_prelude = false;
     var save_temps = false;
+    var dump_image_classification = false;
+    var dump_image_c = false;
+    var emit_runtime_image_flag = false;
     var interpreter_fallback: ir_codegen.InterpreterFallbackMode = .auto;
     var lock_interpreter_setting = false;
     var static_libs: std.ArrayListUnmanaged([]const u8) = .{};
@@ -1889,6 +1894,18 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
         }
         if (std.mem.eql(u8, arg, "--save-temps")) {
             save_temps = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--dump-aot-image-classification")) {
+            dump_image_classification = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--dump-aot-image-c")) {
+            dump_image_c = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--emit-runtime-image")) {
+            emit_runtime_image_flag = true;
             continue;
         }
         if (std.mem.startsWith(u8, arg, "--link-static=")) {
@@ -1953,7 +1970,7 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
     const allocator = mem_limit.allocator();
 
     const source = source_file orelse {
-        err_writer.writeAll("Usage: 1z build <file.1z> [-o <output>] [--save-temps] [--compilation-stats] [--compile-all-prelude] [--interpreter-fallback=true|false|auto] [--lock-interpreter-setting]\n") catch {};
+        err_writer.writeAll("Usage: 1z build <file.1z> [-o <output>] [--save-temps] [--compilation-stats] [--compile-all-prelude] [--interpreter-fallback=true|false|auto] [--lock-interpreter-setting] [--dump-aot-image-classification] [--dump-aot-image-c] [--emit-runtime-image]\n") catch {};
         err_writer.flush() catch {};
         return 1;
     };
@@ -2009,6 +2026,7 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
     var freeze_diagnostics: aot_freeze.FreezeDiagnostics = .{};
     var freeze_result = aot_freeze.freezeModuleGraphOpts(ctx, source, &freeze_diagnostics, allocator, .{
         .compile_all_prelude = compile_all_prelude,
+        .runtime_image = emit_runtime_image_flag,
     }) catch |err| {
         if (err == error.MissingStackEffects) {
             for (freeze_diagnostics.missing_stack_effects) |name| {
@@ -2020,10 +2038,17 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
             allocator.free(freeze_diagnostics.missing_stack_effects);
         } else if (err == error.DisallowedDynamicFeature) {
             if (freeze_diagnostics.fatal_dynamic_feature) |feature_use| {
-                err_writer.print(
-                    "Error: AOT build disallows dynamic feature '{s}' in '{s}'\n",
-                    .{ feature_use.feature_name, feature_use.caller_name },
-                ) catch {};
+                if (emit_runtime_image_flag and std.mem.eql(u8, feature_use.feature_name, "compile!")) {
+                    err_writer.print(
+                        "Error: 'compile!' is not yet supported in runtime-image AOT (in '{s}'); compiling new code at runtime requires growing the dispatch table, which is not yet implemented for runtime-image builds\n",
+                        .{feature_use.caller_name},
+                    ) catch {};
+                } else {
+                    err_writer.print(
+                        "Error: AOT build disallows dynamic feature '{s}' in '{s}'\n",
+                        .{ feature_use.feature_name, feature_use.caller_name },
+                    ) catch {};
+                }
             } else {
                 err_writer.writeAll("Error: AOT build disallows a dynamic feature\n") catch {};
             }
@@ -2034,6 +2059,65 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
         return 1;
     };
     defer freeze_result.deinit(allocator);
+
+    if (dump_image_classification) {
+        var manifest = aot_image.buildImageManifest(ctx, allocator) catch |err| {
+            err_writer.print("Error building image manifest: {s}\n", .{@errorName(err)}) catch {};
+            err_writer.flush() catch {};
+            return 1;
+        };
+        defer manifest.deinit(allocator);
+
+        var dump_buf: std.ArrayListUnmanaged(u8) = .{};
+        defer dump_buf.deinit(allocator);
+        aot_image.writeManifestDump(&dump_buf, allocator, manifest) catch {
+            err_writer.writeAll("Error: out of memory rendering image manifest\n") catch {};
+            err_writer.flush() catch {};
+            return 1;
+        };
+        err_writer.writeAll(dump_buf.items) catch {};
+        err_writer.flush() catch {};
+
+        // Touch the output path so build pipelines that declare it as an
+        // output (test frameworks, make rules) see a file. The dump flag is
+        // a diagnostic mode -- no real binary is produced.
+        if (std.fs.cwd().createFile(output, .{ .truncate = true })) |f| f.close() else |_| {}
+
+        return 0;
+    }
+
+    if (dump_image_c) {
+        var manifest = aot_image.buildImageManifest(ctx, allocator) catch |err| {
+            err_writer.print("Error building image manifest: {s}\n", .{@errorName(err)}) catch {};
+            err_writer.flush() catch {};
+            return 1;
+        };
+        defer manifest.deinit(allocator);
+
+        var image_word_lookup: std.StringHashMapUnmanaged(u32) = .{};
+        defer image_word_lookup.deinit(allocator);
+        for (freeze_result.words) |w| {
+            image_word_lookup.put(allocator, w.name, w.word_id) catch {
+                err_writer.writeAll("Error: out of memory while building word-id lookup\n") catch {};
+                err_writer.flush() catch {};
+                return 1;
+            };
+        }
+
+        var dump_buf: std.ArrayListUnmanaged(u8) = .{};
+        defer dump_buf.deinit(allocator);
+        _ = aot_image_emit.emitImageC(&dump_buf, allocator, ctx, manifest, &image_word_lookup) catch {
+            err_writer.writeAll("Error: out of memory rendering image C\n") catch {};
+            err_writer.flush() catch {};
+            return 1;
+        };
+        err_writer.writeAll(dump_buf.items) catch {};
+        err_writer.flush() catch {};
+
+        if (std.fs.cwd().createFile(output, .{ .truncate = true })) |f| f.close() else |_| {}
+
+        return 0;
+    }
 
     if (freeze_result.warnings.len > 0) {
         for (freeze_result.warnings) |warning| {
@@ -2096,6 +2180,7 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
         aot_metadata,
         &codegen_diagnostics,
         ctx,
+        emit_runtime_image_flag,
         allocator,
     ) catch |err| {
         printQuotationFallbackWarnings(&codegen_diagnostics, allow_interpreter_fallback, err_writer, allocator);
@@ -2182,6 +2267,16 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
     }
 
     printInterpreterLinkSummary(interpreter_fallback, lock_interpreter_setting, &codegen_diagnostics, err_writer);
+
+    if (codegen_diagnostics.image_stats) |stats| {
+        err_writer.print("runtime-image: words={d} stack-effects={d} typevalue-slots={d} blob-present={s}\n", .{
+            stats.word_count,
+            stats.stack_effect_count,
+            stats.typevalue_slot_count,
+            if (stats.blob_present) "true" else "false",
+        }) catch {};
+        err_writer.flush() catch {};
+    }
 
     // Write C source to a temp file.
     const tmpdir = std.posix.getenv("TMPDIR") orelse "/tmp";
@@ -2673,45 +2768,49 @@ fn handleInspect(gpa: std.mem.Allocator, args: []const []const u8) u8 {
         },
     };
 
-    out_writer.writeAll("kind: aot-binary\n") catch {};
-    out_writer.print("target: {s}\n", .{fields.target_triple}) catch {};
-    out_writer.print("build-mode: {s}\n", .{fields.build_mode}) catch {};
-    out_writer.print(
+    writeInspectReport(out_writer, fields) catch {};
+    out_writer.flush() catch {};
+    return 0;
+}
+
+fn writeInspectReport(w: anytype, fields: AotInspectFields) !void {
+    try w.writeAll("kind: aot-binary\n");
+    try w.print("target: {s}\n", .{fields.target_triple});
+    try w.print("build-mode: {s}\n", .{fields.build_mode});
+    try w.print(
         "interpreter: linked={s}, fallback={s}, locked={s}\n",
         .{ fields.interpreter_linked, fields.interpreter_fallback_mode, fields.interpreter_setting_locked },
-    ) catch {};
+    );
     if (std.mem.eql(u8, fields.runtime_image_present, "yes") and
         fields.runtime_image_format_version != null and
         fields.runtime_image_blob_present != null and
         fields.runtime_image_word_count != null)
     {
-        out_writer.print(
+        try w.print(
             "runtime-image: present=yes, format-version={s}, blob-present={s}, word-count={s}\n",
             .{
                 fields.runtime_image_format_version.?,
                 fields.runtime_image_blob_present.?,
                 fields.runtime_image_word_count.?,
             },
-        ) catch {};
+        );
     } else {
-        out_writer.print("runtime-image: present={s}\n", .{fields.runtime_image_present}) catch {};
+        try w.print("runtime-image: present={s}\n", .{fields.runtime_image_present});
     }
-    out_writer.print("1z-version: {s}\n", .{fields.onez_version}) catch {};
-    out_writer.print("prelude-hash: {s}\n", .{fields.prelude_hash}) catch {};
+    try w.print("1z-version: {s}\n", .{fields.onez_version});
+    try w.print("prelude-hash: {s}\n", .{fields.prelude_hash});
     if (fields.onez_git_commit) |v| {
-        out_writer.print("1z-git-commit: {s}\n", .{v}) catch {};
+        try w.print("1z-git-commit: {s}\n", .{v});
     }
     if (fields.zig_version) |v| {
-        out_writer.print("zig-version: {s}\n", .{v}) catch {};
+        try w.print("zig-version: {s}\n", .{v});
     }
     if (fields.c_compiler_id) |v| {
-        out_writer.print("c-compiler-id: {s}\n", .{v}) catch {};
+        try w.print("c-compiler-id: {s}\n", .{v});
     }
     if (fields.c_compiler_version) |v| {
-        out_writer.print("c-compiler-version: {s}\n", .{v}) catch {};
+        try w.print("c-compiler-version: {s}\n", .{v});
     }
-    out_writer.flush() catch {};
-    return 0;
 }
 
 fn repl(ctx: *Context, verbosity: Verbosity, max_memory_bytes: usize) void {
@@ -3146,6 +3245,9 @@ test {
     _ = @import("lsp/mod.zig");
     _ = @import("simd.zig");
     _ = @import("aot_freeze.zig");
+    _ = @import("aot_image.zig");
+    _ = @import("aot_image_emit.zig");
+    _ = @import("aot_image_loader.zig");
 }
 
 test "writeVersion emits '1z <version>\\n'" {
@@ -3229,14 +3331,14 @@ test "parseAotMetadata captures runtime-image conditional fields" {
         "build-mode=ReleaseSafe\n" ++
         "onez-version=0.1.0-dev\n" ++
         "prelude-hash=" ++ ("0123456789abcdef" ** 4) ++ "\n" ++
-        "runtime-image-format-version=1\n" ++
+        "runtime-image-format-version=3\n" ++
         "runtime-image-blob-present=yes\n" ++
         "runtime-image-word-count=412\n" ++
         ">>\n";
     var err_ctx: AotInspectErrorContext = .{};
     const fields = try parseAotMetadata(sample, &err_ctx);
     try std.testing.expectEqualStrings("yes", fields.runtime_image_present);
-    try std.testing.expectEqualStrings("1", fields.runtime_image_format_version.?);
+    try std.testing.expectEqualStrings("3", fields.runtime_image_format_version.?);
     try std.testing.expectEqualStrings("yes", fields.runtime_image_blob_present.?);
     try std.testing.expectEqualStrings("412", fields.runtime_image_word_count.?);
 }
@@ -3316,4 +3418,148 @@ test "parseAotMetadata reports malformed line" {
     var err_ctx: AotInspectErrorContext = .{};
     const result = parseAotMetadata(sample, &err_ctx);
     try std.testing.expectError(error.MalformedLine, result);
+}
+
+const test_prelude_hash = "0123456789abcdef" ** 4;
+
+fn baseInspectFields() AotInspectFields {
+    return .{
+        .schema_version = "1",
+        .interpreter_linked = "yes",
+        .interpreter_fallback_mode = "auto",
+        .interpreter_setting_locked = "no",
+        .runtime_image_present = "no",
+        .target_triple = "aarch64-macos",
+        .build_mode = "ReleaseSafe",
+        .onez_version = "0.1.0-dev",
+        .prelude_hash = test_prelude_hash,
+    };
+}
+
+test "writeInspectReport renders required fields with runtime-image absent" {
+    var buf: [512]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try writeInspectReport(fbs.writer(), baseInspectFields());
+    const expected = "kind: aot-binary\n" ++
+        "target: aarch64-macos\n" ++
+        "build-mode: ReleaseSafe\n" ++
+        "interpreter: linked=yes, fallback=auto, locked=no\n" ++
+        "runtime-image: present=no\n" ++
+        "1z-version: 0.1.0-dev\n" ++
+        "prelude-hash: " ++ test_prelude_hash ++ "\n";
+    try std.testing.expectEqualStrings(expected, fbs.getWritten());
+}
+
+test "writeInspectReport renders runtime-image with blob present" {
+    var fields = baseInspectFields();
+    fields.interpreter_linked = "no";
+    fields.runtime_image_present = "yes";
+    fields.runtime_image_format_version = "3";
+    fields.runtime_image_blob_present = "yes";
+    fields.runtime_image_word_count = "8";
+
+    var buf: [512]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try writeInspectReport(fbs.writer(), fields);
+    const expected = "kind: aot-binary\n" ++
+        "target: aarch64-macos\n" ++
+        "build-mode: ReleaseSafe\n" ++
+        "interpreter: linked=no, fallback=auto, locked=no\n" ++
+        "runtime-image: present=yes, format-version=3, blob-present=yes, word-count=8\n" ++
+        "1z-version: 0.1.0-dev\n" ++
+        "prelude-hash: " ++ test_prelude_hash ++ "\n";
+    try std.testing.expectEqualStrings(expected, fbs.getWritten());
+}
+
+test "writeInspectReport renders runtime-image without blob" {
+    var fields = baseInspectFields();
+    fields.runtime_image_present = "yes";
+    fields.runtime_image_format_version = "3";
+    fields.runtime_image_blob_present = "no";
+    fields.runtime_image_word_count = "0";
+
+    var buf: [512]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try writeInspectReport(fbs.writer(), fields);
+    const expected = "kind: aot-binary\n" ++
+        "target: aarch64-macos\n" ++
+        "build-mode: ReleaseSafe\n" ++
+        "interpreter: linked=yes, fallback=auto, locked=no\n" ++
+        "runtime-image: present=yes, format-version=3, blob-present=no, word-count=0\n" ++
+        "1z-version: 0.1.0-dev\n" ++
+        "prelude-hash: " ++ test_prelude_hash ++ "\n";
+    try std.testing.expectEqualStrings(expected, fbs.getWritten());
+}
+
+test "writeInspectReport renders optional toolchain provenance when present" {
+    var fields = baseInspectFields();
+    fields.onez_git_commit = "ab" ** 20;
+    fields.zig_version = "0.15.2";
+    fields.c_compiler_id = "zig clang";
+    fields.c_compiler_version = "Homebrew clang version 20.1.8";
+
+    var buf: [512]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try writeInspectReport(fbs.writer(), fields);
+    const expected = "kind: aot-binary\n" ++
+        "target: aarch64-macos\n" ++
+        "build-mode: ReleaseSafe\n" ++
+        "interpreter: linked=yes, fallback=auto, locked=no\n" ++
+        "runtime-image: present=no\n" ++
+        "1z-version: 0.1.0-dev\n" ++
+        "prelude-hash: " ++ test_prelude_hash ++ "\n" ++
+        "1z-git-commit: " ++ ("ab" ** 20) ++ "\n" ++
+        "zig-version: 0.15.2\n" ++
+        "c-compiler-id: zig clang\n" ++
+        "c-compiler-version: Homebrew clang version 20.1.8\n";
+    try std.testing.expectEqualStrings(expected, fbs.getWritten());
+}
+
+test "writeInspectReport falls back to short form when conditional fields missing" {
+    var fields = baseInspectFields();
+    fields.runtime_image_present = "yes";
+    // format-version, blob-present, and word-count remain null.
+
+    var buf: [512]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try writeInspectReport(fbs.writer(), fields);
+    const expected = "kind: aot-binary\n" ++
+        "target: aarch64-macos\n" ++
+        "build-mode: ReleaseSafe\n" ++
+        "interpreter: linked=yes, fallback=auto, locked=no\n" ++
+        "runtime-image: present=yes\n" ++
+        "1z-version: 0.1.0-dev\n" ++
+        "prelude-hash: " ++ test_prelude_hash ++ "\n";
+    try std.testing.expectEqualStrings(expected, fbs.getWritten());
+}
+
+test "writeInspectReport renders fields in the documented order" {
+    var fields = baseInspectFields();
+    fields.interpreter_linked = "no";
+    fields.interpreter_fallback_mode = "false";
+    fields.interpreter_setting_locked = "yes";
+    fields.runtime_image_present = "yes";
+    fields.runtime_image_format_version = "3";
+    fields.runtime_image_blob_present = "yes";
+    fields.runtime_image_word_count = "412";
+    fields.onez_git_commit = "cd" ** 20;
+    fields.zig_version = "0.15.2";
+    fields.c_compiler_id = "zig clang";
+    fields.c_compiler_version = "Homebrew clang version 20.1.8";
+
+    var buf: [512]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try writeInspectReport(fbs.writer(), fields);
+    const expected = "kind: aot-binary\n" ++
+        "target: aarch64-macos\n" ++
+        "build-mode: ReleaseSafe\n" ++
+        "interpreter: linked=no, fallback=false, locked=yes\n" ++
+        "runtime-image: present=yes, format-version=3, blob-present=yes, word-count=412\n" ++
+        "1z-version: 0.1.0-dev\n" ++
+        "prelude-hash: " ++ test_prelude_hash ++ "\n" ++
+        "1z-git-commit: " ++ ("cd" ** 20) ++ "\n" ++
+        "zig-version: 0.15.2\n" ++
+        "c-compiler-id: zig clang\n" ++
+        "c-compiler-version: Homebrew clang version 20.1.8\n";
+    try std.testing.expectEqualStrings(expected, fbs.getWritten());
 }
