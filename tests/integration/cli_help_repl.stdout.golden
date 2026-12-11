@@ -1,0 +1,35 @@
+Usage: 1z repl [options]
+
+Start the interactive REPL.
+
+REPL options:
+  -q, --quiet               Suppress banner
+  -qq, --silent             Suppress banner, prompts, stack, and goodbye
+
+Global options:
+  --max-memory=SIZE         Set memory limit (e.g. 128M, 1G; default 256M)
+  --load-path=PATH          Add a module search path (repeatable)
+  --stdlib-path=PATH        Override standard library path
+  --prelude=PATH            Override prelude file path
+
+Execution options:
+  --show-stack              Print the stack after execution
+  --threads=N               Number of worker threads (default: CPU count)
+  --debug                   Start in the interactive debugger
+  --break=WORD              Set a breakpoint on WORD (implies --debug)
+  --allow-all-recursion     Suppress non-tail recursion warnings
+  --allow-interpreter-fallback  Suppress quotation fallback warnings in AOT builds
+  --compile=MODE            Set compile mode: off, eager, hybrid
+  --trace-words[=PAT]       Trace word execution (optional pattern filter)
+  --trace-resolve[=PAT]     Trace word resolution (optional pattern filter)
+  --trace-modules           Trace module loading
+  --trace-jit               Trace JIT compilation
+  --trace-pic               Trace inline PIC hits
+  --dump-scope=WORD         Dump scope after loading WORD
+  --deadlock-detect[=SECS]  Enable deadlock detection (default 5s)
+  --test-timeout=SECS       Set test timeout in seconds
+  -b, --benchmark           Enable benchmarking
+  --benchmark=verbose       Benchmark with human-readable output
+  --benchmark=json          Benchmark with JSON output
+  --profile                 Collect per-word wall-time samples
+  --profile-top=N           Limit the profile table to N rows (default 20)

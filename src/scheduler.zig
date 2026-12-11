@@ -100,6 +100,18 @@ pub const WorkerOps = struct {
     /// task-id order, then return. Caller is responsible for
     /// `std.process.exit(124)` afterwards.
     dumpAllPoolTasks: *const fn (owner: *anyopaque) void,
+    /// Return true if any worker in the pool owns a non-terminal task.
+    /// Used by the primary worker's exit check: the primary cannot break
+    /// out of `runLoop` while any worker still hosts live work, because a
+    /// sibling worker may spawn a task back onto the primary's external
+    /// queue at any time. Without a pool-wide check the primary races
+    /// against cross-thread spawns and can exit before those tasks land.
+    poolHasAliveTasks: *const fn (owner: *anyopaque) bool,
+    /// Signal the primary worker's wake source so it returns from `poll()`
+    /// and re-evaluates `poolHasAliveTasks`. Called from any worker's
+    /// `handleTaskDone` so the primary observes the pool draining without
+    /// needing a separate event source.
+    wakePrimary: *const fn (owner: *anyopaque) void,
 };
 
 /// Cooperative scheduler with a FIFO run queue.
@@ -273,12 +285,26 @@ pub const Scheduler = struct {
         const owner = self.owner orelse return;
         const ops = self.ops orelse return;
         ops.onTaskDone(owner);
+        // Nudge the primary worker so it re-evaluates its pool-wide exit
+        // check. Without this the primary can sit in `poll()` after the
+        // last background task finishes because nothing else signals its
+        // wake source.
+        ops.wakePrimary(owner);
     }
 
-    fn isBackgroundWorker(self: *Scheduler) bool {
+    pub fn isBackgroundWorker(self: *Scheduler) bool {
         const owner = self.owner orelse return false;
         const ops = self.ops orelse return false;
         return !ops.isPrimary(owner);
+    }
+
+    /// Pool-wide alive-task check used by the primary worker's exit path.
+    /// Standalone schedulers (no owning worker) cannot have peers, so the
+    /// answer collapses to the per-worker check the caller already did.
+    fn poolHasAliveTasks(self: *Scheduler) bool {
+        const owner = self.owner orelse return false;
+        const ops = self.ops orelse return false;
+        return ops.poolHasAliveTasks(owner);
     }
 
     /// Capture a progress event. Updates the scheduler-local timestamp
@@ -539,7 +565,13 @@ pub const Scheduler = struct {
             // behavior.
             const background = self.isBackgroundWorker();
             if (!background) {
-                if (!has_sleepers and !has_io_waiters and !has_process_waiters and !has_blocked_tasks) break;
+                // Primary's exit must be pool-wide: a sibling worker can
+                // spawn a task back onto the primary's external queue at
+                // any time, and the primary's own `all_tasks` does not see
+                // those cross-worker spawns until they land. Checking the
+                // pool's aggregate alive count closes the race.
+                const any_alive = self.poolHasAliveTasks();
+                if (!has_sleepers and !has_io_waiters and !has_process_waiters and !has_blocked_tasks and !any_alive) break;
             } else {
                 if (self.shutdownObserved() and !has_sleepers and !has_io_waiters and !has_process_waiters and !has_blocked_tasks) break;
             }
@@ -884,14 +916,16 @@ pub const Scheduler = struct {
             self.wakeTask(awaiter) catch {};
         }
 
-        if (task.getStatus() == .failed and task.scope.failed_error == null) {
+        if (task.getStatus() == .failed) {
+            // Ensure `error_obj` is non-null so the scope-exit walk in
+            // `firstFailedChildError` always has something to propagate,
+            // even when the task failed without recording details.
             if (task.error_obj == null) {
                 task.error_obj = value_mod.boxErrorObject(task.ctx.quotationAllocator(), .{
                     .error_type = "task-error",
                     .message = "task failed without error details",
                 }) catch null;
             }
-            task.scope.failed_error = task.error_obj;
 
             // NOTE(ripta): When a task fails, convey the cancellation to siblings in the same scope.
             //              This is a best-effort attempt to prevent siblings from doing more work after
@@ -900,20 +934,27 @@ pub const Scheduler = struct {
             //              flag is checked in the scheduler loop before resuming a task, but if a sibling
             //              is already running then it may not observe the cancellation until it yields
             //              back to the scheduler.
-            task.scope.cancellation_requested.store(true, .release);
-
-            // XXX(ripta): Be sure to skip the scope task since it's the coordinator and needs to observe
-            //             the failure via await, but it may not be in the same scope if it's a nested scope.
             //
-            // `cancelTask` routes siblings on other workers through their
-            // home worker's cancellation queue, so per-state cleanup
-            // happens on the owning thread.
-            task.scope.children_mu.lock();
-            defer task.scope.children_mu.unlock();
-            for (task.scope.children.items) |sibling| {
-                if (sibling == task) continue;
-                if (sibling == task.scope.scope_task) continue;
-                self.cancelTask(sibling);
+            // The cmpxchg ensures only the wall-clock-first failure fires
+            // the sibling-cancellation cascade; the language-visible
+            // propagated error is selected in spawn order at scope exit
+            // by `TaskScope.firstFailedChildError`, so the cancellation
+            // trigger and the propagated error may identify different
+            // tasks under M:N.
+            if (task.scope.cancellation_requested.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
+                // XXX(ripta): Be sure to skip the scope task since it's the coordinator and needs to observe
+                //             the failure via await, but it may not be in the same scope if it's a nested scope.
+                //
+                // `cancelTask` routes siblings on other workers through their
+                // home worker's cancellation queue, so per-state cleanup
+                // happens on the owning thread.
+                task.scope.children_mu.lock();
+                defer task.scope.children_mu.unlock();
+                for (task.scope.children.items) |sibling| {
+                    if (sibling == task) continue;
+                    if (sibling == task.scope.scope_task) continue;
+                    self.cancelTask(sibling);
+                }
             }
         }
 

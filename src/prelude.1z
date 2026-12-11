@@ -203,6 +203,9 @@ word-defined-hooks: parameter{ [ { } ] } ;
 module-loaded-hooks: parameter{ [ { } ] } ;
 
 \\ Load a module by name or file path, returning a cached copy if available.
+\\ Cache misses delegate to `load-file`, which is restricted to the primary
+\\ worker and throws `non-primary-worker` when called from any other worker
+\\ task. Cache hits perform no dictionary writes and are not gated.
 load: dynamic-load ( filename -- module ) [
   dup native.resolve-load-path
   module-cache get over @has?
@@ -211,7 +214,9 @@ load: dynamic-load ( filename -- module ) [
   if
 ] ;
 
-\\ Load a module by name or file path, bypassing the cache.
+\\ Load a module by name or file path, bypassing the cache. Always delegates
+\\ to `load-file` and therefore throws `non-primary-worker` when called from
+\\ any task whose home worker is not the primary.
 reload: dynamic-load ( filename -- module ) [
   module-cache get swap load-file
 ] ;
@@ -488,6 +493,62 @@ xor: ( ? ? -- ? ) [ 2dup and not -rot> or and ] ;
 
 \\ Write a string to a stream as bytes, returning bytes written.
 stream-write-string: ( stream str -- n ) [ >bytes stream-write ] ;
+
+\ Internal helper: tail-recursive read loop used by stream-read(exact).
+\ State carries (stream acc n): stream to read from, accumulator so far,
+\ bytes still required.
+(stream-read-exact-step): ( stream acc n -- bytes ) [
+  dup 0 = [
+    drop nip
+  ] [
+    pick over stream-read
+    dup #len 0 = [
+      drop drop nip
+    ] [
+      dup #len
+      -rot>
+      [ swap - ] dip
+      swap
+      [ #append ] dip
+      (stream-read-exact-step)
+    ] if
+  ] if
+] ;
+
+\\ Read exactly `n` bytes from a stream into a single byte-array, looping
+\\ on `stream-read` until the requested count is satisfied or the stream
+\\ reaches EOF. Returns a short byte-array (`#len < n`) on EOF; non-EOF
+\\ I/O errors propagate as thrown errors.
+stream-read(exact): ( stream n -- bytes ) [ B{ } swap (stream-read-exact-step) ] ;
+
+\ Internal helper: tail-recursive write loop used by stream-write(exact).
+\ State carries (stream total remaining): stream to write to, bytes written
+\ so far, remaining bytes still to write.
+(stream-write-exact-step): ( stream total remaining -- n ) [
+  dup #len 0 = [
+    drop nip
+  ] [
+    pick over [ stream-write ] [ drop -1 ] recover
+    dup 0 <= [
+      drop drop nip
+    ] [
+      [ over #len #slice ] keep
+      swap
+      [ + ] dip
+      (stream-write-exact-step)
+    ] if
+  ] if
+] ;
+
+\\ Write `bytes` to a stream, looping on `stream-write` until the full
+\\ count is written or the stream terminates (e.g., the reader closes the
+\\ pipe and `stream-write` would yield `EPIPE`). Returns the total count
+\\ of bytes successfully written; a return less than the input length
+\\ signals that the stream closed before completion.
+stream-write(exact): ( stream bytes -- n ) [
+  dup string? [ >bytes ] when
+  0 swap (stream-write-exact-step)
+] ;
 
 \ Stream redirection combinators
 \\ Execute a quotation with a different output stream.
