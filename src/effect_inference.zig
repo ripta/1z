@@ -235,6 +235,11 @@ pub const InferenceEngine = struct {
     last_unknown_callee: ?[]const u8 = null,
     last_unknown_is_polymorphic: bool = false,
 
+    // Set by inferInstructions on every exit: true when the body it just
+    // walked diverges (ends dead-code), false otherwise. Read by the
+    // combinator handlers immediately after analyzing a quotation arm.
+    body_terminal: bool = false,
+
     pub const TypeCheckMode = enum { err, warning, off };
     pub const ArityCheckMode = enum { err, warning, off };
 
@@ -447,6 +452,11 @@ pub const InferenceEngine = struct {
 
                 if (isGeneric(&word_def)) {
                     try self.validateDispatchEntries(name, inferred_for_delta, &word_def, caller_info);
+                    if (inferred == .known) {
+                        if (self.conversionTarget(name, &word_def)) |target| {
+                            try self.checkConversionOutput(name, &word_def, target, &body_out_stack, null);
+                        }
+                    }
                 }
 
                 if (word_def.stack_effect) |eff| {
@@ -558,6 +568,8 @@ pub const InferenceEngine = struct {
     ) Allocator.Error!InferenceResult {
         self.last_unknown_callee = null;
         self.last_unknown_is_polymorphic = false;
+        var body_is_terminal = false;
+        defer self.body_terminal = body_is_terminal;
         var delta: i64 = 0;
         var stack_model: std.ArrayListUnmanaged(StackEntry) = .{};
         defer stack_model.deinit(self.allocator);
@@ -566,20 +578,35 @@ pub const InferenceEngine = struct {
         var uncertain_is_polymorphic: bool = false;
         var dead_code: bool = false;
         var dead_code_warned: bool = false;
+        const DeadCodeCause = union(enum) { underflow, terminal_call: []const u8, terminal_branch };
+        var dead_code_cause: ?DeadCodeCause = null;
 
         for (instructions) |instr| {
             if (dead_code) {
                 if (!dead_code_warned) {
+                    const message = switch (dead_code_cause orelse .underflow) {
+                        .terminal_call => |terminal| try std.fmt.allocPrint(
+                            self.allocator,
+                            "dead code: unreachable after call to never-returns word '{s}'",
+                            .{terminal},
+                        ),
+                        .terminal_branch => try std.fmt.allocPrint(
+                            self.allocator,
+                            "dead code: unreachable after branch where every arm is terminal",
+                            .{},
+                        ),
+                        .underflow => try std.fmt.allocPrint(
+                            self.allocator,
+                            "dead code: unreachable after guaranteed underflow",
+                            .{},
+                        ),
+                    };
                     try self.emitDiagnostic(.{
                         .word_name = caller.word_name,
                         .source_file = caller.source_file,
                         .source_line = instr.line,
                         .severity = .warning,
-                        .message = try std.fmt.allocPrint(
-                            self.allocator,
-                            "dead code: unreachable after guaranteed underflow",
-                            .{},
-                        ),
+                        .message = message,
                     });
                     dead_code_warned = true;
                 }
@@ -656,6 +683,10 @@ pub const InferenceEngine = struct {
                                             try stack_model.append(self.allocator, .other);
                                         }
                                     }
+                                    if (applied.terminal) {
+                                        dead_code = true;
+                                        dead_code_cause = .terminal_branch;
+                                    }
                                     continue;
                                 },
                                 .unknown => return .unknown,
@@ -691,6 +722,10 @@ pub const InferenceEngine = struct {
                                                 try stack_model.append(self.allocator, .other);
                                             }
                                         }
+                                        if (applied.terminal) {
+                                            dead_code = true;
+                                            dead_code_cause = .terminal_branch;
+                                        }
                                         continue;
                                     },
                                     .unknown => return .unknown,
@@ -708,9 +743,19 @@ pub const InferenceEngine = struct {
                         const guaranteed = try self.checkCallsiteArity(&wd, name, delta, caller, instr.line, uncertain, uncertain_source);
                         if (guaranteed) {
                             dead_code = true;
+                            dead_code_cause = .underflow;
                             continue;
                         }
                     }
+
+                    for (wd.markers) |mk| {
+                        if (markers.isNeverReturnsMarker(mk)) {
+                            dead_code = true;
+                            dead_code_cause = .{ .terminal_call = name };
+                            break;
+                        }
+                    }
+                    if (dead_code) continue;
 
                     if (isDynamicCall(name)) {
                         if (wd.stack_effect) |eff| {
@@ -746,6 +791,8 @@ pub const InferenceEngine = struct {
                 },
             }
         }
+
+        body_is_terminal = dead_code;
 
         if (dead_code or uncertain) {
             if (uncertain and uncertain_source != null and !isDynamicCall(uncertain_source.?)) {
@@ -786,6 +833,7 @@ pub const InferenceEngine = struct {
             new_delta: i64,
             new_model_size: usize,
             output_types: ?[]StackEntry = null,
+            terminal: bool = false,
         },
         unknown,
         fallthrough,
@@ -808,6 +856,8 @@ pub const InferenceEngine = struct {
         defer quot_deltas.deinit(self.allocator);
         var all_literal = true;
         var found_any_quot = false;
+        var quot_arm_count: usize = 0;
+        var all_arms_terminal = true;
 
         const max_branch_stacks = 8;
         var branch_stacks: [max_branch_stacks]std.ArrayListUnmanaged(StackEntry) = undefined;
@@ -821,11 +871,13 @@ pub const InferenceEngine = struct {
             switch (stack_model.items[stack_pos]) {
                 .quotation => |quot| {
                     found_any_quot = true;
+                    quot_arm_count += 1;
                     var branch_out: std.ArrayListUnmanaged(StackEntry) = .{};
                     var quot_caller = caller;
                     quot_caller.declared_input_count = null;
 
                     const qd = try self.inferInstructions(quot.instructions, quot_caller, &branch_out);
+                    if (!self.body_terminal) all_arms_terminal = false;
                     switch (qd) {
                         .known => |d| {
                             try quot_deltas.append(self.allocator, d);
@@ -844,6 +896,16 @@ pub const InferenceEngine = struct {
                 },
                 .typed, .typed_union, .other => {},
             }
+        }
+
+        if (kind == .branch and quot_arm_count >= 2 and all_arms_terminal) {
+            const consumed = @min(stack_model.items.len, input_count);
+            const new_model_size = stack_model.items.len - consumed;
+            return .{ .applied = .{
+                .new_delta = current_delta + declared.known,
+                .new_model_size = new_model_size,
+                .terminal = true,
+            } };
         }
 
         if (!all_literal or !found_any_quot or quot_deltas.items.len == 0) {
@@ -996,6 +1058,8 @@ pub const InferenceEngine = struct {
 
         var all_literal = true;
         var found_any_quot = false;
+        var quot_arm_count: usize = 0;
+        var all_arms_terminal = true;
         var concrete_index: usize = 0;
         for (eff.inputs) |param| {
             if (param.is_row_variable) continue;
@@ -1006,11 +1070,13 @@ pub const InferenceEngine = struct {
                 const stack_pos = stack_model.items.len - concrete_inputs + concrete_index;
                 switch (stack_model.items[stack_pos]) {
                     .quotation => |quot| {
+                        quot_arm_count += 1;
                         var rp_out: std.ArrayListUnmanaged(StackEntry) = .{};
                         var quot_caller = caller;
                         quot_caller.declared_input_count = null;
 
                         const qd = try self.inferInstructions(quot.instructions, quot_caller, &rp_out);
+                        if (!self.body_terminal) all_arms_terminal = false;
                         switch (qd) {
                             .known => |d| {
                                 const annotated_qcd = annotation.concreteDelta();
@@ -1030,9 +1096,20 @@ pub const InferenceEngine = struct {
                     },
                     .typed, .typed_union, .other => {
                         all_literal = false;
+                        all_arms_terminal = false;
                     },
                 }
             }
+        }
+
+        if (kind == .branch and quot_arm_count >= 2 and all_arms_terminal) {
+            const consumed = @min(stack_model.items.len, concrete_inputs);
+            const new_model_size = stack_model.items.len - consumed;
+            return .{ .applied = .{
+                .new_delta = current_delta + eff.concreteDelta(),
+                .new_model_size = new_model_size,
+                .terminal = true,
+            } };
         }
 
         if (!all_literal or !found_any_quot or adjustments.items.len == 0) return .fallthrough;
@@ -1122,12 +1199,16 @@ pub const InferenceEngine = struct {
         const dispatch_entries = try self.dispatch_table.entriesForDispatchId(word_def.dispatch_id, self.allocator);
         defer self.allocator.free(dispatch_entries);
 
+        const conv_target = self.conversionTarget(name, word_def);
+
         for (dispatch_entries) |pair| {
             const entry_instrs = switch (pair.entry.body) {
                 .quotation => |instrs| instrs,
                 .native_fn, .host_callback => continue,
             };
-            const entry_result = try self.inferInstructions(entry_instrs, caller, null);
+            var entry_out: std.ArrayListUnmanaged(StackEntry) = .{};
+            defer entry_out.deinit(self.allocator);
+            const entry_result = try self.inferInstructions(entry_instrs, caller, &entry_out);
             if (base_result == .known and entry_result == .known) {
                 if (base_result.known != entry_result.known) {
                     try self.emitDiagnostic(.{
@@ -1143,7 +1224,79 @@ pub const InferenceEngine = struct {
                     });
                 }
             }
+            if (conv_target) |target| {
+                if (entry_result == .known) {
+                    try self.checkConversionOutput(name, word_def, target, &entry_out, self.descriptorName(pair.key.type_a));
+                }
+            }
         }
+    }
+
+    /// Convention-derived output type for a `>name` conversion word, or null
+    /// when the word is not subject to the check. A `>name` word is expected to
+    /// return a value of type `name`. The check is skipped unless the suffix
+    /// names a known builtin type and the word declares no explicit typed top
+    /// output, since an explicit annotation is the user's deliberate override.
+    fn conversionTarget(self: *const InferenceEngine, name: []const u8, word_def: *const WordDefinition) ?*const TypeValue {
+        if (self.type_check_mode == .off) return null;
+        if (name.len < 2 or name[0] != '>') return null;
+        if (!self.isInCheckedSource(word_def.source_file)) return null;
+
+        if (word_def.stack_effect) |eff| {
+            if (eff.outputs.len > 0) {
+                if (eff.outputs[eff.outputs.len - 1].type_annotation != null) return null;
+            }
+        }
+
+        const btv = self.builtin_type_values orelse return null;
+        return btv.get(name[1..]);
+    }
+
+    /// Compare the inferred top-of-stack output of a `>name` conversion body
+    /// against the convention-derived target type and emit a diagnostic on
+    /// mismatch. `method_type` is the dispatching type name for a method entry,
+    /// or null for the base body.
+    fn checkConversionOutput(
+        self: *InferenceEngine,
+        name: []const u8,
+        word_def: *const WordDefinition,
+        target: *const TypeValue,
+        out_stack: *const std.ArrayListUnmanaged(StackEntry),
+        method_type: ?[]const u8,
+    ) Allocator.Error!void {
+        if (out_stack.items.len == 0) return;
+        const top = out_stack.items[out_stack.items.len - 1];
+
+        const mismatch_actual: ?[]const u8 = switch (top) {
+            .typed => |typed| if (!typed.matches(target, self.any_type_sentinel)) typed.tv.name else null,
+            .typed_union => |tu| if (!tu.allMatch(target, self.any_type_sentinel)) blk: {
+                break :blk tu.format(self.allocator) catch null;
+            } else null,
+            .quotation, .other => null,
+        };
+
+        const actual_name = mismatch_actual orelse return;
+
+        const severity: Severity = if (self.type_check_mode == .warning) .warning else .err;
+        const message = if (method_type) |mt|
+            try std.fmt.allocPrint(
+                self.allocator,
+                "{s} is declared to return {s}, but method{{ {s} }} returns {s} instead",
+                .{ name, target.name, mt, actual_name },
+            )
+        else
+            try std.fmt.allocPrint(
+                self.allocator,
+                "{s} is declared to return {s}, but its body returns {s} instead",
+                .{ name, target.name, actual_name },
+            );
+        try self.emitDiagnostic(.{
+            .word_name = name,
+            .source_file = word_def.source_file,
+            .source_line = word_def.source_line,
+            .severity = severity,
+            .message = message,
+        });
     }
 
     fn checkInputTypes(
