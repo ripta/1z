@@ -21,6 +21,10 @@ const Context = @import("context.zig").Context;
 const value_mod = @import("value.zig");
 const ModuleWord = value_mod.ModuleWord;
 const TypeValue = value_mod.TypeValue;
+const Marker = value_mod.Marker;
+const Parameter = value_mod.Parameter;
+const VirtualType = value_mod.VirtualType;
+const Value = value_mod.Value;
 const stack_effect_mod = @import("stack_effect.zig");
 const StackEffect = stack_effect_mod.StackEffect;
 const StackEffectParam = stack_effect_mod.StackEffectParam;
@@ -68,6 +72,26 @@ pub const ImageEmissionStats = struct {
     /// Number of distinct stack-effect entries (excluding the
     /// reserved sentinel at index 0).
     stack_effect_count: u32 = 0,
+    /// Number of distinct Marker pointers reachable through compiled
+    /// word bodies. Emitted as `onez_image_marker_slots[]`; nothing
+    /// consumes the table yet, but its existence is a prerequisite
+    /// for the slot-indexed Marker emission.
+    marker_slot_count: u32 = 0,
+    /// Number of distinct Parameter pointers reachable through
+    /// compiled word bodies. Emitted as `onez_image_parameter_slots[]`;
+    /// reserved for the slot-indexed Parameter emission.
+    parameter_slot_count: u32 = 0,
+    /// Number of distinct StructType pointers reachable through the
+    /// descriptor cross-reference walk. Emitted as
+    /// `onez_image_struct_type_slots[]`; mirrors the typevalue slot
+    /// table so codegen can push struct-type literals through a
+    /// link-time-resolvable slot rather than a runtime name lookup.
+    struct_type_slot_count: u32 = 0,
+    /// Number of distinct `.tagged` Values reachable through compiled
+    /// word bodies, keyed on `(tag, inner)` pointer identity. Emitted
+    /// as `onez_image_tagged_slots[]` and patched at load time with the
+    /// runtime tagged Value the description row reconstructs.
+    tagged_slot_count: u32 = 0,
 };
 
 /// Knobs for `emitImageC`. The default (`metadata_only = false`) emits
@@ -82,6 +106,158 @@ pub const ImageEmissionStats = struct {
 pub const ImageEmitOptions = struct {
     metadata_only: bool = false,
 };
+
+/// Aggregate of the populated slot tables, struct-plan list, marker
+/// pool, and per-word typevalue-slot vector that the codegen consumer
+/// and the C emitter both read. `collectImageSlots` populates it
+/// once; `emitImageCFromCollection` consumes the same instance for
+/// its slot-table emission.
+///
+/// Owned by the caller. Free with `deinit` once both the codegen
+/// pass and the emit pass have finished reading from it.
+pub const ImageCollection = struct {
+    allocator: Allocator,
+    effect_table: StackEffectTable,
+    marker_pool: MarkerPool,
+    struct_plans: std.ArrayListUnmanaged(StructTypePlan) = .{},
+    struct_index: std.AutoHashMapUnmanaged(*const value_mod.StructType, u32) = .{},
+    word_to_typevalue_slot: []u32,
+
+    pub fn deinit(self: *ImageCollection) void {
+        self.struct_index.deinit(self.allocator);
+        self.struct_plans.deinit(self.allocator);
+        self.marker_pool.deinit();
+        self.effect_table.deinit();
+        self.allocator.free(self.word_to_typevalue_slot);
+    }
+
+    /// Look up the slot index for a StructType. Returns null when the
+    /// pointer has not been interned via the collection walk. Codegen
+    /// consumers gate slot-table emission on a non-null return.
+    pub fn lookupStructTypeSlot(self: *const ImageCollection, st: *const value_mod.StructType) ?u32 {
+        return self.struct_index.get(st);
+    }
+};
+
+/// Run every collection walk that backs the slot tables, returning
+/// the populated `ImageCollection`. The caller takes ownership and
+/// must call `deinit` once it has finished consuming the result.
+///
+/// Splitting collection from emission lets `emitProgramC` populate
+/// the slot maps before Pass 2 codegen runs, so compiled word bodies
+/// can reference link-time-resolvable slot indices instead of
+/// runtime name lookups.
+///
+/// `extra_bodies` carries instruction streams that are reachable from
+/// the AOT program but absent from both `manifest` (module-cache
+/// scope only) and `ctx.local_frames[import_frame_index]` (the freeze
+/// step pops the user's top-level frame before collection runs). The
+/// post-freeze `AotWordDesc` array is the canonical source: it
+/// preserves the identity of every Parameter and Marker pointer
+/// referenced by a discovered word body, so codegen and the loader
+/// agree on slot indices.
+pub fn collectImageSlots(
+    allocator: Allocator,
+    ctx: *const Context,
+    manifest: ImageManifest,
+    options: ImageEmitOptions,
+    extra_bodies: []const []const value_mod.Instruction,
+) Allocator.Error!ImageCollection {
+    var collection: ImageCollection = .{
+        .allocator = allocator,
+        .effect_table = StackEffectTable.init(allocator),
+        .marker_pool = MarkerPool.init(allocator),
+        .word_to_typevalue_slot = try allocator.alloc(u32, manifest.entries.len),
+    };
+    errdefer collection.deinit();
+    @memset(collection.word_to_typevalue_slot, 0);
+
+    try collectMarkers(&collection.marker_pool, ctx, manifest);
+    try collectStackEffects(&collection.effect_table, ctx, manifest);
+
+    if (!options.metadata_only) {
+        for (manifest.entries, 0..) |entry, idx| {
+            const mw_ptr = lookupModuleWord(ctx, entry) orelse continue;
+            if (findTypeValueLiteral(mw_ptr)) |tv| {
+                collection.word_to_typevalue_slot[idx] = try collection.effect_table.internType(tv);
+            }
+        }
+    }
+
+    if (!options.metadata_only) {
+        for (manifest.entries) |entry| {
+            const mw_ptr = lookupModuleWord(ctx, entry) orelse continue;
+            try internBodyTypeLiterals(&collection.struct_plans, &collection.struct_index, &collection.effect_table, mw_ptr);
+        }
+        try internTopLevelFrameLiterals(&collection.struct_plans, &collection.struct_index, &collection.effect_table, ctx);
+        try internDispatchTableLiterals(&collection.struct_plans, &collection.struct_index, &collection.effect_table, ctx);
+        for (extra_bodies) |body| {
+            try internInstructionTypeLiterals(&collection.struct_plans, &collection.struct_index, &collection.effect_table, body);
+        }
+    }
+
+    try collectDescriptorCrossRefs(&collection.struct_plans, &collection.struct_index, &collection.effect_table);
+
+    return collection;
+}
+
+/// Emit the runtime image as static C data into `out`, reading
+/// slot-table contents from a pre-populated `ImageCollection`. Use
+/// this entry point when the caller has already run
+/// `collectImageSlots` and needs the slot indices for codegen
+/// purposes; otherwise the convenience wrapper `emitImageC` runs both
+/// back to back.
+pub fn emitImageCFromCollection(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    ctx: *const Context,
+    manifest: ImageManifest,
+    word_id_lookup: *const std.StringHashMapUnmanaged(u32),
+    collection: *ImageCollection,
+    options: ImageEmitOptions,
+) ImageEmitError!ImageEmissionStats {
+    var stats: ImageEmissionStats = .{};
+
+    try emitTypeDeclarations(out, allocator);
+
+    const effect_table = &collection.effect_table;
+    const marker_pool = &collection.marker_pool;
+    const struct_plans_items = collection.struct_plans.items;
+    const struct_index = &collection.struct_index;
+    const word_to_typevalue_slot = collection.word_to_typevalue_slot;
+
+    const word_body_lens = try allocator.alloc(u32, manifest.entries.len);
+    defer allocator.free(word_body_lens);
+    @memset(word_body_lens, 0);
+
+    try emitMarkerPool(out, allocator, marker_pool, &stats);
+    try emitTypeValueSlotTable(out, allocator, effect_table);
+    try emitMarkerSlotTable(out, allocator, effect_table);
+    try emitParameterSlotTable(out, allocator, effect_table);
+    try emitTaggedSlotTable(out, allocator, effect_table);
+    try emitMarkerDescriptionsStorage(out, allocator, effect_table);
+    try emitParameterDescriptionsStorage(out, allocator, effect_table);
+    try emitStructTypeSlotTable(out, allocator, struct_plans_items);
+    try emitStackEffectTable(out, allocator, effect_table);
+    try emitTypeValueData(out, allocator, effect_table, struct_plans_items, struct_index);
+    try emitTaggedDescriptionsStorage(out, allocator, effect_table, struct_index);
+
+    try emitWordNameStrings(out, allocator, manifest);
+    try emitWordDiagnosticStrings(out, allocator, ctx, manifest);
+    if (!options.metadata_only) {
+        try emitWordBodyBytecode(out, allocator, ctx, manifest, word_body_lens);
+    }
+    try emitModuleAndWordTables(out, allocator, ctx, manifest, word_id_lookup, marker_pool, effect_table, word_to_typevalue_slot, word_body_lens, &stats);
+    try emitHeader(out, allocator, manifest, marker_pool, effect_table, struct_plans_items, stats);
+
+    stats.typevalue_slot_count = effect_table.slotCount();
+    stats.stack_effect_count = effect_table.effectCount();
+    stats.marker_slot_count = effect_table.markerSlotCount();
+    stats.parameter_slot_count = effect_table.parameterSlotCount();
+    stats.struct_type_slot_count = @intCast(struct_plans_items.len);
+    stats.tagged_slot_count = effect_table.taggedSlotCount();
+    return stats;
+}
 
 /// Emit the runtime image as static C data into `out`. Returns counts
 /// suitable for downstream metadata reporting.
@@ -104,72 +280,9 @@ pub fn emitImageC(
     word_id_lookup: *const std.StringHashMapUnmanaged(u32),
     options: ImageEmitOptions,
 ) ImageEmitError!ImageEmissionStats {
-    var stats: ImageEmissionStats = .{};
-
-    try emitTypeDeclarations(out, allocator);
-
-    var marker_pool = MarkerPool.init(allocator);
-    defer marker_pool.deinit();
-    try collectMarkers(&marker_pool, ctx, manifest);
-
-    var effect_table = StackEffectTable.init(allocator);
-    defer effect_table.deinit();
-    try collectStackEffects(&effect_table, ctx, manifest);
-
-    // Per-word TypeValue-slot map. For every word whose body pushes a
-    // `type_val` literal, intern the TypeValue into the shared slot
-    // table and record the slot index here. The loader uses the slot
-    // index to look up the runtime TypeValue after `populateTypeValueSlots`
-    // has filled the table, then rewrites the word body to push that
-    // TypeValue directly. Zero means "this word does not publish a
-    // TypeValue".
-    //
-    // In metadata-only mode the body rewrite would re-introduce a
-    // runnable body for type-defining words, which conflicts with the
-    // interpreter-free read-only contract. Skip the per-word slot map
-    // entirely; stack-effect type annotations still intern their
-    // TypeValue references through `internType` below.
-    const word_to_typevalue_slot = try allocator.alloc(u32, manifest.entries.len);
-    defer allocator.free(word_to_typevalue_slot);
-    @memset(word_to_typevalue_slot, 0);
-    if (!options.metadata_only) {
-        for (manifest.entries, 0..) |entry, idx| {
-            const mw_ptr = lookupModuleWord(ctx, entry) orelse continue;
-            if (findTypeValueLiteral(mw_ptr)) |tv| {
-                word_to_typevalue_slot[idx] = try effect_table.internType(tv);
-            }
-        }
-    }
-
-    var struct_plans: std.ArrayListUnmanaged(StructTypePlan) = .{};
-    defer struct_plans.deinit(allocator);
-    var struct_index: std.AutoHashMapUnmanaged(*const value_mod.StructType, u32) = .{};
-    defer struct_index.deinit(allocator);
-    try collectDescriptorCrossRefs(&struct_plans, &struct_index, &effect_table);
-
-    // Tracks per-word body bytecode emission. When entry is non-zero,
-    // the word references `onez_image_w_<idx>_body` at that length;
-    // zero means the word table emits NULL.
-    const word_body_lens = try allocator.alloc(u32, manifest.entries.len);
-    defer allocator.free(word_body_lens);
-    @memset(word_body_lens, 0);
-
-    try emitMarkerPool(out, allocator, &marker_pool, &stats);
-    try emitTypeValueSlotTable(out, allocator, &effect_table);
-    try emitStackEffectTable(out, allocator, &effect_table);
-    try emitTypeValueData(out, allocator, &effect_table, struct_plans.items, &struct_index);
-
-    try emitWordNameStrings(out, allocator, manifest);
-    try emitWordDiagnosticStrings(out, allocator, ctx, manifest);
-    if (!options.metadata_only) {
-        try emitWordBodyBytecode(out, allocator, ctx, manifest, word_body_lens);
-    }
-    try emitModuleAndWordTables(out, allocator, ctx, manifest, word_id_lookup, &marker_pool, &effect_table, word_to_typevalue_slot, word_body_lens, &stats);
-    try emitHeader(out, allocator, manifest, &marker_pool, &effect_table, struct_plans.items, stats);
-
-    stats.typevalue_slot_count = effect_table.slotCount();
-    stats.stack_effect_count = effect_table.effectCount();
-    return stats;
+    var collection = try collectImageSlots(allocator, ctx, manifest, options, &.{});
+    defer collection.deinit();
+    return emitImageCFromCollection(out, allocator, ctx, manifest, word_id_lookup, &collection, options);
 }
 
 /// Combined table for stack effects, the params they reference, and
@@ -180,7 +293,14 @@ pub fn emitImageC(
 /// "no annotation" sentinel for the same reason. Params do not get
 /// their own dedup pool: they are owned by exactly one effect, so
 /// emitting them inline keeps the bookkeeping local.
-const StackEffectTable = struct {
+pub const TaggedSlotKey = instruction_bytecode.TaggedKey;
+
+pub const TaggedSlotEntry = struct {
+    tag: *const VirtualType,
+    inner: *const Value,
+};
+
+pub const StackEffectTable = struct {
     allocator: Allocator,
     /// Effects in deterministic insertion order. Index 0 is a
     /// reserved sentinel that the loader must treat as "no effect".
@@ -191,6 +311,24 @@ const StackEffectTable = struct {
     /// Index 0 is the "no annotation" sentinel; real slots start at 1.
     type_slots: std.ArrayListUnmanaged(*const TypeValue) = .{},
     type_slot_index: std.AutoHashMapUnmanaged(*const TypeValue, u32) = .{},
+    /// Distinct Marker pointers reached from compiled word bodies via
+    /// `.marker` literals. Identity-keyed because the user-facing
+    /// Marker identity is the pointer itself. Indices are 0-based and
+    /// carry no sentinel; an empty table emits no C symbol.
+    marker_slots: std.ArrayListUnmanaged(*const Marker) = .{},
+    marker_slot_index: std.AutoHashMapUnmanaged(*const Marker, u32) = .{},
+    /// Distinct Parameter pointers reached from compiled word bodies
+    /// via `.parameter` literals. Identity-keyed for the same reason
+    /// as the Marker table. Indices are 0-based with no sentinel.
+    parameter_slots: std.ArrayListUnmanaged(*const Parameter) = .{},
+    parameter_slot_index: std.AutoHashMapUnmanaged(*const Parameter, u32) = .{},
+    /// Distinct `.tagged` Values reached from compiled word bodies,
+    /// keyed on `(tag, inner)` pointer identity. The loader allocates a
+    /// runtime `*const Value` per entry by reconstructing the tag from
+    /// the TypeValue slot table and deserializing the inner Value.
+    /// Indices are 0-based with no sentinel.
+    tagged_slots: std.ArrayListUnmanaged(TaggedSlotEntry) = .{},
+    tagged_slot_index: std.AutoHashMapUnmanaged(TaggedSlotKey, u32) = .{},
 
     fn init(allocator: Allocator) StackEffectTable {
         return .{ .allocator = allocator };
@@ -201,6 +339,12 @@ const StackEffectTable = struct {
         self.effect_index.deinit(self.allocator);
         self.type_slots.deinit(self.allocator);
         self.type_slot_index.deinit(self.allocator);
+        self.marker_slots.deinit(self.allocator);
+        self.marker_slot_index.deinit(self.allocator);
+        self.parameter_slots.deinit(self.allocator);
+        self.parameter_slot_index.deinit(self.allocator);
+        self.tagged_slots.deinit(self.allocator);
+        self.tagged_slot_index.deinit(self.allocator);
     }
 
     /// Insert if absent, returning the assigned index. The sentinel
@@ -223,6 +367,39 @@ const StackEffectTable = struct {
         return idx;
     }
 
+    /// Intern a Marker pointer. The first call assigns slot 0; later
+    /// calls with the same pointer return the same slot. The 0-based
+    /// index is recorded in the C output as a comment on each row of
+    /// `onez_image_marker_slots[]`.
+    fn internMarker(self: *StackEffectTable, marker: *const Marker) Allocator.Error!u32 {
+        if (self.marker_slot_index.get(marker)) |idx| return idx;
+        const idx: u32 = @intCast(self.marker_slots.items.len);
+        try self.marker_slots.append(self.allocator, marker);
+        try self.marker_slot_index.put(self.allocator, marker, idx);
+        return idx;
+    }
+
+    /// Intern a Parameter pointer. Same conventions as `internMarker`.
+    fn internParameter(self: *StackEffectTable, param: *const Parameter) Allocator.Error!u32 {
+        if (self.parameter_slot_index.get(param)) |idx| return idx;
+        const idx: u32 = @intCast(self.parameter_slots.items.len);
+        try self.parameter_slots.append(self.allocator, param);
+        try self.parameter_slot_index.put(self.allocator, param, idx);
+        return idx;
+    }
+
+    /// Intern a `.tagged` Value identity. Two tagged Values are the same
+    /// entry when their `tag` and `inner` pointers both match. Returns
+    /// the assigned 0-based slot index.
+    fn internTagged(self: *StackEffectTable, tag: *const VirtualType, inner: *const Value) Allocator.Error!u32 {
+        const key: TaggedSlotKey = .{ .tag = tag, .inner_ptr = inner };
+        if (self.tagged_slot_index.get(key)) |idx| return idx;
+        const idx: u32 = @intCast(self.tagged_slots.items.len);
+        try self.tagged_slots.append(self.allocator, .{ .tag = tag, .inner = inner });
+        try self.tagged_slot_index.put(self.allocator, key, idx);
+        return idx;
+    }
+
     fn effectCount(self: *const StackEffectTable) u32 {
         // +1 for the reserved sentinel at index 0.
         return @intCast(self.effects.items.len + 1);
@@ -233,8 +410,47 @@ const StackEffectTable = struct {
         return @intCast(self.type_slots.items.len + 1);
     }
 
+    fn markerSlotCount(self: *const StackEffectTable) u32 {
+        return @intCast(self.marker_slots.items.len);
+    }
+
+    fn parameterSlotCount(self: *const StackEffectTable) u32 {
+        return @intCast(self.parameter_slots.items.len);
+    }
+
+    fn taggedSlotCount(self: *const StackEffectTable) u32 {
+        return @intCast(self.tagged_slots.items.len);
+    }
+
     fn lookupEffect(self: *const StackEffectTable, effect: *const StackEffect) u32 {
         return self.effect_index.get(effect) orelse 0;
+    }
+
+    /// Look up the 1-based TypeValue slot index for `tv`. Returns 0
+    /// (the "no annotation" sentinel) when the pointer has not been
+    /// interned. Codegen consumers gate emission on a non-zero return.
+    pub fn lookupTypeSlot(self: *const StackEffectTable, tv: *const TypeValue) u32 {
+        return self.type_slot_index.get(tv) orelse 0;
+    }
+
+    /// Look up the 0-based Marker slot index for `marker`. Returns
+    /// null when the pointer has not been interned. Codegen consumers
+    /// must intern via the collection walk before consulting this
+    /// method.
+    pub fn lookupMarkerSlot(self: *const StackEffectTable, marker: *const Marker) ?u32 {
+        return self.marker_slot_index.get(marker);
+    }
+
+    /// Look up the 0-based Parameter slot index for `param`. Returns
+    /// null when the pointer has not been interned.
+    pub fn lookupParameterSlot(self: *const StackEffectTable, param: *const Parameter) ?u32 {
+        return self.parameter_slot_index.get(param);
+    }
+
+    /// Look up the 0-based tagged slot index for the `(tag, inner)`
+    /// identity. Returns null when the pair has not been interned.
+    pub fn lookupTaggedSlot(self: *const StackEffectTable, tag: *const VirtualType, inner: *const Value) ?u32 {
+        return self.tagged_slot_index.get(.{ .tag = tag, .inner_ptr = inner });
     }
 };
 
@@ -243,7 +459,7 @@ const StackEffectTable = struct {
 /// in the TypeValue slot table -- the loader allocates a parallel
 /// `*StructType` per row in `onez_image_struct_types_storage[]` and
 /// references it from the owning virtual descriptor by index.
-const StructTypePlan = struct {
+pub const StructTypePlan = struct {
     struct_type: *const value_mod.StructType,
 };
 
@@ -333,6 +549,12 @@ fn internStructType(
     for (st.field_types) |maybe| {
         if (maybe) |tv| _ = try effect_table.internType(tv);
     }
+    // Intern the owning TypeValue alongside the StructType so the loader
+    // can rehydrate `StructType.type_val` from the matching runtime
+    // `*TypeValue`. Without this, generator-emitted natives that read
+    // `st.type_val.?` (e.g. struct predicate, destructure) panic at
+    // runtime on a null back-reference.
+    if (st.type_val) |tv| _ = try effect_table.internType(tv);
     return idx;
 }
 
@@ -357,6 +579,179 @@ fn findTypeValueLiteral(mw: *const ModuleWord) ?*const TypeValue {
         }
     }
     return null;
+}
+
+/// Walk every `push_literal` in a compound body, interning every
+/// type-carrier literal variant the slot tables track: `.type_val`,
+/// `.struct_type`, `.tagged` (recursing into `inner` so nested tagged
+/// values contribute their inner type references too), `.parameter`,
+/// and `.marker`. Recurses into nested quotation literals so combinator
+/// bodies that carry inner quotations still contribute their type
+/// references. The fixed-point closure in `collectDescriptorCrossRefs`
+/// picks up the transitive descriptor surface for every newly-interned
+/// TypeValue.
+///
+/// Unlike `findTypeValueLiteral`, which returns the first match for
+/// the per-word body-rewrite mechanism, this walker visits every
+/// literal in the body and contributes side effects only -- it has no
+/// return value because the slot table is the surface every caller
+/// reads.
+fn internBodyTypeLiterals(
+    struct_plans: *std.ArrayListUnmanaged(StructTypePlan),
+    struct_index: *std.AutoHashMapUnmanaged(*const value_mod.StructType, u32),
+    effect_table: *StackEffectTable,
+    mw: *const ModuleWord,
+) Allocator.Error!void {
+    const body = switch (mw.action) {
+        .compound => |b| b,
+        else => return,
+    };
+    try internInstructionTypeLiterals(struct_plans, struct_index, effect_table, body);
+}
+
+fn internInstructionTypeLiterals(
+    struct_plans: *std.ArrayListUnmanaged(StructTypePlan),
+    struct_index: *std.AutoHashMapUnmanaged(*const value_mod.StructType, u32),
+    effect_table: *StackEffectTable,
+    instrs: []const value_mod.Instruction,
+) Allocator.Error!void {
+    for (instrs) |instr| {
+        switch (instr.op) {
+            .push_literal => |lit| try internValueTypeLiterals(struct_plans, struct_index, effect_table, lit),
+            .call_word => {},
+        }
+    }
+}
+
+fn internValueTypeLiterals(
+    struct_plans: *std.ArrayListUnmanaged(StructTypePlan),
+    struct_index: *std.AutoHashMapUnmanaged(*const value_mod.StructType, u32),
+    effect_table: *StackEffectTable,
+    val: value_mod.Value,
+) Allocator.Error!void {
+    switch (val) {
+        .type_val => |tv| _ = try effect_table.internType(tv),
+        .struct_type => |st| _ = try internStructType(struct_plans, struct_index, effect_table, st),
+        .tagged => |t| {
+            if (t.tag.type_val) |tv| _ = try effect_table.internType(tv);
+            try internValueTypeLiterals(struct_plans, struct_index, effect_table, t.inner.*);
+            _ = try effect_table.internTagged(t.tag, t.inner);
+        },
+        .parameter => |p| _ = try effect_table.internParameter(p),
+        .marker => |m| _ = try effect_table.internMarker(m),
+        .quotation => |q| try internInstructionTypeLiterals(
+            struct_plans,
+            struct_index,
+            effect_table,
+            q.instructions,
+        ),
+        else => {},
+    }
+}
+
+/// Walk every compound word definition in the import frame (top-level
+/// program scope) and intern type-carrier literals from each body. The
+/// import frame holds definitions a user wrote outside any `use`d
+/// module; without this pass, user-defined `struct{` / `virtual{` /
+/// `enum{` constructors at program scope would not contribute to the
+/// slot tables because `manifest.entries` only covers module-cached
+/// words.
+fn internTopLevelFrameLiterals(
+    struct_plans: *std.ArrayListUnmanaged(StructTypePlan),
+    struct_index: *std.AutoHashMapUnmanaged(*const value_mod.StructType, u32),
+    effect_table: *StackEffectTable,
+    ctx: *const Context,
+) Allocator.Error!void {
+    const idx = ctx.import_frame_index orelse return;
+    if (idx >= ctx.local_frames.items.len) return;
+    const frame = &ctx.local_frames.items[idx];
+    var iter = frame.iterator();
+    while (iter.next()) |entry| {
+        const def = entry.value_ptr.*;
+        switch (def.action) {
+            .compound => |body| try internInstructionTypeLiterals(
+                struct_plans,
+                struct_index,
+                effect_table,
+                body,
+            ),
+            .native, .host_callback => {},
+        }
+    }
+}
+
+/// Walk both halves of the dispatch table (`entries` and
+/// `native_entries`) and intern type references reachable from each
+/// entry. For quotation-bodied entries, the body walker picks up
+/// `.type_val` and friends. For key TypeDescriptors, the descriptor
+/// itself does not back-reference its owning TypeValue, so build a
+/// one-shot index over the Context's known TypeValue registries and
+/// intern via that map. Descriptors not present in any registry are
+/// silently skipped -- they correspond to TypeValues that no live
+/// reference path reaches, and the slot table cannot rehydrate them
+/// either.
+fn internDispatchTableLiterals(
+    struct_plans: *std.ArrayListUnmanaged(StructTypePlan),
+    struct_index: *std.AutoHashMapUnmanaged(*const value_mod.StructType, u32),
+    effect_table: *StackEffectTable,
+    ctx: *const Context,
+) Allocator.Error!void {
+    var desc_index: std.AutoHashMapUnmanaged(*const value_mod.TypeDescriptor, *const value_mod.TypeValue) = .{};
+    defer desc_index.deinit(effect_table.allocator);
+    try indexKnownTypeValues(&desc_index, effect_table.allocator, ctx);
+
+    inline for (.{ &ctx.dispatch.entries, &ctx.dispatch.native_entries }) |table| {
+        var iter = table.iterator();
+        while (iter.next()) |slot| {
+            const key = slot.key_ptr.*;
+            if (desc_index.get(key.type_a)) |tv| _ = try effect_table.internType(tv);
+            if (desc_index.get(key.type_b)) |tv| _ = try effect_table.internType(tv);
+
+            const entry = slot.value_ptr.*;
+            switch (entry.body) {
+                .quotation => |instrs| try internInstructionTypeLiterals(
+                    struct_plans,
+                    struct_index,
+                    effect_table,
+                    instrs,
+                ),
+                .native_fn, .host_callback => {},
+            }
+        }
+    }
+}
+
+/// Build a descriptor→TypeValue index from the Context's known
+/// TypeValue registries. Used to recover the TypeValue identity of a
+/// dispatch key's `*const TypeDescriptor` since TypeDescriptor itself
+/// carries no back-pointer to its owning TypeValue.
+fn indexKnownTypeValues(
+    desc_index: *std.AutoHashMapUnmanaged(*const value_mod.TypeDescriptor, *const value_mod.TypeValue),
+    allocator: Allocator,
+    ctx: *const Context,
+) Allocator.Error!void {
+    var builtin_iter = ctx.builtin_type_values.iterator();
+    while (builtin_iter.next()) |entry| {
+        const tv = entry.value_ptr.*;
+        if (tv.descriptor) |desc| try desc_index.put(allocator, desc, tv);
+    }
+    var resource_iter = ctx.resource_type_values.iterator();
+    while (resource_iter.next()) |entry| {
+        const tv = entry.value_ptr.*;
+        if (tv.descriptor) |desc| try desc_index.put(allocator, desc, tv);
+    }
+    var union_iter = ctx.anonymous_union_type_values.iterator();
+    while (union_iter.next()) |entry| {
+        const tv = entry.value_ptr.*;
+        if (tv.descriptor) |desc| try desc_index.put(allocator, desc, tv);
+    }
+    for (ctx.type_registry_frames.items) |*frame| {
+        var enum_iter = frame.enum_registry.iterator();
+        while (enum_iter.next()) |entry| {
+            const tv = entry.key_ptr.*;
+            if (tv.descriptor) |desc| try desc_index.put(allocator, desc, tv);
+        }
+    }
 }
 
 /// Walk the manifest, register each word's stack effect, and recurse
@@ -396,16 +791,16 @@ fn registerParam(
 
 /// Pool of unique marker names. The vector preserves insertion order
 /// so codegen output is deterministic; the map gives O(1) dedup.
-const MarkerPool = struct {
+pub const MarkerPool = struct {
     allocator: Allocator,
     names: std.ArrayListUnmanaged([]const u8) = .{},
     indices: std.StringHashMapUnmanaged(u32) = .{},
 
-    fn init(allocator: Allocator) MarkerPool {
+    pub fn init(allocator: Allocator) MarkerPool {
         return .{ .allocator = allocator };
     }
 
-    fn deinit(self: *MarkerPool) void {
+    pub fn deinit(self: *MarkerPool) void {
         self.names.deinit(self.allocator);
         self.indices.deinit(self.allocator);
     }
@@ -495,6 +890,323 @@ fn emitTypeValueSlotTable(
         try out.appendSlice(allocator, ": ");
         try out.appendSlice(allocator, tv.name);
         try out.appendSlice(allocator, " (filled by the loader). */\n");
+    }
+    try out.appendSlice(allocator, "};\n\n");
+}
+
+/// Emit `onez_image_marker_slots[]`: one NULL pointer per distinct
+/// Marker reached through compiled word bodies. The slot index is
+/// stable within a build and identifies the Marker for downstream
+/// codegen passes (slot-table indirection that replaces runtime
+/// name lookup). No-op when no `.marker` literals have been
+/// interned.
+fn emitMarkerSlotTable(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    table: *const StackEffectTable,
+) Allocator.Error!void {
+    if (table.markerSlotCount() == 0) return;
+    var num_buf: [32]u8 = undefined;
+    try out.appendSlice(allocator, "__attribute__((used)) struct onez_marker *onez_image_marker_slots[");
+    try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{table.markerSlotCount()}) catch unreachable);
+    try out.appendSlice(allocator, "] = {\n");
+    for (table.marker_slots.items, 0..) |marker, i| {
+        try out.appendSlice(allocator, "    NULL, /* slot ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{i}) catch unreachable);
+        try out.appendSlice(allocator, ": marker ");
+        try out.appendSlice(allocator, marker.name);
+        try out.appendSlice(allocator, " (filled by the loader). */\n");
+    }
+    try out.appendSlice(allocator, "};\n\n");
+}
+
+/// Emit `onez_image_struct_type_slots[]`: one NULL pointer per
+/// distinct StructType reached through compiled word bodies and
+/// descriptor cross-references. The slot index matches the row's
+/// position in `onez_image_struct_types_storage[]`, so the loader
+/// can patch each entry with the runtime `*StructType` pointer it
+/// allocates while walking the same `struct_types` table. No-op
+/// when no struct types have been interned.
+fn emitStructTypeSlotTable(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    struct_plans: []const StructTypePlan,
+) Allocator.Error!void {
+    if (struct_plans.len == 0) return;
+    var num_buf: [32]u8 = undefined;
+    try out.appendSlice(allocator, "__attribute__((used)) struct onez_struct_type *onez_image_struct_type_slots[");
+    try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{struct_plans.len}) catch unreachable);
+    try out.appendSlice(allocator, "] = {\n");
+    for (struct_plans, 0..) |plan, i| {
+        try out.appendSlice(allocator, "    NULL, /* slot ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{i}) catch unreachable);
+        try out.appendSlice(allocator, ": struct ");
+        try out.appendSlice(allocator, plan.struct_type.name);
+        try out.appendSlice(allocator, " (filled by the loader). */\n");
+    }
+    try out.appendSlice(allocator, "};\n\n");
+}
+
+/// Emit `onez_image_parameter_slots[]`: one NULL pointer per
+/// distinct Parameter reached through compiled word bodies. Same
+/// shape and intent as `emitMarkerSlotTable`. Parameter binding
+/// state is mutable, so the loader allocates the runtime Parameter
+/// row and patches the slot; the codegen-side consumer reads the
+/// patched pointer.
+fn emitParameterSlotTable(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    table: *const StackEffectTable,
+) Allocator.Error!void {
+    if (table.parameterSlotCount() == 0) return;
+    var num_buf: [32]u8 = undefined;
+    try out.appendSlice(allocator, "__attribute__((used)) struct onez_parameter *onez_image_parameter_slots[");
+    try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{table.parameterSlotCount()}) catch unreachable);
+    try out.appendSlice(allocator, "] = {\n");
+    for (table.parameter_slots.items, 0..) |param, i| {
+        try out.appendSlice(allocator, "    NULL, /* slot ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{i}) catch unreachable);
+        try out.appendSlice(allocator, ": parameter ");
+        try out.appendSlice(allocator, param.name);
+        try out.appendSlice(allocator, " (filled by the loader). */\n");
+    }
+    try out.appendSlice(allocator, "};\n\n");
+}
+
+fn writeMarkerDescNameSym(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    idx: usize,
+) Allocator.Error!void {
+    var buf: [64]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "onez_image_marker_desc_{d}_name", .{idx}) catch unreachable;
+    try out.appendSlice(allocator, s);
+}
+
+fn writeParamDescNameSym(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    idx: usize,
+) Allocator.Error!void {
+    var buf: [64]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "onez_image_param_desc_{d}_name", .{idx}) catch unreachable;
+    try out.appendSlice(allocator, s);
+}
+
+fn writeParamDescBodySym(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    idx: usize,
+) Allocator.Error!void {
+    var buf: [64]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "onez_image_param_desc_{d}_body", .{idx}) catch unreachable;
+    try out.appendSlice(allocator, s);
+}
+
+/// Emit `onez_image_marker_descriptions_storage[]`: one row per slot in
+/// `onez_image_marker_slots[]`. Each row carries the marker's name; the
+/// loader resolves the name to either a well-known marker singleton or
+/// a freshly-allocated `*Marker`, then patches the slot. No-op when no
+/// markers have been interned.
+fn emitMarkerDescriptionsStorage(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    table: *const StackEffectTable,
+) Allocator.Error!void {
+    if (table.markerSlotCount() == 0) return;
+    var num_buf: [32]u8 = undefined;
+
+    for (table.marker_slots.items, 0..) |marker, i| {
+        try out.appendSlice(allocator, "static const char ");
+        try writeMarkerDescNameSym(out, allocator, i);
+        try out.appendSlice(allocator, "[] = ");
+        try emitCStringLiteral(out, allocator, marker.name);
+        try out.appendSlice(allocator, ";\n");
+    }
+    try out.append(allocator, '\n');
+
+    try out.appendSlice(allocator, "static const onez_image_marker_description_t onez_image_marker_descriptions_storage[] = {\n");
+    for (table.marker_slots.items, 0..) |marker, i| {
+        try out.appendSlice(allocator, "    { .name = ");
+        try writeMarkerDescNameSym(out, allocator, i);
+        try out.appendSlice(allocator, ", .name_len = ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{marker.name.len}) catch unreachable);
+        try out.appendSlice(allocator, ", .slot = ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{i}) catch unreachable);
+        try out.appendSlice(allocator, " },\n");
+    }
+    try out.appendSlice(allocator, "};\n\n");
+}
+
+/// Emit `onez_image_parameter_descriptions_storage[]`: one row per slot
+/// in `onez_image_parameter_slots[]`. Each row carries the parameter's
+/// name and the serialized bytecode for its lazy default quotation. The
+/// loader deserializes the bytecode and allocates the runtime
+/// `*Parameter`, then patches the slot. No-op when no parameters have
+/// been interned.
+fn emitParameterDescriptionsStorage(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    table: *const StackEffectTable,
+) ImageEmitError!void {
+    if (table.parameterSlotCount() == 0) return;
+    var num_buf: [32]u8 = undefined;
+
+    for (table.parameter_slots.items, 0..) |param, i| {
+        try out.appendSlice(allocator, "static const char ");
+        try writeParamDescNameSym(out, allocator, i);
+        try out.appendSlice(allocator, "[] = ");
+        try emitCStringLiteral(out, allocator, param.name);
+        try out.appendSlice(allocator, ";\n");
+
+        const bytes = instruction_bytecode.serializeQuotationInstructions(param.default_quotation.instructions, allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotEncodable => return error.NotEncodable,
+        };
+        defer allocator.free(bytes);
+
+        try out.appendSlice(allocator, "static const uint8_t ");
+        try writeParamDescBodySym(out, allocator, i);
+        try out.appendSlice(allocator, "[] = {");
+        for (bytes, 0..) |byte, bi| {
+            if (bi > 0) try out.append(allocator, ',');
+            try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{byte}) catch unreachable);
+        }
+        try out.appendSlice(allocator, "};\n");
+    }
+    try out.append(allocator, '\n');
+
+    try out.appendSlice(allocator, "static const onez_image_parameter_description_t onez_image_parameter_descriptions_storage[] = {\n");
+    for (table.parameter_slots.items, 0..) |param, i| {
+        try out.appendSlice(allocator, "    { .name = ");
+        try writeParamDescNameSym(out, allocator, i);
+        try out.appendSlice(allocator, ", .name_len = ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{param.name.len}) catch unreachable);
+        try out.appendSlice(allocator, ", .slot = ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{i}) catch unreachable);
+        try out.appendSlice(allocator, ", .default_quotation_bytecode = ");
+        try writeParamDescBodySym(out, allocator, i);
+        try out.appendSlice(allocator, ", .default_quotation_bytecode_len = sizeof(");
+        try writeParamDescBodySym(out, allocator, i);
+        try out.appendSlice(allocator, ") },\n");
+    }
+    try out.appendSlice(allocator, "};\n\n");
+}
+
+fn writeTaggedDescNameSym(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    idx: usize,
+) Allocator.Error!void {
+    var buf: [64]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "onez_image_tagged_desc_{d}_name", .{idx}) catch unreachable;
+    try out.appendSlice(allocator, s);
+}
+
+fn writeTaggedDescBodySym(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    idx: usize,
+) Allocator.Error!void {
+    var buf: [64]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "onez_image_tagged_desc_{d}_inner", .{idx}) catch unreachable;
+    try out.appendSlice(allocator, s);
+}
+
+/// Emit `onez_image_tagged_slots[]`: one NULL pointer per distinct
+/// `.tagged` Value identity reached through compiled word bodies. The
+/// loader patches each slot with a heap-allocated runtime `*const Value`
+/// reconstructed from the description row's tag-typevalue slot and
+/// serialized inner bytecode. No-op when no tagged literals have been
+/// interned.
+fn emitTaggedSlotTable(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    table: *const StackEffectTable,
+) Allocator.Error!void {
+    if (table.taggedSlotCount() == 0) return;
+    var num_buf: [32]u8 = undefined;
+    try out.appendSlice(allocator, "__attribute__((used)) const struct onez_value *onez_image_tagged_slots[");
+    try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{table.taggedSlotCount()}) catch unreachable);
+    try out.appendSlice(allocator, "] = {\n");
+    for (table.tagged_slots.items, 0..) |entry, i| {
+        try out.appendSlice(allocator, "    NULL, /* slot ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{i}) catch unreachable);
+        try out.appendSlice(allocator, ": tagged ");
+        try out.appendSlice(allocator, entry.tag.name);
+        try out.appendSlice(allocator, " (filled by the loader). */\n");
+    }
+    try out.appendSlice(allocator, "};\n\n");
+}
+
+/// Emit `onez_image_tagged_descriptions_storage[]`: one row per slot in
+/// `onez_image_tagged_slots[]`. Each row carries the tag's qualified
+/// name (for diagnostics), the TypeValue slot of the tag (used to
+/// recover the runtime `*const VirtualType` via `tv.virtual_type`), and
+/// the inner Value bytecode (serialized in image mode so type-carrier
+/// inners route through their slot tables). No-op when no tagged
+/// literals have been interned.
+fn emitTaggedDescriptionsStorage(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    table: *const StackEffectTable,
+    struct_index: *const std.AutoHashMapUnmanaged(*const value_mod.StructType, u32),
+) ImageEmitError!void {
+    if (table.taggedSlotCount() == 0) return;
+    var num_buf: [32]u8 = undefined;
+
+    const slot_maps: instruction_bytecode.SlotEncodingMaps = .{
+        .typevalue_slot_index = &table.type_slot_index,
+        .struct_type_slot_index = struct_index,
+        .marker_slot_index = &table.marker_slot_index,
+        .parameter_slot_index = &table.parameter_slot_index,
+        .tagged_slot_index = &table.tagged_slot_index,
+    };
+
+    for (table.tagged_slots.items, 0..) |entry, i| {
+        try out.appendSlice(allocator, "static const char ");
+        try writeTaggedDescNameSym(out, allocator, i);
+        try out.appendSlice(allocator, "[] = ");
+        try emitCStringLiteral(out, allocator, entry.tag.name);
+        try out.appendSlice(allocator, ";\n");
+
+        var inner_buf: std.ArrayListUnmanaged(u8) = .{};
+        defer inner_buf.deinit(allocator);
+        instruction_bytecode.serializeValueIntoForImage(&inner_buf, entry.inner.*, allocator, &slot_maps) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotEncodable => return error.NotEncodable,
+        };
+
+        try out.appendSlice(allocator, "static const uint8_t ");
+        try writeTaggedDescBodySym(out, allocator, i);
+        try out.appendSlice(allocator, "[] = {");
+        for (inner_buf.items, 0..) |byte, bi| {
+            if (bi > 0) try out.append(allocator, ',');
+            try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{byte}) catch unreachable);
+        }
+        try out.appendSlice(allocator, "};\n");
+    }
+    try out.append(allocator, '\n');
+
+    try out.appendSlice(allocator, "static const onez_image_tagged_description_t onez_image_tagged_descriptions_storage[] = {\n");
+    for (table.tagged_slots.items, 0..) |entry, i| {
+        const tag_tv = entry.tag.type_val orelse return error.NotEncodable;
+        const tag_slot = table.lookupTypeSlot(tag_tv);
+        if (tag_slot == 0) return error.NotEncodable;
+
+        try out.appendSlice(allocator, "    { .name = ");
+        try writeTaggedDescNameSym(out, allocator, i);
+        try out.appendSlice(allocator, ", .name_len = ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{entry.tag.name.len}) catch unreachable);
+        try out.appendSlice(allocator, ", .slot = ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{i}) catch unreachable);
+        try out.appendSlice(allocator, ", .tag_typevalue_slot = ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{tag_slot}) catch unreachable);
+        try out.appendSlice(allocator, ", .inner_bytecode = ");
+        try writeTaggedDescBodySym(out, allocator, i);
+        try out.appendSlice(allocator, ", .inner_bytecode_len = sizeof(");
+        try writeTaggedDescBodySym(out, allocator, i);
+        try out.appendSlice(allocator, ") },\n");
     }
     try out.appendSlice(allocator, "};\n\n");
 }
@@ -1500,6 +2212,46 @@ fn emitTypeDeclarations(
         \\    uint32_t        member_type_count;
         \\} onez_image_typevalue_t;
         \\
+        \\/* Per-slot description for `.marker` literal pushes. The loader walks  */
+        \\/* onez_image_marker_descriptions_storage[], resolves the name to a    */
+        \\/* well-known *Marker if it matches a built-in singleton, otherwise   */
+        \\/* allocates a fresh *Marker, then patches                            */
+        \\/* onez_image_marker_slots[slot] with the resolved pointer.            */
+        \\typedef struct onez_image_marker_description {
+        \\    const char *name;
+        \\    uint32_t    name_len;
+        \\    uint32_t    slot;                 /* index into onez_image_marker_slots */
+        \\} onez_image_marker_description_t;
+        \\
+        \\/* Per-slot description for `.parameter` literal pushes. Parameters    */
+        \\/* are always loader-allocated; the default-quotation bytecode encodes */
+        \\/* the lazily-evaluated default body, deserialized at startup via the  */
+        \\/* same instruction_bytecode decoder the runtime uses for word bodies. */
+        \\typedef struct onez_image_parameter_description {
+        \\    const char *name;
+        \\    uint32_t    name_len;
+        \\    uint32_t    slot;                 /* index into onez_image_parameter_slots */
+        \\    const uint8_t *default_quotation_bytecode;
+        \\    uint32_t       default_quotation_bytecode_len;
+        \\} onez_image_parameter_description_t;
+        \\
+        \\/* Per-slot description for `.tagged` literal pushes. The loader walks   */
+        \\/* onez_image_tagged_descriptions_storage[], resolves the tag's          */
+        \\/* `*const VirtualType` via the TypeValue slot table entry at            */
+        \\/* `tag_typevalue_slot` (using `TypeValue.virtual_type` populated by     */
+        \\/* the typevalue-load pass), deserializes the inner Value through        */
+        \\/* `deserializeValueAtForImage`, allocates a runtime `*const Value`      */
+        \\/* carrying `.tagged = .{ .tag = vt, .inner = inner_ptr }`, and patches  */
+        \\/* `onez_image_tagged_slots[slot]` with that pointer.                    */
+        \\typedef struct onez_image_tagged_description {
+        \\    const char *name;
+        \\    uint32_t    name_len;
+        \\    uint32_t    slot;                 /* index into onez_image_tagged_slots */
+        \\    uint32_t    tag_typevalue_slot;   /* index into onez_image_typevalue_slots */
+        \\    const uint8_t *inner_bytecode;
+        \\    uint32_t       inner_bytecode_len;
+        \\} onez_image_tagged_description_t;
+        \\
         \\typedef struct onez_image_header {
         \\    uint32_t format_version;
         \\    uint32_t module_count;
@@ -1509,6 +2261,9 @@ fn emitTypeDeclarations(
         \\    uint32_t stack_effect_count;
         \\    uint32_t typevalue_count;
         \\    uint32_t struct_type_count;
+        \\    uint32_t marker_slot_count;
+        \\    uint32_t parameter_slot_count;
+        \\    uint32_t tagged_slot_count;
         \\    const struct onez_image_module *modules;
         \\    const struct onez_image_word *words;
         \\    const struct onez_image_marker *markers;
@@ -1516,6 +2271,9 @@ fn emitTypeDeclarations(
         \\    const struct onez_image_typevalue *typevalues;
         \\    const struct onez_image_typedescriptor *typedescriptors;
         \\    const struct onez_image_struct_type *struct_types;
+        \\    const struct onez_image_marker_description *marker_descriptions;
+        \\    const struct onez_image_parameter_description *parameter_descriptions;
+        \\    const struct onez_image_tagged_description *tagged_descriptions;
         \\} onez_image_header_t;
         \\
         \\
@@ -2054,6 +2812,9 @@ fn emitHeader(
 
     const typevalue_count: u32 = @intCast(effect_table.type_slots.items.len);
     const struct_type_count: u32 = @intCast(struct_plans.len);
+    const marker_slot_count: u32 = effect_table.markerSlotCount();
+    const parameter_slot_count: u32 = effect_table.parameterSlotCount();
+    const tagged_slot_count: u32 = effect_table.taggedSlotCount();
 
     const has_entries = manifest.entries.len > 0;
     const modules_ref: []const u8 = if (has_entries) "onez_image_modules_storage" else "NULL";
@@ -2063,6 +2824,9 @@ fn emitHeader(
     const typevalues_ref: []const u8 = if (typevalue_count > 0) "onez_image_typevalues_storage" else "NULL";
     const typedescriptors_ref: []const u8 = if (typevalue_count > 0) "onez_image_typedescriptors_storage" else "NULL";
     const struct_types_ref: []const u8 = if (struct_type_count > 0) "onez_image_struct_types_storage" else "NULL";
+    const marker_descs_ref: []const u8 = if (marker_slot_count > 0) "onez_image_marker_descriptions_storage" else "NULL";
+    const parameter_descs_ref: []const u8 = if (parameter_slot_count > 0) "onez_image_parameter_descriptions_storage" else "NULL";
+    const tagged_descs_ref: []const u8 = if (tagged_slot_count > 0) "onez_image_tagged_descriptions_storage" else "NULL";
 
     try out.appendSlice(allocator,
         \\__attribute__((used)) const onez_image_header_t onez_image_v1 = {
@@ -2083,6 +2847,12 @@ fn emitHeader(
     try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{typevalue_count}) catch unreachable);
     try out.appendSlice(allocator, ",\n    .struct_type_count = ");
     try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{struct_type_count}) catch unreachable);
+    try out.appendSlice(allocator, ",\n    .marker_slot_count = ");
+    try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{marker_slot_count}) catch unreachable);
+    try out.appendSlice(allocator, ",\n    .parameter_slot_count = ");
+    try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{parameter_slot_count}) catch unreachable);
+    try out.appendSlice(allocator, ",\n    .tagged_slot_count = ");
+    try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{tagged_slot_count}) catch unreachable);
     try out.appendSlice(allocator, ",\n    .modules = ");
     try out.appendSlice(allocator, modules_ref);
     try out.appendSlice(allocator, ",\n    .words = ");
@@ -2097,6 +2867,12 @@ fn emitHeader(
     try out.appendSlice(allocator, typedescriptors_ref);
     try out.appendSlice(allocator, ",\n    .struct_types = ");
     try out.appendSlice(allocator, struct_types_ref);
+    try out.appendSlice(allocator, ",\n    .marker_descriptions = ");
+    try out.appendSlice(allocator, marker_descs_ref);
+    try out.appendSlice(allocator, ",\n    .parameter_descriptions = ");
+    try out.appendSlice(allocator, parameter_descs_ref);
+    try out.appendSlice(allocator, ",\n    .tagged_descriptions = ");
+    try out.appendSlice(allocator, tagged_descs_ref);
     try out.appendSlice(allocator,
         \\,
         \\};
@@ -2131,9 +2907,12 @@ test "emitImageC: empty manifest emits header with zero counts and NULL tables" 
 
     try testing.expectEqual(@as(u32, 0), stats.word_count);
     try testing.expectEqual(false, stats.blob_present);
-    // Slot 0 and effect 0 are reserved sentinels even for an empty
-    // manifest, so each "count" is 1 (sentinel-only) rather than 0.
-    try testing.expectEqual(@as(u32, 1), stats.typevalue_slot_count);
+    // Slot 0 and effect 0 are reserved sentinels; the typevalue slot
+    // count additionally includes every TypeValue reachable through
+    // the boot-time dispatch table (builtin arithmetic, sequences,
+    // strings, bitwise), so the floor is the sentinel plus those
+    // entries rather than 1.
+    try testing.expect(stats.typevalue_slot_count >= 1);
     try testing.expectEqual(@as(u32, 1), stats.stack_effect_count);
 
     try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_header_t") != null);
@@ -2334,6 +3113,7 @@ test "emitImageC: stack-effect table dedupes type slots and emits sentinel index
     var ctx = Context.init(testing.allocator);
     defer ctx.deinit();
     const arena = ctx.quotationAllocator();
+    const baseline = try baselineSlotCounts(&ctx);
 
     const struct_instrs = try arena.dupe(Instruction, &.{
         .{ .op = .{ .push_literal = .{ .fixnum = 1 } }, .line = 0, .column = 0 },
@@ -2393,31 +3173,27 @@ test "emitImageC: stack-effect table dedupes type slots and emits sentinel index
     // Sentinel + alpha + beta + nested = 4 entries, but nested only
     // appears if reachable through registerParam recursion.
     try testing.expectEqual(@as(u32, 4), stats.stack_effect_count);
-    // Slot 0 = sentinel; slot 1 = tv_a; slot 2 = tv_b. Two TypeValues.
-    try testing.expectEqual(@as(u32, 3), stats.typevalue_slot_count);
+    // tv_a and tv_b add two slots on top of the baseline that the
+    // boot-time dispatch widening contributes.
+    try testing.expectEqual(baseline.typevalue_slot_count + 2, stats.typevalue_slot_count);
 
     try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_stack_effects_storage") != null);
-    try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_typevalue_slots[3]") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "color") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "shape") != null);
 
     // Sentinel at index 0.
     try testing.expect(std.mem.indexOf(u8, out.items, "{ NULL, 0, NULL, 0 }") != null);
 
     // Header references the populated tables.
     try testing.expect(std.mem.indexOf(u8, out.items, ".stack_effects = onez_image_stack_effects_storage") != null);
-    try testing.expect(std.mem.indexOf(u8, out.items, ".typevalue_slot_count = 3") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, ".stack_effect_count = 4") != null);
 
     // The nested-quotation param should reference an effect index >= 1.
     try testing.expect(std.mem.indexOf(u8, out.items, ".has_quotation_effect = 1") != null);
 
-    // Two different params reference the same TypeValue slot index.
-    var occurrences: usize = 0;
-    var search_idx: usize = 0;
-    while (std.mem.indexOfPos(u8, out.items, search_idx, ".typevalue_slot = 1")) |pos| {
-        occurrences += 1;
-        search_idx = pos + 1;
-    }
-    try testing.expect(occurrences >= 2);
+    // Dedup is implied by the slot-count check above (baseline + 2);
+    // tv_a appearing twice in the inputs would push the count to
+    // baseline + 3 if it were not shared.
 }
 
 test "emitImageC: word_id_lookup falls back from qualified to bare name" {
@@ -2474,6 +3250,7 @@ test "emitImageC: type_val word writes typevalue_slot and reserves a slot" {
     var ctx = Context.init(testing.allocator);
     defer ctx.deinit();
     const arena = ctx.quotationAllocator();
+    const baseline = try baselineSlotCounts(&ctx);
 
     const desc = try value_mod.createTypeDescriptor(arena, .{ .virtual = .{} }, .{ .exact = true });
     const tv = try arena.create(value_mod.TypeValue);
@@ -2499,16 +3276,20 @@ test "emitImageC: type_val word writes typevalue_slot and reserves a slot" {
     const stats = try emitImageC(&out, testing.allocator, &ctx, manifest, &lookup, .{});
 
     try testing.expectEqual(false, stats.blob_present);
-    try testing.expectEqual(@as(u32, 2), stats.typevalue_slot_count);
+    try testing.expectEqual(baseline.typevalue_slot_count + 1, stats.typevalue_slot_count);
     try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_typevalues_storage") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_typedescriptors_storage") != null);
-    try testing.expect(std.mem.indexOf(u8, out.items, ".typevalue_slot = 1u") != null);
+    // The color TypeValue's slot is non-zero on the word's row -- a zero
+    // slot means the word does not publish a TypeValue.
+    try testing.expect(std.mem.indexOf(u8, out.items, ".typevalue_slot = 0u") == null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "color") != null);
 }
 
 test "emitImageC: same TypeValue across multiple words shares one slot" {
     var ctx = Context.init(testing.allocator);
     defer ctx.deinit();
     const arena = ctx.quotationAllocator();
+    const baseline = try baselineSlotCounts(&ctx);
 
     const desc = try value_mod.createTypeDescriptor(arena, .{ .virtual = .{} }, .{});
     const tv = try arena.create(value_mod.TypeValue);
@@ -2535,8 +3316,13 @@ test "emitImageC: same TypeValue across multiple words shares one slot" {
 
     const stats = try emitImageC(&out, testing.allocator, &ctx, manifest, &lookup, .{});
 
-    try testing.expectEqual(@as(u32, 2), stats.typevalue_slot_count);
+    // Three words share one TypeValue slot; the count grows by exactly
+    // one over the baseline.
+    try testing.expectEqual(baseline.typevalue_slot_count + 1, stats.typevalue_slot_count);
 
+    // The per-manifest first-`.type_val` scan runs before the broader
+    // dispatch widening, so color is the first non-sentinel slot
+    // interned: index 1. Each of the three words writes that slot.
     var occurrences: usize = 0;
     var search_idx: usize = 0;
     while (std.mem.indexOfPos(u8, out.items, search_idx, ".typevalue_slot = 1u")) |pos| {
@@ -2576,10 +3362,11 @@ test "collectTypeValueData dedupes against stack-effect-discovered TypeValues" {
     var ctx = Context.init(testing.allocator);
     defer ctx.deinit();
     const arena = ctx.quotationAllocator();
+    const baseline = try baselineSlotCounts(&ctx);
 
     // One TypeValue referenced by both a stack-effect param and a
     // word's body. The slot pool should collapse it to a single entry;
-    // both sites read slot 1.
+    // both sites read the same slot.
     const desc = try value_mod.createTypeDescriptor(arena, .{ .virtual = .{} }, .{});
     const tv = try arena.create(value_mod.TypeValue);
     tv.* = .{ .name = "color", .descriptor = desc };
@@ -2612,14 +3399,15 @@ test "collectTypeValueData dedupes against stack-effect-discovered TypeValues" {
 
     const stats = try emitImageC(&out, testing.allocator, &ctx, manifest, &lookup, .{});
 
-    // Sentinel + 1 TV = 2 slots, regardless of the two reference sites.
-    try testing.expectEqual(@as(u32, 2), stats.typevalue_slot_count);
+    // Baseline + 1 TV (color), regardless of the two reference sites.
+    try testing.expectEqual(baseline.typevalue_slot_count + 1, stats.typevalue_slot_count);
 }
 
 test "collectDescriptorCrossRefs interns struct field_types into the slot table" {
     var ctx = Context.init(testing.allocator);
     defer ctx.deinit();
     const arena = ctx.quotationAllocator();
+    const baseline = try baselineSlotCounts(&ctx);
 
     // Two field-type TypeValues that are NOT pushed by any module-private
     // word. They should still land in the slot table by virtue of being
@@ -2658,16 +3446,17 @@ test "collectDescriptorCrossRefs interns struct field_types into the slot table"
 
     const stats = try emitImageC(&out, testing.allocator, &ctx, manifest, &lookup, .{});
 
-    // Sentinel + (point, fixnum, string) = 4 slots. The two field
-    // types were collected by the descriptor cross-ref walk even
-    // though no word pushes them.
-    try testing.expectEqual(@as(u32, 4), stats.typevalue_slot_count);
+    // Baseline + (point, fixnum, string). The two field types were
+    // collected by the descriptor cross-ref walk even though no word
+    // pushes them.
+    try testing.expectEqual(baseline.typevalue_slot_count + 3, stats.typevalue_slot_count);
 }
 
 test "collectDescriptorCrossRefs interns enum variant inner_types" {
     var ctx = Context.init(testing.allocator);
     defer ctx.deinit();
     const arena = ctx.quotationAllocator();
+    const baseline = try baselineSlotCounts(&ctx);
 
     // Two variant inner-types that are not pushed by any word.
     const tv_unit = try arena.create(value_mod.TypeValue);
@@ -2703,14 +3492,15 @@ test "collectDescriptorCrossRefs interns enum variant inner_types" {
 
     const stats = try emitImageC(&out, testing.allocator, &ctx, manifest, &lookup, .{});
 
-    // Sentinel + (option, unit, string).
-    try testing.expectEqual(@as(u32, 4), stats.typevalue_slot_count);
+    // Baseline + (option, unit, string).
+    try testing.expectEqual(baseline.typevalue_slot_count + 3, stats.typevalue_slot_count);
 }
 
 test "collectDescriptorCrossRefs reaches transitively through multiple descriptors" {
     var ctx = Context.init(testing.allocator);
     defer ctx.deinit();
     const arena = ctx.quotationAllocator();
+    const baseline = try baselineSlotCounts(&ctx);
 
     // A -> B -> C. Only A is pushed; B and C must be reached
     // transitively through the fixed-point walk over the slot list.
@@ -2748,9 +3538,9 @@ test "collectDescriptorCrossRefs reaches transitively through multiple descripto
 
     const stats = try emitImageC(&out, testing.allocator, &ctx, manifest, &lookup, .{});
 
-    // Sentinel + (A, B, C) = 4. Transitive walk reaches C through
-    // B's descriptor even though no word pushes B or C directly.
-    try testing.expectEqual(@as(u32, 4), stats.typevalue_slot_count);
+    // Baseline + (A, B, C). Transitive walk reaches C through B's
+    // descriptor even though no word pushes B or C directly.
+    try testing.expectEqual(baseline.typevalue_slot_count + 3, stats.typevalue_slot_count);
 }
 
 test "emitTypeValueData emits typevalue/descriptor tables with slot-indexed cross-refs" {
@@ -2901,6 +3691,7 @@ test "collectDescriptorCrossRefs collects virtual anon_struct and its field type
     var ctx = Context.init(testing.allocator);
     defer ctx.deinit();
     const arena = ctx.quotationAllocator();
+    const baseline = try baselineSlotCounts(&ctx);
 
     const tv_int = try arena.create(value_mod.TypeValue);
     tv_int.* = .{ .name = "int", .descriptor = null };
@@ -2940,9 +3731,9 @@ test "collectDescriptorCrossRefs collects virtual anon_struct and its field type
 
     const stats = try emitImageC(&out, testing.allocator, &ctx, manifest, &lookup, .{});
 
-    // Sentinel + (wrapper, int) = 3 slots. The StructType "wrapper-inner"
-    // is not in the TypeValue slot table; its field types intern back.
-    try testing.expectEqual(@as(u32, 3), stats.typevalue_slot_count);
+    // Baseline + (wrapper, int). The StructType "wrapper-inner" is
+    // not in the TypeValue slot table; its field types intern back.
+    try testing.expectEqual(baseline.typevalue_slot_count + 2, stats.typevalue_slot_count);
 }
 
 test "emitTypeValueData renders resource descriptor with resource_kind string" {
@@ -3207,4 +3998,428 @@ test "emitImageC: generator-provenanced word skips body bytecode" {
 
     try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_w_0_body[]") == null);
     try testing.expect(std.mem.indexOf(u8, out.items, ".body_bytecode = NULL") != null);
+}
+
+const dispatch_mod = @import("dispatch.zig");
+
+/// Push a top-level WordDefinition into ctx's import frame so its body
+/// participates in the seed walk without entering the manifest. Useful
+/// for tests that need to exercise literal-interning side effects
+/// without forcing the body through the bytecode encoder, which does
+/// not yet support every value-carrying variant.
+fn putTopLevelWord(
+    ctx: *Context,
+    name: []const u8,
+    instrs: []const Instruction,
+) !void {
+    if (ctx.import_frame_index == null) {
+        try ctx.local_frames.append(ctx.allocator, .{});
+        ctx.import_frame_index = ctx.local_frames.items.len - 1;
+    }
+    const frame = &ctx.local_frames.items[ctx.import_frame_index.?];
+    try frame.put(ctx.allocator, name, .{
+        .name = name,
+        .action = .{ .compound = instrs },
+    });
+}
+
+/// Run emitImageC against ctx with an empty manifest to discover the
+/// slot table baseline. Built-in TypeValues registered through the
+/// native dispatch table contribute to this baseline; tests use it as
+/// a starting point when verifying that their fixtures add the
+/// expected number of new slots.
+fn baselineSlotCounts(ctx: *Context) !ImageEmissionStats {
+    const empty: ImageManifest = .{
+        .entries = &.{},
+        .structural_count = 0,
+        .blob_count = 0,
+        .total_count = 0,
+    };
+    var lookup: std.StringHashMapUnmanaged(u32) = .{};
+    defer lookup.deinit(testing.allocator);
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(testing.allocator);
+    return try emitImageC(&out, testing.allocator, ctx, empty, &lookup, .{});
+}
+
+test "emitImageC: struct_type literal in top-level body interns into struct plans" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+    const arena = ctx.quotationAllocator();
+
+    const st = try arena.create(value_mod.StructType);
+    st.* = .{
+        .name = "point",
+        .fields = &.{},
+        .field_types = &.{},
+    };
+
+    const instrs = try arena.dupe(Instruction, &.{
+        .{ .op = .{ .push_literal = .{ .struct_type = st } }, .line = 0, .column = 0 },
+    });
+    try putTopLevelWord(&ctx, "make-point", instrs);
+
+    const empty: ImageManifest = .{
+        .entries = &.{},
+        .structural_count = 0,
+        .blob_count = 0,
+        .total_count = 0,
+    };
+
+    var lookup: std.StringHashMapUnmanaged(u32) = .{};
+    defer lookup.deinit(testing.allocator);
+
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(testing.allocator);
+
+    _ = try emitImageC(&out, testing.allocator, &ctx, empty, &lookup, .{});
+
+    try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_struct_types_storage") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_st_0_name[] = \"point\"") != null);
+}
+
+test "emitImageC: tagged literal interns tag's TypeValue and recurses into inner" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+    const arena = ctx.quotationAllocator();
+    const baseline = try baselineSlotCounts(&ctx);
+
+    const inner_desc = try value_mod.createTypeDescriptor(arena, .{ .virtual = .{} }, .{});
+    const inner_tv = try arena.create(value_mod.TypeValue);
+    inner_tv.* = .{ .name = "inner-color", .descriptor = inner_desc };
+
+    const outer_desc = try value_mod.createTypeDescriptor(arena, .{ .virtual = .{} }, .{});
+    const outer_tv = try arena.create(value_mod.TypeValue);
+    outer_tv.* = .{ .name = "outer-color", .descriptor = outer_desc };
+
+    const outer_virtual = try arena.create(value_mod.VirtualType);
+    outer_virtual.* = .{
+        .name = "outer-color",
+        .inner_type = "fixnum",
+        .type_val = outer_tv,
+    };
+
+    const inner_value = try arena.create(value_mod.Value);
+    inner_value.* = .{ .type_val = inner_tv };
+
+    const instrs = try arena.dupe(Instruction, &.{
+        .{
+            .op = .{
+                .push_literal = .{ .tagged = .{ .tag = outer_virtual, .inner = inner_value } },
+            },
+            .line = 0,
+            .column = 0,
+        },
+    });
+    try putTopLevelWord(&ctx, "wrap-color", instrs);
+
+    const empty: ImageManifest = .{
+        .entries = &.{},
+        .structural_count = 0,
+        .blob_count = 0,
+        .total_count = 0,
+    };
+
+    var lookup: std.StringHashMapUnmanaged(u32) = .{};
+    defer lookup.deinit(testing.allocator);
+
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(testing.allocator);
+
+    const stats = try emitImageC(&out, testing.allocator, &ctx, empty, &lookup, .{});
+
+    // Baseline + outer + inner.
+    try testing.expectEqual(baseline.typevalue_slot_count + 2, stats.typevalue_slot_count);
+    try testing.expect(std.mem.indexOf(u8, out.items, "outer-color") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "inner-color") != null);
+}
+
+test "emitImageC: tagged literal reserves a slot and emits a description row" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+    const arena = ctx.quotationAllocator();
+
+    const tag_desc = try value_mod.createTypeDescriptor(arena, .{ .virtual = .{} }, .{});
+    const tag_tv = try arena.create(value_mod.TypeValue);
+    tag_tv.* = .{ .name = "color:red", .descriptor = tag_desc };
+
+    const tag_virtual = try arena.create(value_mod.VirtualType);
+    tag_virtual.* = .{ .name = "color:red", .inner_type = "symbol", .type_val = tag_tv };
+    tag_tv.virtual_type = tag_virtual;
+
+    const inner_value = try arena.create(value_mod.Value);
+    inner_value.* = .{ .symbol = "red" };
+
+    const instrs = try arena.dupe(Instruction, &.{
+        .{
+            .op = .{ .push_literal = .{ .tagged = .{ .tag = tag_virtual, .inner = inner_value } } },
+            .line = 0,
+            .column = 0,
+        },
+    });
+    try putTopLevelWord(&ctx, "make-red", instrs);
+
+    const empty: ImageManifest = .{
+        .entries = &.{},
+        .structural_count = 0,
+        .blob_count = 0,
+        .total_count = 0,
+    };
+
+    var lookup: std.StringHashMapUnmanaged(u32) = .{};
+    defer lookup.deinit(testing.allocator);
+
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(testing.allocator);
+
+    const stats = try emitImageC(&out, testing.allocator, &ctx, empty, &lookup, .{});
+
+    try testing.expectEqual(@as(u32, 1), stats.tagged_slot_count);
+    try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_tagged_slots[1]") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_tagged_descriptions_storage") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "color:red") != null);
+}
+
+test "emitImageC: repeated tagged literal with same (tag, inner) shares one slot" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+    const arena = ctx.quotationAllocator();
+
+    const tag_desc = try value_mod.createTypeDescriptor(arena, .{ .virtual = .{} }, .{});
+    const tag_tv = try arena.create(value_mod.TypeValue);
+    tag_tv.* = .{ .name = "color:red", .descriptor = tag_desc };
+
+    const tag_virtual = try arena.create(value_mod.VirtualType);
+    tag_virtual.* = .{ .name = "color:red", .inner_type = "symbol", .type_val = tag_tv };
+    tag_tv.virtual_type = tag_virtual;
+
+    const inner_value = try arena.create(value_mod.Value);
+    inner_value.* = .{ .symbol = "red" };
+
+    const tagged_lit: value_mod.Value = .{ .tagged = .{ .tag = tag_virtual, .inner = inner_value } };
+    const instrs_a = try arena.dupe(Instruction, &.{
+        .{ .op = .{ .push_literal = tagged_lit }, .line = 0, .column = 0 },
+    });
+    const instrs_b = try arena.dupe(Instruction, &.{
+        .{ .op = .{ .push_literal = tagged_lit }, .line = 0, .column = 0 },
+    });
+    try putTopLevelWord(&ctx, "red-a", instrs_a);
+    try putTopLevelWord(&ctx, "red-b", instrs_b);
+
+    const empty: ImageManifest = .{
+        .entries = &.{},
+        .structural_count = 0,
+        .blob_count = 0,
+        .total_count = 0,
+    };
+
+    var lookup: std.StringHashMapUnmanaged(u32) = .{};
+    defer lookup.deinit(testing.allocator);
+
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(testing.allocator);
+
+    const stats = try emitImageC(&out, testing.allocator, &ctx, empty, &lookup, .{});
+
+    try testing.expectEqual(@as(u32, 1), stats.tagged_slot_count);
+}
+
+test "emitImageC: parameter and marker literals create slot tables" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+    const arena = ctx.quotationAllocator();
+
+    const param = try arena.create(value_mod.Parameter);
+    param.* = .{ .name = "current-locale", .default_quotation = .{ .instructions = &.{} } };
+
+    const marker = try arena.create(value_mod.Marker);
+    marker.* = .{ .name = "deprecated" };
+
+    const instrs = try arena.dupe(Instruction, &.{
+        .{ .op = .{ .push_literal = .{ .parameter = param } }, .line = 0, .column = 0 },
+        .{ .op = .{ .push_literal = .{ .marker = marker } }, .line = 0, .column = 0 },
+    });
+    try putTopLevelWord(&ctx, "demo-word", instrs);
+
+    const empty: ImageManifest = .{
+        .entries = &.{},
+        .structural_count = 0,
+        .blob_count = 0,
+        .total_count = 0,
+    };
+
+    var lookup: std.StringHashMapUnmanaged(u32) = .{};
+    defer lookup.deinit(testing.allocator);
+
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(testing.allocator);
+
+    const stats = try emitImageC(&out, testing.allocator, &ctx, empty, &lookup, .{});
+
+    try testing.expectEqual(@as(u32, 1), stats.parameter_slot_count);
+    try testing.expectEqual(@as(u32, 1), stats.marker_slot_count);
+    try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_parameter_slots[1]") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "parameter current-locale") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_marker_slots[1]") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "marker deprecated") != null);
+}
+
+test "emitImageC: no parameter or marker literals emits no slot tables" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    const empty: ImageManifest = .{
+        .entries = &.{},
+        .structural_count = 0,
+        .blob_count = 0,
+        .total_count = 0,
+    };
+
+    var lookup: std.StringHashMapUnmanaged(u32) = .{};
+    defer lookup.deinit(testing.allocator);
+
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(testing.allocator);
+
+    const stats = try emitImageC(&out, testing.allocator, &ctx, empty, &lookup, .{});
+
+    try testing.expectEqual(@as(u32, 0), stats.marker_slot_count);
+    try testing.expectEqual(@as(u32, 0), stats.parameter_slot_count);
+    // Match the array-definition syntax (preceded by `*`) instead of
+    // the bare symbol name; the typedef comments mention the slot
+    // tables by name even when no array is emitted, so a plain
+    // substring search would mis-trigger on those comments.
+    try testing.expect(std.mem.indexOf(u8, out.items, "*onez_image_marker_slots[") == null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "*onez_image_parameter_slots[") == null);
+}
+
+test "emitImageC: nested quotation literal contributes type references" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+    const arena = ctx.quotationAllocator();
+
+    const desc = try value_mod.createTypeDescriptor(arena, .{ .virtual = .{} }, .{});
+    const tv = try arena.create(value_mod.TypeValue);
+    tv.* = .{ .name = "buried", .descriptor = desc };
+
+    const inner_instrs = try arena.dupe(Instruction, &.{
+        .{ .op = .{ .push_literal = .{ .type_val = tv } }, .line = 0, .column = 0 },
+    });
+    const outer_instrs = try arena.dupe(Instruction, &.{
+        .{
+            .op = .{ .push_literal = .{ .quotation = .{ .instructions = inner_instrs } } },
+            .line = 0,
+            .column = 0,
+        },
+    });
+    try putTopLevelWord(&ctx, "outer-word", outer_instrs);
+
+    const empty: ImageManifest = .{
+        .entries = &.{},
+        .structural_count = 0,
+        .blob_count = 0,
+        .total_count = 0,
+    };
+
+    var lookup: std.StringHashMapUnmanaged(u32) = .{};
+    defer lookup.deinit(testing.allocator);
+
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(testing.allocator);
+
+    _ = try emitImageC(&out, testing.allocator, &ctx, empty, &lookup, .{});
+
+    try testing.expect(std.mem.indexOf(u8, out.items, "buried") != null);
+}
+
+test "emitImageC: top-level frame word body interns type literals" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+    const arena = ctx.quotationAllocator();
+    const baseline = try baselineSlotCounts(&ctx);
+
+    const desc = try value_mod.createTypeDescriptor(arena, .{ .virtual = .{} }, .{});
+    const tv = try arena.create(value_mod.TypeValue);
+    tv.* = .{ .name = "user-defined", .descriptor = desc };
+
+    const instrs = try arena.dupe(Instruction, &.{
+        .{ .op = .{ .push_literal = .{ .type_val = tv } }, .line = 0, .column = 0 },
+    });
+    try putTopLevelWord(&ctx, "top-level-word", instrs);
+
+    const empty: ImageManifest = .{
+        .entries = &.{},
+        .structural_count = 0,
+        .blob_count = 0,
+        .total_count = 0,
+    };
+
+    var lookup: std.StringHashMapUnmanaged(u32) = .{};
+    defer lookup.deinit(testing.allocator);
+
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(testing.allocator);
+
+    const stats = try emitImageC(&out, testing.allocator, &ctx, empty, &lookup, .{});
+
+    // Baseline + user-defined.
+    try testing.expectEqual(baseline.typevalue_slot_count + 1, stats.typevalue_slot_count);
+    try testing.expect(std.mem.indexOf(u8, out.items, "user-defined") != null);
+}
+
+test "emitImageC: dispatch entry quotation body interns referenced types" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+    const arena = ctx.quotationAllocator();
+
+    const ref_desc = try value_mod.createTypeDescriptor(arena, .{ .virtual = .{} }, .{});
+    const ref_tv = try arena.create(value_mod.TypeValue);
+    ref_tv.* = .{ .name = "method-body-ref", .descriptor = ref_desc };
+
+    const key_desc = try value_mod.createTypeDescriptor(arena, .{ .virtual = .{} }, .{});
+    const key_tv = try arena.create(value_mod.TypeValue);
+    key_tv.* = .{ .name = "dispatch-key-type", .descriptor = key_desc };
+
+    // Register the key TypeValue in a registry so the descriptor->TV
+    // index can find it. The resource registry is convenient for tests
+    // because it accepts arbitrary names without parsing.
+    try ctx.resource_type_values.put(ctx.allocator, "dispatch-key-type", key_tv);
+
+    const sentinel_desc = try value_mod.createSentinelTypeDescriptor(arena);
+    const sentinel_tv = try arena.create(value_mod.TypeValue);
+    sentinel_tv.* = .{ .name = "sentinel", .descriptor = sentinel_desc };
+
+    const body_instrs = try arena.dupe(Instruction, &.{
+        .{ .op = .{ .push_literal = .{ .type_val = ref_tv } }, .line = 0, .column = 0 },
+    });
+
+    const key: dispatch_mod.DispatchKey = .{
+        .dispatch_id = 1,
+        .type_a = key_desc,
+        .type_b = sentinel_desc,
+    };
+    const entry: dispatch_mod.DispatchEntry = .{
+        .body = .{ .quotation = body_instrs },
+    };
+    try ctx.dispatch.entries.put(ctx.allocator, key, entry);
+
+    const empty: ImageManifest = .{
+        .entries = &.{},
+        .structural_count = 0,
+        .blob_count = 0,
+        .total_count = 0,
+    };
+
+    var lookup: std.StringHashMapUnmanaged(u32) = .{};
+    defer lookup.deinit(testing.allocator);
+
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(testing.allocator);
+
+    _ = try emitImageC(&out, testing.allocator, &ctx, empty, &lookup, .{});
+
+    // Both the body-referenced and the key-referenced TypeValues must
+    // land in the slot table.
+    try testing.expect(std.mem.indexOf(u8, out.items, "method-body-ref") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "dispatch-key-type") != null);
 }

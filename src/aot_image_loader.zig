@@ -22,6 +22,7 @@ const instruction_bytecode = @import("instruction_bytecode.zig");
 const Context = @import("context.zig").Context;
 const dictionary_mod = @import("dictionary.zig");
 const WordProvenance = dictionary_mod.WordProvenance;
+const markers_mod = @import("primitives/markers.zig");
 
 /// Errors the loader can surface. The C-side caller maps these to
 /// `ONEZ_ERR_LOAD_FAILED` and uses `ctx.error_details` for the
@@ -172,6 +173,44 @@ pub const TypeValueRow = extern struct {
 /// Sentinel for absent anon_struct in `TypeDescriptor.anon_struct_idx`.
 pub const anon_struct_absent: u32 = 0xFFFFFFFF;
 
+/// Zig mirror of `onez_image_marker_description_t`. One row per slot in
+/// `onez_image_marker_slots[]`; the loader resolves the name to either a
+/// well-known marker singleton or a freshly-allocated `*Marker`, then
+/// patches `onez_image_marker_slots[slot]` with the resolved pointer.
+pub const MarkerDescription = extern struct {
+    name: [*]const u8,
+    name_len: u32,
+    slot: u32,
+};
+
+/// Zig mirror of `onez_image_parameter_description_t`. One row per slot
+/// in `onez_image_parameter_slots[]`. The loader deserializes the
+/// default-quotation bytecode, allocates a `*Parameter`, and patches the
+/// matching slot.
+pub const ParameterDescription = extern struct {
+    name: [*]const u8,
+    name_len: u32,
+    slot: u32,
+    default_quotation_bytecode: ?[*]const u8,
+    default_quotation_bytecode_len: u32,
+};
+
+/// Zig mirror of `onez_image_tagged_description_t`. One row per slot in
+/// `onez_image_tagged_slots[]`. The loader recovers the tag's
+/// `*const VirtualType` through `tag_typevalue_slot` (reading
+/// `typevalues[slot].virtual_type`), deserializes the inner Value via
+/// `instruction_bytecode.deserializeValueAtForImage`, allocates a
+/// runtime `*const Value` carrying `.tagged`, and patches the matching
+/// slot.
+pub const TaggedDescription = extern struct {
+    name: [*]const u8,
+    name_len: u32,
+    slot: u32,
+    tag_typevalue_slot: u32,
+    inner_bytecode: ?[*]const u8,
+    inner_bytecode_len: u32,
+};
+
 pub const Header = extern struct {
     format_version: u32,
     module_count: u32,
@@ -181,6 +220,9 @@ pub const Header = extern struct {
     stack_effect_count: u32,
     typevalue_count: u32,
     struct_type_count: u32,
+    marker_slot_count: u32,
+    parameter_slot_count: u32,
+    tagged_slot_count: u32,
     modules: ?[*]const Module,
     words: ?[*]const Word,
     markers: ?[*]const Marker,
@@ -188,6 +230,9 @@ pub const Header = extern struct {
     typevalues: ?[*]const TypeValueRow,
     typedescriptors: ?[*]const TypeDescriptor,
     struct_types: ?[*]const StructType,
+    marker_descriptions: ?[*]const MarkerDescription,
+    parameter_descriptions: ?[*]const ParameterDescription,
+    tagged_descriptions: ?[*]const TaggedDescription,
 };
 
 /// Slot table type matching the C declaration:
@@ -196,6 +241,45 @@ pub const Header = extern struct {
 /// elements -- the elements are writable, which is what lets the loader
 /// patch them at startup.
 pub const SlotTable = [*]?*const value_mod.TypeValue;
+
+/// Slot table for StructType pointers, mirroring `SlotTable` for the
+/// runtime `*StructType` allocations the loader produces from
+/// `onez_image_struct_types_storage[]`. The C declaration is:
+///   struct onez_struct_type *onez_image_struct_type_slots[N]
+/// `struct onez_struct_type` is an opaque type at the C level; the
+/// loader patches each slot with the runtime `*value_mod.StructType`
+/// address allocated in `populateTypeValueSlots` Pass 1.
+pub const StructTypeSlotTable = [*]?*value_mod.StructType;
+
+/// Slot table for Marker pointers. The runtime allocates markers as
+/// part of `populateModulesAndWords` and patches each slot with the
+/// canonical runtime pointer. `null` when no marker slots were
+/// emitted.
+pub const MarkerSlotTable = [*]?*value_mod.Marker;
+
+/// Slot table for Parameter pointers. Parameter binding state is
+/// mutable; the loader allocates the runtime Parameter row and
+/// patches each slot accordingly.
+pub const ParameterSlotTable = [*]?*value_mod.Parameter;
+
+/// Slot table for `.tagged` Value pointers. Each entry is allocated on
+/// the context arena by the loader: an inner Value plus a wrapping
+/// Value carrying `.tagged = .{ .tag = vt, .inner = inner_ptr }`. The
+/// codegen-side push helper reads through this slot table to recover
+/// the freeze-time tagged identity at runtime.
+pub const TaggedSlotTable = [*]?*const value_mod.Value;
+
+/// All loader-populated slot tables, passed together so the
+/// `loadIntoContext` signature stays compact as new tables land. Any
+/// individual field may be null when its corresponding C symbol was
+/// not emitted (zero-slot count).
+pub const SlotTables = struct {
+    typevalues: ?SlotTable = null,
+    struct_types: ?StructTypeSlotTable = null,
+    markers: ?MarkerSlotTable = null,
+    parameters: ?ParameterSlotTable = null,
+    tagged: ?TaggedSlotTable = null,
+};
 
 /// PIC snapshot relocation entry. Each entry says "rewrite this
 /// pointer-sized slot in the snapshot to the runtime address of slot
@@ -223,10 +307,15 @@ pub const PicRelocationTable = struct {
 
 /// Public entry point. The runtime calls this once after the prelude
 /// finishes loading, before any user code runs.
+///
+/// `slots` carries the TypeValue / StructType / Marker / Parameter
+/// slot tables that codegen consults for slot-indexed literal pushes.
+/// Any field may be null when its corresponding C symbol was not
+/// emitted (zero-slot count).
 pub fn loadIntoContext(
     ctx: *Context,
     header: *const Header,
-    slots: ?SlotTable,
+    slots: SlotTables,
     pic_relocs: ?PicRelocationTable,
 ) LoaderError!void {
     if (header.format_version != aot_image_emit.format_version) {
@@ -239,10 +328,34 @@ pub fn loadIntoContext(
     }
 
     try populateModulesAndWords(ctx, header);
-    try populateTypeValueSlots(ctx, header, slots);
+    try populateTypeValueSlots(ctx, header, slots.typevalues, slots.struct_types);
+    try populateMarkerSlots(ctx, header, slots.markers);
+    try populateParameterSlots(ctx, header, slots.parameters);
     if (pic_relocs) |relocs| {
-        try resolvePicRelocations(header, slots, relocs);
+        try resolvePicRelocations(header, slots.typevalues, relocs);
     }
+
+    // Cache slot-table pointers on the Context so the compiled-code
+    // helpers (`jitPushTypeValueSlot`, `jitPushStructTypeSlot`, etc.)
+    // can resolve slot-indexed literal pushes with a direct table
+    // lookup rather than a runtime dictionary search.
+    ctx.image_typevalue_slots = slots.typevalues;
+    ctx.image_typevalue_slot_count = header.typevalue_slot_count;
+    ctx.image_struct_type_slots = slots.struct_types;
+    ctx.image_struct_type_slot_count = header.struct_type_count;
+    ctx.image_marker_slots = slots.markers;
+    ctx.image_marker_slot_count = header.marker_slot_count;
+    ctx.image_parameter_slots = slots.parameters;
+    ctx.image_parameter_slot_count = header.parameter_slot_count;
+    ctx.image_tagged_slots = slots.tagged;
+    ctx.image_tagged_slot_count = header.tagged_slot_count;
+
+    // Tagged slot population runs last because each row's inner
+    // bytecode may reference the typevalue, struct-type, marker, or
+    // parameter slot tables (recursive `.tagged.inner` routes through
+    // `deserializeValueAtForImage`), so those tables must be patched
+    // first.
+    try populateTaggedSlots(ctx, header, slots.tagged);
 }
 
 // -- Module + word population ------------------------------------------
@@ -461,13 +574,22 @@ fn populateTypeValueSlots(
     ctx: *Context,
     header: *const Header,
     slots: ?SlotTable,
+    struct_type_slots: ?StructTypeSlotTable,
 ) LoaderError!void {
     if (header.typevalue_count == 0 and header.struct_type_count == 0) {
         return;
     }
     const arena = ctx.quotationAllocator();
 
-    // Pass 1: allocate runtime StructTypes.
+    // Pass 1: allocate runtime StructTypes and patch the struct-type
+    // slot table so codegen-emitted slot-indexed pushes can resolve
+    // through it. The slot index matches the row's position in
+    // `onez_image_struct_types_storage[]`, mirroring the typevalue
+    // slot-table contract.
+    //
+    // If a StructType with the same name already exists in the context
+    // (e.g., allocated by `loadPrelude`), reuse it so prelude-
+    // interpreted code and AOT-compiled code share the same identity.
     var struct_types_out: []*value_mod.StructType = &.{};
     if (header.struct_type_count > 0) {
         struct_types_out = arena.alloc(*value_mod.StructType, header.struct_type_count) catch
@@ -476,21 +598,55 @@ fn populateTypeValueSlots(
         var i: u32 = 0;
         while (i < header.struct_type_count) : (i += 1) {
             const row = rows[i];
-            const st = arena.create(value_mod.StructType) catch return LoaderError.OutOfMemory;
-            st.* = .{
-                .name = nameSlice(row.name, row.name_len),
-                .fields = try decodeFieldNames(arena, row.field_names, row.field_name_lens, row.field_count),
-                .field_types = &.{},
+            const name = nameSlice(row.name, row.name_len);
+            const existing_st: ?*value_mod.StructType = blk: {
+                if (ctx.lookupTypeValueByName(name)) |tv| {
+                    const desc = tv.descriptor orelse break :blk null;
+                    switch (desc.kind) {
+                        .struct_ => {
+                            if (tv.virtual_type) |vt| {
+                                if (vt.anon_struct) |as| break :blk @constCast(as);
+                            }
+                            break :blk null;
+                        },
+                        .virtual => |vdata| {
+                            if (vdata.anon_struct) |as| break :blk @constCast(as);
+                            break :blk null;
+                        },
+                        else => break :blk null,
+                    }
+                }
+                break :blk null;
+            };
+            const st = if (existing_st) |reused| reused else blk: {
+                const fresh = arena.create(value_mod.StructType) catch
+                    return LoaderError.OutOfMemory;
+                fresh.* = .{
+                    .name = name,
+                    .fields = try decodeFieldNames(arena, row.field_names, row.field_name_lens, row.field_count),
+                    .field_types = &.{},
+                };
+                break :blk fresh;
             };
             struct_types_out[i] = st;
+            if (struct_type_slots) |table| table[i] = st;
         }
     }
 
-    // Pass 2: allocate TypeValues and patch the slot table.
+    // Pass 2: allocate TypeValues and patch the slot table. If a
+    // TypeValue with the same name already exists in the context
+    // (e.g. allocated by `loadPrelude`), reuse it so identity stays
+    // single-sourced. Without this, prelude-interpreted code keeps
+    // pointing at the prelude allocation while AOT-compiled code
+    // would route through a fresh loader allocation, splitting the
+    // identity surface that dispatch table lookups and predicate
+    // checks key on.
     const tv_count = header.typevalue_count;
     if (tv_count == 0) return;
     const tv_rows = header.typevalues orelse return LoaderError.OutOfMemory;
     const tv_out = arena.alloc(*value_mod.TypeValue, tv_count) catch
+        return LoaderError.OutOfMemory;
+    const tv_reused = arena.alloc(bool, tv_count) catch
         return LoaderError.OutOfMemory;
     {
         var i: u32 = 0;
@@ -499,17 +655,26 @@ fn populateTypeValueSlots(
             if (row.slot == 0 or row.slot >= header.typevalue_slot_count) {
                 return LoaderError.BadSlotIndex;
             }
-            const desc = arena.create(value_mod.TypeDescriptor) catch
-                return LoaderError.OutOfMemory;
-            desc.* = .{ .kind = .{ .builtin = {} } };
-            const tv = arena.create(value_mod.TypeValue) catch
-                return LoaderError.OutOfMemory;
-            tv.* = .{
-                .name = nameSlice(row.name, row.name_len),
-                .descriptor = desc,
-            };
-            tv_out[i] = tv;
-            if (slots) |slot_table| slot_table[row.slot] = tv;
+            const name = nameSlice(row.name, row.name_len);
+            const existing = ctx.lookupTypeValueByName(name) orelse
+                findEnumVariantTypeValueByName(ctx, name);
+            if (existing) |reused| {
+                tv_out[i] = reused;
+                tv_reused[i] = true;
+            } else {
+                const desc = arena.create(value_mod.TypeDescriptor) catch
+                    return LoaderError.OutOfMemory;
+                desc.* = .{ .kind = .{ .builtin = {} } };
+                const tv = arena.create(value_mod.TypeValue) catch
+                    return LoaderError.OutOfMemory;
+                tv.* = .{
+                    .name = name,
+                    .descriptor = desc,
+                };
+                tv_out[i] = tv;
+                tv_reused[i] = false;
+            }
+            if (slots) |slot_table| slot_table[row.slot] = tv_out[i];
         }
     }
 
@@ -518,6 +683,7 @@ fn populateTypeValueSlots(
         const desc_rows = header.typedescriptors orelse return LoaderError.OutOfMemory;
         var i: u32 = 0;
         while (i < tv_count) : (i += 1) {
+            if (tv_reused[i]) continue;
             const row = tv_rows[i];
             const drow = desc_rows[i];
             const tv = tv_out[i];
@@ -539,6 +705,93 @@ fn populateTypeValueSlots(
         }
     }
 
+    // Pass 3.5: link the runtime TypeValue back to its peer aggregate.
+    //
+    // For `.struct_` TypeValues, find the runtime `*StructType` allocated
+    // in Pass 1 with the matching name and set its `type_val`
+    // back-reference. Generator-emitted compound bodies push the
+    // StructType and the natives recover the owning TypeValue through
+    // `st.type_val.?`; interpreter mode sets this at type-definition
+    // time, so mirror that here.
+    //
+    // For `.virtual` and `.enum_variant` TypeValues, allocate a fresh
+    // `*VirtualType` and link both directions: `vt.type_val = tv` and
+    // `tv.virtual_type = vt`. Generator-emitted compound bodies push the
+    // TypeValue and the natives recover the VirtualType through the
+    // back-reference. When a virtual is struct-backed, also patch the
+    // backing StructType's `type_val` so struct-instance natives (hash
+    // wrap, destructure, etc.) reach the owning TypeValue.
+    {
+        var i: u32 = 0;
+        while (i < tv_count) : (i += 1) {
+            // Reused TypeValues already carry their virtual_type and
+            // struct_type back-references from the prelude path.
+            if (tv_reused[i]) continue;
+            const tv = tv_out[i];
+            const desc = tv.descriptor orelse continue;
+            switch (desc.kind) {
+                .struct_ => {
+                    for (struct_types_out) |st| {
+                        if (std.mem.eql(u8, st.name, tv.name)) {
+                            st.type_val = tv;
+                            break;
+                        }
+                    }
+                },
+                .virtual => |vdata| {
+                    const vt = arena.create(value_mod.VirtualType) catch
+                        return LoaderError.OutOfMemory;
+                    const inner_name: []const u8 = if (vdata.anon_struct != null)
+                        tv.name
+                    else if (vdata.inner_type) |it|
+                        it.name
+                    else
+                        "";
+                    const type_params_slice: ?[]*const value_mod.TypeValue = blk: {
+                        if (vdata.type_params.len == 0) break :blk null;
+                        const tp = arena.alloc(*const value_mod.TypeValue, vdata.type_params.len) catch
+                            return LoaderError.OutOfMemory;
+                        for (vdata.type_params, 0..) |t, idx| tp[idx] = t;
+                        break :blk tp;
+                    };
+                    vt.* = .{
+                        .name = tv.name,
+                        .inner_type = inner_name,
+                        .anon_struct = vdata.anon_struct,
+                        .type_params = type_params_slice,
+                        .type_val = tv,
+                    };
+                    tv.virtual_type = vt;
+                    if (vdata.anon_struct) |st| {
+                        @constCast(st).type_val = tv;
+                    }
+                },
+                .enum_variant => |evdata| {
+                    const vt = arena.create(value_mod.VirtualType) catch
+                        return LoaderError.OutOfMemory;
+                    const inner_name: []const u8 = if (evdata.inner_type) |it| it.name else "";
+                    const anon_struct: ?*const value_mod.StructType = blk: {
+                        const inner_tv = evdata.inner_type orelse break :blk null;
+                        const inner_desc = inner_tv.descriptor orelse break :blk null;
+                        break :blk switch (inner_desc.kind) {
+                            .struct_ => null,
+                            else => null,
+                        };
+                    };
+                    vt.* = .{
+                        .name = tv.name,
+                        .inner_type = inner_name,
+                        .anon_struct = anon_struct,
+                        .parent_type = evdata.parent,
+                        .type_val = tv,
+                    };
+                    tv.virtual_type = vt;
+                },
+                else => {},
+            }
+        }
+    }
+
     // Pass 4: rewrite word bodies that publish a TypeValue.
     if (header.word_count == 0) return;
     const words = header.words orelse return;
@@ -553,6 +806,140 @@ fn populateTypeValueSlots(
         const tv_const = slot_table[w.typevalue_slot] orelse continue;
         const tv: *value_mod.TypeValue = @constCast(tv_const);
         try replaceWordBodyWithTypeValuePush(ctx, header, wi, tv);
+    }
+}
+
+/// Walk the marker description table and patch
+/// `onez_image_marker_slots[]` so compiled bodies that pushed
+/// freeze-time `.marker` literals reach a live runtime `*Marker` of
+/// matching identity. Each description resolves to the well-known marker
+/// singleton when its name matches a built-in; otherwise the loader
+/// allocates a fresh `*Marker` from the context arena.
+fn populateMarkerSlots(
+    ctx: *Context,
+    header: *const Header,
+    slots: ?MarkerSlotTable,
+) LoaderError!void {
+    if (header.marker_slot_count == 0) return;
+    const descs = header.marker_descriptions orelse return;
+    const slot_table = slots orelse return;
+    const arena = ctx.quotationAllocator();
+    var i: u32 = 0;
+    while (i < header.marker_slot_count) : (i += 1) {
+        const row = descs[i];
+        if (row.slot >= header.marker_slot_count) return LoaderError.BadSlotIndex;
+        const name = nameSlice(row.name, row.name_len);
+        const resolved: *value_mod.Marker = blk: {
+            if (markers_mod.lookupWellKnownMarker(name)) |well_known| break :blk well_known;
+            const fresh = arena.create(value_mod.Marker) catch return LoaderError.OutOfMemory;
+            fresh.* = .{ .name = name };
+            break :blk fresh;
+        };
+        slot_table[row.slot] = resolved;
+    }
+}
+
+/// Walk the parameter description table and patch
+/// `onez_image_parameter_slots[]`. Each row carries the parameter's name
+/// and the bytecode for its lazy default quotation; the loader
+/// deserializes the bytecode into a runtime `Quotation` and allocates a
+/// fresh `*Parameter` from the context arena.
+fn populateParameterSlots(
+    ctx: *Context,
+    header: *const Header,
+    slots: ?ParameterSlotTable,
+) LoaderError!void {
+    if (header.parameter_slot_count == 0) return;
+    const descs = header.parameter_descriptions orelse return;
+    const slot_table = slots orelse return;
+    const arena = ctx.quotationAllocator();
+    var i: u32 = 0;
+    while (i < header.parameter_slot_count) : (i += 1) {
+        const row = descs[i];
+        if (row.slot >= header.parameter_slot_count) return LoaderError.BadSlotIndex;
+        const name = nameSlice(row.name, row.name_len);
+        const instructions: []const value_mod.Instruction = if (row.default_quotation_bytecode) |p|
+            if (row.default_quotation_bytecode_len > 0)
+                instruction_bytecode.deserializeQuotationInstructions(
+                    p[0..row.default_quotation_bytecode_len],
+                    arena,
+                ) catch return LoaderError.OutOfMemory
+            else
+                &.{}
+        else
+            &.{};
+        const param = arena.create(value_mod.Parameter) catch return LoaderError.OutOfMemory;
+        param.* = .{
+            .name = name,
+            .default_quotation = .{ .instructions = instructions, .code_ptr = null },
+        };
+        slot_table[row.slot] = param;
+    }
+}
+
+/// Walk the tagged description table and patch
+/// `onez_image_tagged_slots[]`. For each row, recover the tag's
+/// `*const VirtualType` by reading the typevalue slot at
+/// `tag_typevalue_slot` and following the loader-populated
+/// `TypeValue.virtual_type` back-reference. Deserialize the inner
+/// Value via `instruction_bytecode.deserializeValueAtForImage`, passing
+/// the already-patched slot tables so nested `.tagged` / `.type_val` /
+/// etc. inner values resolve through their own slots. Allocate a
+/// runtime `*const Value` carrying `.tagged = .{ .tag = vt,
+/// .inner = inner_ptr }` and patch the slot.
+fn populateTaggedSlots(
+    ctx: *Context,
+    header: *const Header,
+    slots: ?TaggedSlotTable,
+) LoaderError!void {
+    if (header.tagged_slot_count == 0) return;
+    const descs = header.tagged_descriptions orelse return;
+    const slot_table = slots orelse return;
+    const arena = ctx.quotationAllocator();
+
+    const slot_tables: instruction_bytecode.SlotResolutionTables = .{
+        .typevalue_slots = ctx.image_typevalue_slots,
+        .typevalue_slot_count = ctx.image_typevalue_slot_count,
+        .struct_type_slots = ctx.image_struct_type_slots,
+        .struct_type_slot_count = ctx.image_struct_type_slot_count,
+        .marker_slots = ctx.image_marker_slots,
+        .marker_slot_count = ctx.image_marker_slot_count,
+        .parameter_slots = ctx.image_parameter_slots,
+        .parameter_slot_count = ctx.image_parameter_slot_count,
+        .tagged_slots = ctx.image_tagged_slots,
+        .tagged_slot_count = ctx.image_tagged_slot_count,
+    };
+
+    var i: u32 = 0;
+    while (i < header.tagged_slot_count) : (i += 1) {
+        const row = descs[i];
+        if (row.slot >= header.tagged_slot_count) return LoaderError.BadSlotIndex;
+        if (row.tag_typevalue_slot == 0) return LoaderError.BadSlotIndex;
+        if (row.tag_typevalue_slot >= header.typevalue_slot_count) return LoaderError.BadSlotIndex;
+        const tv_table = ctx.image_typevalue_slots orelse return LoaderError.BadSlotIndex;
+        const tv_const = tv_table[row.tag_typevalue_slot] orelse return LoaderError.BadSlotIndex;
+        const vt = tv_const.virtual_type orelse return LoaderError.BadSlotIndex;
+
+        const inner = arena.create(value_mod.Value) catch return LoaderError.OutOfMemory;
+        if (row.inner_bytecode) |p| {
+            if (row.inner_bytecode_len > 0) {
+                var offset: usize = 0;
+                inner.* = instruction_bytecode.deserializeValueAtForImage(
+                    p[0..row.inner_bytecode_len],
+                    &offset,
+                    arena,
+                    &slot_tables,
+                ) catch return LoaderError.OutOfMemory;
+            } else {
+                inner.* = .{ .unit = {} };
+            }
+        } else {
+            inner.* = .{ .unit = {} };
+        }
+
+        const tagged = arena.create(value_mod.Value) catch return LoaderError.OutOfMemory;
+        tagged.* = .{ .tagged = .{ .tag = vt, .inner = inner } };
+        slot_table[row.slot] = tagged;
     }
 }
 
@@ -779,6 +1166,25 @@ fn nameSlice(ptr: [*]const u8, len: u32) []const u8 {
     return ptr[0..len];
 }
 
+/// Scan the context's enum variant registries for a TypeValue with the
+/// given name. `lookupTypeValueByName` only walks the dictionary, but
+/// data-carrying enum variant TypeValues (e.g. `option:some`) are not
+/// dictionary-resolvable -- only their wrap / predicate words are.
+/// The variant's TypeValue is reachable through the enum's variant
+/// VirtualType list.
+fn findEnumVariantTypeValueByName(ctx: *Context, name: []const u8) ?*value_mod.TypeValue {
+    for (ctx.type_registry_frames.items) |*frame| {
+        var iter = frame.enum_registry.iterator();
+        while (iter.next()) |entry| {
+            for (entry.value_ptr.*) |variant_vt| {
+                const tv = variant_vt.type_val orelse continue;
+                if (std.mem.eql(u8, tv.name, name)) return tv;
+            }
+        }
+    }
+    return null;
+}
+
 /// Push a structured error onto `ctx.error_details` so `captureError`
 /// in capi.zig surfaces it on the user-visible last-error line.
 fn recordLoaderError(
@@ -826,6 +1232,9 @@ fn emptyHeader() Header {
         .stack_effect_count = 1,
         .typevalue_count = 0,
         .struct_type_count = 0,
+        .marker_slot_count = 0,
+        .parameter_slot_count = 0,
+        .tagged_slot_count = 0,
         .modules = null,
         .words = null,
         .markers = null,
@@ -833,6 +1242,9 @@ fn emptyHeader() Header {
         .typevalues = null,
         .typedescriptors = null,
         .struct_types = null,
+        .marker_descriptions = null,
+        .parameter_descriptions = null,
+        .tagged_descriptions = null,
     };
 }
 
@@ -905,7 +1317,7 @@ test "loadIntoContext: rejects unsupported format version" {
 
     try testing.expectError(
         LoaderError.UnsupportedFormat,
-        loadIntoContext(&ctx, &header, null, null),
+        loadIntoContext(&ctx, &header, .{}, null),
     );
 }
 
@@ -915,7 +1327,7 @@ test "loadIntoContext: empty header populates nothing" {
 
     const header = emptyHeader();
 
-    try loadIntoContext(&ctx, &header, null, null);
+    try loadIntoContext(&ctx, &header, .{}, null);
 
     var iter = ctx.module_cache_value.iterator();
     var seen: u32 = 0;
@@ -944,7 +1356,7 @@ test "loadIntoContext: structural-only image populates module cache" {
     header.modules = &modules;
     header.words = &words;
 
-    try loadIntoContext(&ctx, &header, null, null);
+    try loadIntoContext(&ctx, &header, .{}, null);
 
     const entry = ctx.module_cache_value.get(m_name) orelse {
         try testing.expect(false);
@@ -1020,7 +1432,7 @@ test "loadIntoContext: resource TypeValue rehydrates kind + universal bools + re
     header.typevalues = &typevalues;
     header.typedescriptors = &descriptors;
 
-    try loadIntoContext(&ctx, &header, &slot_storage, null);
+    try loadIntoContext(&ctx, &header, .{ .typevalues = &slot_storage }, null);
 
     const tv = slot_storage[1] orelse {
         try testing.expect(false);
@@ -1093,7 +1505,7 @@ test "loadIntoContext: struct TypeDescriptor with field-types resolves cross-ref
     header.typevalues = &typevalues;
     header.typedescriptors = &descriptors;
 
-    try loadIntoContext(&ctx, &header, &slot_storage, null);
+    try loadIntoContext(&ctx, &header, .{ .typevalues = &slot_storage }, null);
 
     const tv_a = slot_storage[1] orelse return error.TestUnexpectedResult;
     const tv_b = slot_storage[2] orelse return error.TestUnexpectedResult;
@@ -1151,7 +1563,7 @@ test "loadIntoContext: enum descriptor decodes variants and cross-references" {
     header.typevalues = &typevalues;
     header.typedescriptors = &descriptors;
 
-    try loadIntoContext(&ctx, &header, &slot_storage, null);
+    try loadIntoContext(&ctx, &header, .{ .typevalues = &slot_storage }, null);
 
     const color = slot_storage[1] orelse return error.TestUnexpectedResult;
     const red = slot_storage[2] orelse return error.TestUnexpectedResult;
@@ -1222,7 +1634,7 @@ test "loadIntoContext: virtual with anon_struct allocates StructType" {
     header.typedescriptors = &descriptors;
     header.struct_types = &struct_types;
 
-    try loadIntoContext(&ctx, &header, &slot_storage, null);
+    try loadIntoContext(&ctx, &header, .{ .typevalues = &slot_storage }, null);
 
     const outer = slot_storage[2] orelse return error.TestUnexpectedResult;
     const outer_kind = outer.descriptor.?.kind;
@@ -1266,7 +1678,7 @@ test "loadIntoContext: PIC relocation rewrites snapshot slot to runtime TypeValu
     header.typevalues = &typevalues;
     header.typedescriptors = &descriptors;
 
-    try loadIntoContext(&ctx, &header, &slot_storage, reloc_table);
+    try loadIntoContext(&ctx, &header, .{ .typevalues = &slot_storage }, reloc_table);
 
     const tv = slot_storage[1] orelse return error.TestUnexpectedResult;
     try testing.expectEqual(tv, snapshot_slot);
@@ -1289,7 +1701,7 @@ test "loadIntoContext: PIC relocation with out-of-range slot index errors" {
 
     try testing.expectError(
         LoaderError.BadSlotIndex,
-        loadIntoContext(&ctx, &header, &slot_storage, reloc_table),
+        loadIntoContext(&ctx, &header, .{ .typevalues = &slot_storage }, reloc_table),
     );
 }
 
@@ -1321,8 +1733,128 @@ test "loadIntoContext: rejects out-of-range typevalue slot" {
 
     try testing.expectError(
         LoaderError.BadSlotIndex,
-        loadIntoContext(&ctx, &header, &slot_storage, null),
+        loadIntoContext(&ctx, &header, .{ .typevalues = &slot_storage }, null),
     );
+}
+
+test "loadIntoContext: tagged slot rejects out-of-range tag_typevalue_slot" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    var desc = zeroDescriptor();
+    desc.kind = 0;
+    const descriptors = [_]TypeDescriptor{desc};
+    const tv_name = "color:red";
+    const typevalues = [_]TypeValueRow{
+        .{
+            .name = tv_name.ptr,
+            .name_len = tv_name.len,
+            .slot = 1,
+            .descriptor = &descriptors[0],
+            .member_type_slots = null,
+            .member_type_count = 0,
+        },
+    };
+
+    const tag_name = "color:red";
+    const tagged_descs = [_]TaggedDescription{
+        .{
+            .name = tag_name.ptr,
+            .name_len = tag_name.len,
+            .slot = 0,
+            .tag_typevalue_slot = 99,
+            .inner_bytecode = null,
+            .inner_bytecode_len = 0,
+        },
+    };
+
+    var tv_storage: [2]?*const value_mod.TypeValue = .{ null, null };
+    var tagged_storage: [1]?*const value_mod.Value = .{null};
+
+    var header = emptyHeader();
+    header.typevalue_slot_count = 2;
+    header.typevalue_count = typevalues.len;
+    header.typevalues = &typevalues;
+    header.typedescriptors = &descriptors;
+    header.tagged_slot_count = 1;
+    header.tagged_descriptions = &tagged_descs;
+
+    try testing.expectError(
+        LoaderError.BadSlotIndex,
+        loadIntoContext(
+            &ctx,
+            &header,
+            .{ .typevalues = &tv_storage, .tagged = &tagged_storage },
+            null,
+        ),
+    );
+}
+
+test "loadIntoContext: tagged slot reconstructs Value via VirtualType back-reference" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    var desc = zeroDescriptor();
+    desc.kind = 3; // virtual
+    desc.anon_struct_idx = anon_struct_absent;
+    const descriptors = [_]TypeDescriptor{desc};
+    const tv_name = "color:red";
+    const typevalues = [_]TypeValueRow{
+        .{
+            .name = tv_name.ptr,
+            .name_len = tv_name.len,
+            .slot = 1,
+            .descriptor = &descriptors[0],
+            .member_type_slots = null,
+            .member_type_count = 0,
+        },
+    };
+
+    // Inner Value bytecode: a 5-byte symbol "red". Use the canonical
+    // encoder so the schema stays in sync with the deserializer.
+    var inner_enc: std.ArrayListUnmanaged(u8) = .{};
+    defer inner_enc.deinit(testing.allocator);
+    try instruction_bytecode.serializeValueInto(
+        &inner_enc,
+        .{ .symbol = "red" },
+        testing.allocator,
+    );
+
+    const tag_name = "color:red";
+    const tagged_descs = [_]TaggedDescription{
+        .{
+            .name = tag_name.ptr,
+            .name_len = tag_name.len,
+            .slot = 0,
+            .tag_typevalue_slot = 1,
+            .inner_bytecode = inner_enc.items.ptr,
+            .inner_bytecode_len = @intCast(inner_enc.items.len),
+        },
+    };
+
+    var tv_storage: [2]?*const value_mod.TypeValue = .{ null, null };
+    var tagged_storage: [1]?*const value_mod.Value = .{null};
+
+    var header = emptyHeader();
+    header.typevalue_slot_count = 2;
+    header.typevalue_count = typevalues.len;
+    header.typevalues = &typevalues;
+    header.typedescriptors = &descriptors;
+    header.tagged_slot_count = 1;
+    header.tagged_descriptions = &tagged_descs;
+
+    try loadIntoContext(
+        &ctx,
+        &header,
+        .{ .typevalues = &tv_storage, .tagged = &tagged_storage },
+        null,
+    );
+
+    const tagged_ptr = tagged_storage[0] orelse return error.TestUnexpectedResult;
+    try testing.expect(tagged_ptr.* == .tagged);
+    try testing.expectEqualStrings("color:red", tagged_ptr.tagged.tag.name);
+    try testing.expect(tagged_ptr.tagged.inner.* == .symbol);
+    try testing.expectEqualStrings("red", tagged_ptr.tagged.inner.symbol);
 }
 
 test "loadIntoContext: bytecode body decodes into compound action" {
@@ -1352,7 +1884,7 @@ test "loadIntoContext: bytecode body decodes into compound action" {
     header.modules = &modules;
     header.words = &words;
 
-    try loadIntoContext(&ctx, &header, null, null);
+    try loadIntoContext(&ctx, &header, .{}, null);
 
     const entry = ctx.module_cache_value.get(m_name) orelse return error.TestExpectedModule;
     const module_ptr = entry.module;
@@ -1382,7 +1914,7 @@ test "loadIntoContext: null body bytecode preserves empty compound" {
     header.modules = &modules;
     header.words = &words;
 
-    try loadIntoContext(&ctx, &header, null, null);
+    try loadIntoContext(&ctx, &header, .{}, null);
 
     const entry = ctx.module_cache_value.get(m_name) orelse return error.TestExpectedModule;
     const mw = entry.module.words.get(w_name) orelse return error.TestExpectedWord;
@@ -1421,7 +1953,7 @@ test "loadIntoContext: nested quotation literal round-trips" {
     header.modules = &modules;
     header.words = &words;
 
-    try loadIntoContext(&ctx, &header, null, null);
+    try loadIntoContext(&ctx, &header, .{}, null);
 
     const entry = ctx.module_cache_value.get(m_name) orelse return error.TestExpectedModule;
     const mw = entry.module.words.get(w_name) orelse return error.TestExpectedWord;
@@ -1457,7 +1989,7 @@ test "loadIntoContext: truncated body bytecode surfaces OutOfMemory" {
 
     try testing.expectError(
         LoaderError.OutOfMemory,
-        loadIntoContext(&ctx, &header, null, null),
+        loadIntoContext(&ctx, &header, .{}, null),
     );
 }
 
@@ -1497,7 +2029,7 @@ test "loadIntoContext: diagnostic metadata fields round-trip into ModuleWord" {
     header.modules = &modules;
     header.words = &words;
 
-    try loadIntoContext(&ctx, &header, null, null);
+    try loadIntoContext(&ctx, &header, .{}, null);
 
     const entry = ctx.module_cache_value.get(m_name) orelse return error.TestExpectedModule;
     const mw = entry.module.words.get(w_name) orelse return error.TestExpectedWord;
@@ -1527,7 +2059,7 @@ test "loadIntoContext: absent diagnostic metadata leaves ModuleWord fields null"
     header.modules = &modules;
     header.words = &words;
 
-    try loadIntoContext(&ctx, &header, null, null);
+    try loadIntoContext(&ctx, &header, .{}, null);
 
     const entry = ctx.module_cache_value.get(m_name) orelse return error.TestExpectedModule;
     const mw = entry.module.words.get(w_name) orelse return error.TestExpectedWord;

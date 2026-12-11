@@ -551,27 +551,6 @@ fn isStructNativeOp(name: []const u8) bool {
         std.mem.eql(u8, name, "native.hash-to-struct");
 }
 
-/// Native helpers whose preceding fixnum literal is a process-local
-/// VirtualType pointer. In AOT, those pointers are baked from the build
-/// process and become invalid in the generated binary's runtime process, so
-/// callers must fall back to the interpreter.
-fn isRuntimeVirtualPtrNative(name: []const u8) bool {
-    return std.mem.eql(u8, name, "native.virtual-wrap") or
-        std.mem.eql(u8, name, "native.virtual-unwrap") or
-        std.mem.eql(u8, name, "native.virtual-type-predicate") or
-        std.mem.eql(u8, name, "native.virtual-struct-wrap") or
-        std.mem.eql(u8, name, "native.virtual-struct-unwrap") or
-        std.mem.eql(u8, name, "native.virtual-struct-to-hash") or
-        std.mem.eql(u8, name, "native.virtual-struct-hash-wrap") or
-        std.mem.eql(u8, name, "native.virtual-parameterized-wrap") or
-        std.mem.eql(u8, name, "native.typed-validate-and-promote") or
-        std.mem.eql(u8, name, "native.typed-validate-seq-elements") or
-        std.mem.eql(u8, name, "native.typed-nth-mut-dispatch") or
-        std.mem.eql(u8, name, "native.typed-at-set-mut-dispatch") or
-        std.mem.eql(u8, name, "native.typed-at-remove-mut-dispatch") or
-        std.mem.eql(u8, name, "native.typed-freeze-dispatch");
-}
-
 fn isBinaryOp(name: []const u8) bool {
     for (supported_binary_ops) |op| {
         if (std.mem.eql(u8, name, op)) return true;
@@ -1690,6 +1669,68 @@ fn mergeNonFallthroughExitKinds(a: ExitKind, b: ExitKind) ExitKind {
     return .loop_diverged;
 }
 
+/// Identity-keyed slot-index maps that codegen consults when emitting
+/// typed-literal pushes. Each map is populated by
+/// `aot_image_emit.collectImageSlots` before Pass 2 begins; codegen
+/// reads through pointers and never mutates the maps. Bundled into a
+/// single struct so the slot-table-literal feature does not balloon
+/// every codegen function signature with five extra parameters.
+pub const AotImageSlotMaps = struct {
+    typevalue_slot_index: *const std.AutoHashMapUnmanaged(*const value_mod.TypeValue, u32),
+    struct_type_slot_index: *const std.AutoHashMapUnmanaged(*const value_mod.StructType, u32),
+    marker_slot_index: *const std.AutoHashMapUnmanaged(*const value_mod.Marker, u32),
+    parameter_slot_index: *const std.AutoHashMapUnmanaged(*const value_mod.Parameter, u32),
+    tagged_slot_index: *const std.AutoHashMapUnmanaged(ibc.TaggedKey, u32),
+};
+
+/// Resolution result for a typed-literal slot lookup. Carries the
+/// slot index and the C helper name codegen should call. Returned by
+/// `slotIndexForTypedLiteral` when the value's pointer was interned
+/// during the collection pass; null when the pointer was missed (e.g.
+/// reachable only through a code path the seed walks didn't cover),
+/// in which case codegen falls through to the legacy name-lookup
+/// emission.
+const TypedLiteralSlot = struct {
+    slot: u32,
+    helper_name: [*:0]const u8,
+};
+
+/// Resolve a `push_literal` Value to a slot-table reference. Returns
+/// null when any of: slot-table emission is disabled, the slot maps are
+/// not populated (e.g. pure-AOT build without an interpreter context),
+/// the value variant is not a slot-tableable typed literal, or the
+/// pointer was not interned during the collection pass. All five
+/// type-carrier variants (`.type_val`, `.struct_type`, `.marker`,
+/// `.parameter`, `.tagged`) participate.
+fn resolveTypedLiteralSlot(state: *const CompileState, val: Value) ?TypedLiteralSlot {
+    if (!state.aot_mode) return null;
+    if (!state.aot_emit_slot_table_literals) return null;
+    const maps = state.aot_slot_maps orelse return null;
+    return switch (val) {
+        .type_val => |tv| if (maps.typevalue_slot_index.get(tv)) |slot|
+            .{ .slot = slot, .helper_name = "onez_push_typevalue_slot" }
+        else
+            null,
+        .struct_type => |st| if (maps.struct_type_slot_index.get(st)) |slot|
+            .{ .slot = slot, .helper_name = "onez_push_struct_type_slot" }
+        else
+            null,
+        .marker => |mk| if (maps.marker_slot_index.get(mk)) |slot|
+            .{ .slot = slot, .helper_name = "onez_push_marker_slot" }
+        else
+            null,
+        .parameter => |p| if (maps.parameter_slot_index.get(p)) |slot|
+            .{ .slot = slot, .helper_name = "onez_push_parameter_slot" }
+        else
+            null,
+        .tagged => |t| if (maps.tagged_slot_index.get(.{ .tag = t.tag, .inner_ptr = t.inner })) |slot|
+            .{ .slot = slot, .helper_name = "onez_push_tagged_slot" }
+        else
+            null,
+        else => null,
+    };
+}
+
 /// Shared compilation state threaded through instruction compilation.
 const CompileState = struct {
     /// Allocator for temporary heap allocations during compilation (branch
@@ -1803,6 +1844,19 @@ const CompileState = struct {
     /// Accumulator for string/symbol literals encountered during AOT compilation.
     /// Each entry gets emitted as a `static const char[]` in the C preamble.
     aot_string_literals: ?*std.ArrayListUnmanaged(AotStringLiteral) = null,
+    /// Identity-keyed slot-index maps for the typed-literal pushes
+    /// (TypeValue, StructType, Marker, Parameter). Populated by the
+    /// runtime-image collection walk before Pass 2 begins. Null when
+    /// the build does not emit an image, or when the migration flag
+    /// is off; codegen falls back to runtime name lookup in that
+    /// case.
+    aot_slot_maps: ?*const AotImageSlotMaps = null,
+    /// Migration toggle for slot-table-indexed typed literals. When
+    /// true and `aot_slot_maps` is non-null, codegen emits
+    /// `onez_push_*_slot(ctx, N)` callbacks for typed literals instead
+    /// of the runtime name-lookup callbacks. Defaults to false during
+    /// the migration so the new path can be enabled incrementally.
+    aot_emit_slot_table_literals: bool = false,
     /// Accumulator for quotation literals encountered during AOT compilation.
     /// Each entry gets emitted as a `static const unsigned char[]` in the C preamble.
     aot_quotation_literals: ?*std.ArrayListUnmanaged(AotQuotationLiteral) = null,
@@ -3281,7 +3335,7 @@ fn compilePredBodyLoop(
 }
 
 /// Try to emit inline IR for virtual type unwrapping.
-/// Recognizes the pattern: push_literal(fixnum=vtypePtr) + call_word("native.virtual-unwrap").
+/// Recognizes the pattern: push_literal(type_val=tv) + call_word("native.virtual-unwrap").
 /// Returns true if inlined; false to fall back to runtime callback.
 fn tryEmitInlineVirtualUnwrap(
     state: *CompileState,
@@ -3292,10 +3346,13 @@ fn tryEmitInlineVirtualUnwrap(
 ) bool {
     if (sp.* < 2) return false;
 
-    // virtual type pointer must be a constant fixnum from the preceding instruction
-    const vtype_fixnum: i64 = if (idx > 0) blk: {
+    // virtual type must be a constant .type_val from the preceding instruction
+    const vt: *const VirtualType = if (idx > 0) blk: {
         break :blk switch (instructions[idx - 1].op) {
-            .push_literal => |v| if (v == .fixnum) v.fixnum else return false,
+            .push_literal => |v| switch (v) {
+                .type_val => |tv| tv.virtual_type orelse return false,
+                else => return false,
+            },
             else => return false,
         };
     } else return false;
@@ -3319,7 +3376,7 @@ fn tryEmitInlineVirtualUnwrap(
 
     const tag_ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), elem_addr, c.ir_const_addr(ctx, ValueLayout.tagged_tag_ptr_offset));
     const actual_vtype = c._ir_LOAD(ctx, c.IR_ADDR, tag_ptr_addr);
-    const expected_vtype = c.ir_const_addr(ctx, @as(usize, @intCast(vtype_fixnum)));
+    const expected_vtype = c.ir_const_addr(ctx, @intFromPtr(vt));
     const vtype_mismatch = c.ir_fold2(ctx, c.IR_OPT(c.IR_NE, c.IR_BOOL), actual_vtype, expected_vtype);
     const if_mismatch = c._ir_IF(ctx, vtype_mismatch);
     c._ir_IF_TRUE_cold(ctx, if_mismatch);
@@ -3340,7 +3397,7 @@ fn tryEmitInlineVirtualUnwrap(
 }
 
 /// Try to emit inline IR for parameterized type element validation.
-/// Recognizes the pattern: push_literal(fixnum=vtypePtr) + call_word("native.typed-validate-and-promote").
+/// Recognizes the pattern: push_literal(type_val=tv) + call_word("native.typed-validate-and-promote").
 /// Returns true if inlined; false to fall back to runtime callback.
 fn tryEmitInlineTypedValidateAndPromote(
     state: *CompileState,
@@ -3351,15 +3408,16 @@ fn tryEmitInlineTypedValidateAndPromote(
 ) bool {
     if (sp.* < 2) return false;
 
-    // virtual type pointer must be a constant fixnum from the preceding instruction
-    const vtype_fixnum: i64 = if (idx > 0) blk: {
+    // virtual type must be a constant .type_val from the preceding instruction
+    const vt: *const VirtualType = if (idx > 0) blk: {
         break :blk switch (instructions[idx - 1].op) {
-            .push_literal => |v| if (v == .fixnum) v.fixnum else return false,
+            .push_literal => |v| switch (v) {
+                .type_val => |tv| tv.virtual_type orelse return false,
+                else => return false,
+            },
             else => return false,
         };
     } else return false;
-
-    const vt: *const VirtualType = @ptrFromInt(@as(usize, @intCast(vtype_fixnum)));
 
     // no type_params means validation is a no-op
     const params = vt.type_params orelse {
@@ -3799,62 +3857,19 @@ fn compileInstructions(
                     _ = c._ir_LOAD(ctx, c.IR_ADDR, state.sp_ptr);
                     stack[sp.*] = .{ .raw_at_slot = sp.* };
                     sp.* += 1;
-                } else if (state.aot_mode and (val == .type_val or val == .tagged or val == .parameter or val == .marker)) {
-                    // Non-simple literals from named words (type values, enum
-                    // variants, parameter definitions, markers). Emit a callback
-                    // that looks up the word at runtime and pushes its literal value.
-                    const lit_name = switch (val) {
-                        .type_val => |tv| tv.name,
-                        .tagged => |t| t.tag.name,
-                        .parameter => |p| p.name,
-                        .marker => |mk| mk.name,
-                        else => unreachable,
-                    };
-
-                    const proto_3arg = c.ir_proto_3(ctx, 0, c.IR_I32, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR);
-                    const push_fn = c.ir_const_func(ctx, c.ir_str(ctx, "onez_push_word_literal"), proto_3arg);
-
-                    // Store sp before callback.
-                    const sp_const = c.ir_const_addr(ctx, sp.*);
-                    const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, sp_const);
-                    c._ir_STORE(ctx, state.sp_ptr, new_sp);
-
-                    const ctx_val = if (state.preloaded_ctx_val != c.IR_UNUSED)
-                        state.preloaded_ctx_val
-                    else blk: {
-                        JitContextLayout.ensureInit();
-                        const ctx_off = c.ir_const_addr(ctx, JitContextLayout.ctx_offset);
-                        const ctx_addr2 = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
-                        break :blk c._ir_LOAD(ctx, c.IR_ADDR, ctx_addr2);
-                    };
-
-                    const lit_id = if (state.aot_string_literals) |lits| lits.items.len else 0;
-                    var sym_buf: [32]u8 = undefined;
-                    const sym_name = std.fmt.bufPrint(&sym_buf, "onez_lit_{d}", .{lit_id}) catch unreachable;
-                    const sym_ref = c.ir_const_func(ctx, c.ir_strl(ctx, &sym_buf, sym_name.len), 0);
-                    const name_len_const = c.ir_const_addr(ctx, lit_name.len);
-
-                    const call_result = c._ir_CALL_3(ctx, c.IR_I32, push_fn, ctx_val, sym_ref, name_len_const);
-                    emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
-
-                    if (state.aot_string_literals) |lits| {
-                        lits.append(std.heap.page_allocator, .{
-                            .data = lit_name,
-                            .is_symbol = false,
-                        }) catch {};
-                    }
-
-                    // Re-read sp after callback (it pushed one value).
-                    _ = c._ir_LOAD(ctx, c.IR_ADDR, state.sp_ptr);
-                    stack[sp.*] = .{ .raw_at_slot = sp.* };
-                    sp.* += 1;
-                } else if (state.aot_mode and val == .struct_type) {
-                    // struct_type literals: look up the constructor word at
-                    // runtime to recover the runtime struct_type pointer.
-                    const struct_name = val.struct_type.name;
-
-                    const proto_3arg = c.ir_proto_3(ctx, 0, c.IR_I32, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR);
-                    const push_fn = c.ir_const_func(ctx, c.ir_str(ctx, "onez_push_struct_type"), proto_3arg);
+                } else if (resolveTypedLiteralSlot(state, val)) |slot_info| {
+                    // Slot-indexed typed-literal push. The runtime image's
+                    // loader patches the slot table with the live runtime
+                    // pointer; the helper resolves the slot through
+                    // `Context.image_*_slots` and pushes the corresponding
+                    // Value variant. All AOT artifact classes route every
+                    // type-carrier literal (`.type_val`, `.struct_type`,
+                    // `.marker`, `.parameter`, `.tagged`) through here;
+                    // type-carrier literals that the freeze-time collection
+                    // failed to intern fall through to the catch-all
+                    // `non_serializable_literal` NotCompilable below.
+                    const proto_2arg = c.ir_proto_2(ctx, 0, c.IR_I32, c.IR_ADDR, c.IR_ADDR);
+                    const push_fn = c.ir_const_func(ctx, c.ir_str(ctx, slot_info.helper_name), proto_2arg);
 
                     // Store sp before callback.
                     const sp_const = c.ir_const_addr(ctx, sp.*);
@@ -3870,21 +3885,9 @@ fn compileInstructions(
                         break :blk c._ir_LOAD(ctx, c.IR_ADDR, ctx_addr2);
                     };
 
-                    const lit_id = if (state.aot_string_literals) |lits| lits.items.len else 0;
-                    var sym_buf: [32]u8 = undefined;
-                    const sym_name = std.fmt.bufPrint(&sym_buf, "onez_lit_{d}", .{lit_id}) catch unreachable;
-                    const sym_ref = c.ir_const_func(ctx, c.ir_strl(ctx, &sym_buf, sym_name.len), 0);
-                    const name_len_const = c.ir_const_addr(ctx, struct_name.len);
-
-                    const call_result = c._ir_CALL_3(ctx, c.IR_I32, push_fn, ctx_val, sym_ref, name_len_const);
+                    const slot_const = c.ir_const_addr(ctx, slot_info.slot);
+                    const call_result = c._ir_CALL_2(ctx, c.IR_I32, push_fn, ctx_val, slot_const);
                     emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
-
-                    if (state.aot_string_literals) |lits| {
-                        lits.append(std.heap.page_allocator, .{
-                            .data = struct_name,
-                            .is_symbol = false,
-                        }) catch {};
-                    }
 
                     // Re-read sp after callback (it pushed one value).
                     _ = c._ir_LOAD(ctx, c.IR_ADDR, state.sp_ptr);
@@ -4934,11 +4937,11 @@ fn compileInstructions(
                     sp.* = ic;
                     resetStackToPhysical(stack, sp.*);
                 } else if (std.mem.eql(u8, name, "native.virtual-unwrap")) {
-                    if (state.aot_mode) {
-                        state.not_compilable_reason = .non_serializable_literal;
-                        return IrCodegenError.NotCompilable;
-                    }
-                    if (!tryEmitInlineVirtualUnwrap(state, instructions, idx, stack, sp)) {
+                    // The inline emitter bakes a process-local VirtualType pointer
+                    // constant, so it is JIT-only. In AOT mode the preceding
+                    // .type_val literal is routed through the runtime-image slot
+                    // table and the native callback handles the rest.
+                    if (state.aot_mode or !tryEmitInlineVirtualUnwrap(state, instructions, idx, stack, sp)) {
                         try emitResolvedNativeCallback(state, name, stack, sp, instr.line);
                     }
                 } else if (std.mem.eql(u8, name, "native.struct-field-get")) {
@@ -4950,11 +4953,9 @@ fn compileInstructions(
                         try emitResolvedNativeCallback(state, name, stack, sp, instr.line);
                     }
                 } else if (std.mem.eql(u8, name, "native.typed-validate-and-promote")) {
-                    if (state.aot_mode) {
-                        state.not_compilable_reason = .non_serializable_literal;
-                        return IrCodegenError.NotCompilable;
-                    }
-                    if (!tryEmitInlineTypedValidateAndPromote(state, instructions, idx, stack, sp)) {
+                    // JIT-only inline emitter; AOT uses the native callback because
+                    // the preceding .type_val literal goes through the slot table.
+                    if (state.aot_mode or !tryEmitInlineTypedValidateAndPromote(state, instructions, idx, stack, sp)) {
                         try emitResolvedNativeCallback(state, name, stack, sp, instr.line);
                     }
                 } else if (std.mem.eql(u8, name, "native.make-struct-instance") or
@@ -4968,9 +4969,6 @@ fn compileInstructions(
                     std.mem.eql(u8, name, "native.hash-to-struct"))
                 {
                     try emitResolvedNativeCallback(state, name, stack, sp, instr.line);
-                } else if (state.aot_mode and isRuntimeVirtualPtrNative(name)) {
-                    state.not_compilable_reason = .non_serializable_literal;
-                    return IrCodegenError.NotCompilable;
                 } else {
                     // Unrecognized word: try dispatch table call if a resolver is available
                     const res = state.resolver orelse {
@@ -5957,8 +5955,10 @@ pub fn emitWordCAot(
     pic_stats_out: ?*PicStats,
     aot_fallback_emit_count_out: ?*u32,
     aot_fallback_report_out: ?*AotFallbackReportBuilder,
+    slot_maps: ?*const AotImageSlotMaps,
+    emit_slot_table_literals: bool,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
-    return emitWordCAotWithCName(instructions, input_count, output_count, name, null, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, reason_out, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out);
+    return emitWordCAotWithCName(instructions, input_count, output_count, name, null, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, reason_out, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out, slot_maps, emit_slot_table_literals);
 }
 
 /// Like emitWordCAot but with a pre-mangled C function name override.
@@ -5985,15 +5985,17 @@ fn emitWordCAotWithCName(
     pic_stats_out: ?*PicStats,
     aot_fallback_emit_count_out: ?*u32,
     aot_fallback_report_out: ?*AotFallbackReportBuilder,
+    slot_maps: ?*const AotImageSlotMaps,
+    emit_slot_table_literals: bool,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
     var reason: ?NotCompilableReason = null;
-    const discovered = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, null, &reason, quotation_id_map, pic_table, interp_ctx, null, null, null) catch |err| {
+    const discovered = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, null, &reason, quotation_id_map, pic_table, interp_ctx, null, null, null, slot_maps, emit_slot_table_literals) catch |err| {
         if (reason_out) |ro| ro.* = reason;
         return err;
     };
     if (discovered.body) |b| allocator.free(b);
     reason = null;
-    const result = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, discovered.peak_stack_depth, &reason, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out) catch |err| {
+    const result = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, discovered.peak_stack_depth, &reason, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out, slot_maps, emit_slot_table_literals) catch |err| {
         if (reason_out) |ro| ro.* = reason;
         return err;
     };
@@ -6027,6 +6029,8 @@ fn emitWordCAotPass(
     pic_stats_out: ?*PicStats,
     aot_fallback_emit_count_out: ?*u32,
     aot_fallback_report_out: ?*AotFallbackReportBuilder,
+    slot_maps: ?*const AotImageSlotMaps,
+    emit_slot_table_literals: bool,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)!EmitWordCAotPassResult {
     ValueLayout.ensureInit();
 
@@ -6279,6 +6283,8 @@ fn emitWordCAotPass(
         .aot_quotation_literals = quotation_literals,
         .aot_array_literals = array_literals,
         .aot_quotation_id_map = quotation_id_map,
+        .aot_slot_maps = slot_maps,
+        .aot_emit_slot_table_literals = emit_slot_table_literals,
         .peak_sp = @intCast(input_count),
         .stack_effect = stack_effect,
         .quotation_slots = buildQuotationSlotMap(stack_effect) orelse {
@@ -6454,6 +6460,15 @@ pub const AotMetadata = struct {
     runtime_image_format_version: u32 = 0,
     runtime_image_blob_present: bool = false,
     runtime_image_word_count: u32 = 0,
+    /// Count of distinct StructType, Marker, and Parameter slot-table
+    /// entries actually emitted. Each table is only present in the
+    /// generated C when its count is non-zero; the generated main
+    /// references the table only when the count is non-zero (and
+    /// passes NULL otherwise).
+    runtime_image_struct_type_slot_count: u32 = 0,
+    runtime_image_marker_slot_count: u32 = 0,
+    runtime_image_parameter_slot_count: u32 = 0,
+    runtime_image_tagged_slot_count: u32 = 0,
     /// Optional toolchain provenance. An empty slice means the field
     /// was unavailable at build time and must not appear in the
     /// embedded metadata or in `1z inspect` output.
@@ -6528,7 +6543,7 @@ pub fn emitProgramC(
         \\extern void onez_deinit(void *rt);
         \\extern int onez_set_static_libs(void *rt, const char **names, unsigned int count);
         \\extern int32_t onez_set_interpreter_fallback(void *rt, _Bool allowed);
-        \\extern int onez_load_runtime_image(void *rt, const void *header, void *slot_table);
+        \\extern int onez_load_runtime_image(void *rt, const void *header, void *typevalue_slots, void *struct_type_slots, void *marker_slots, void *parameter_slots, void *tagged_slots);
         \\
         \\
     );
@@ -6570,6 +6585,66 @@ pub fn emitProgramC(
         .dispatch_table_ptr = undefined,
     };
 
+    // Build the runtime-image manifest and run the slot-table
+    // collection walk before Pass 1 starts, so both discovery and
+    // Pass 2 codegen can consult the slot indices for typed-literal
+    // pushes. The same collection is later consumed by
+    // `emitImageCFromCollection` when the build decides to emit a
+    // runtime or metadata-only image, so the slot indices baked into
+    // compiled bodies match the indices the image emitter writes to
+    // the slot tables.
+    //
+    // The collection is allocated only when an interpreter context
+    // is available; pure-AOT builds without a frozen interpreter
+    // skip both the collection and the image entirely.
+    var image_manifest: ?aot_image_mod.ImageManifest = null;
+    defer if (image_manifest) |*m| m.deinit(allocator);
+    var image_word_lookup: std.StringHashMapUnmanaged(u32) = .{};
+    defer image_word_lookup.deinit(allocator);
+    var image_collection: ?aot_image_emit_mod.ImageCollection = null;
+    defer if (image_collection) |*coll| coll.deinit();
+    var image_slot_maps: ?AotImageSlotMaps = null;
+    if (interp_ctx) |ctx| {
+        image_manifest = try aot_image_mod.buildImageManifest(@constCast(ctx), allocator);
+        for (words) |w| {
+            try image_word_lookup.put(allocator, w.name, w.word_id);
+        }
+        // Post-freeze word bodies are the canonical source for any
+        // type-carrier literal that lives in a user top-level word.
+        // The interpreter Context's local frame has been popped by
+        // this point, so internTopLevelFrameLiterals can no longer
+        // see those definitions; collecting from AotWordDesc keeps
+        // the slot maps in sync with what codegen will compile.
+        var extra_bodies: std.ArrayListUnmanaged([]const value_mod.Instruction) = .{};
+        defer extra_bodies.deinit(allocator);
+        for (words) |w| {
+            if (w.is_native) continue;
+            try extra_bodies.append(allocator, w.instructions);
+        }
+        image_collection = try aot_image_emit_mod.collectImageSlots(
+            allocator,
+            ctx,
+            image_manifest.?,
+            .{ .metadata_only = false },
+            extra_bodies.items,
+        );
+        image_slot_maps = .{
+            .typevalue_slot_index = &image_collection.?.effect_table.type_slot_index,
+            .struct_type_slot_index = &image_collection.?.struct_index,
+            .marker_slot_index = &image_collection.?.effect_table.marker_slot_index,
+            .parameter_slot_index = &image_collection.?.effect_table.parameter_slot_index,
+            .tagged_slot_index = &image_collection.?.effect_table.tagged_slot_index,
+        };
+    }
+    const slot_maps_ptr: ?*const AotImageSlotMaps = if (image_slot_maps) |*m| m else null;
+    // Slot tables are emitted whenever an interpreter context is
+    // available. Image emission below produces at least a
+    // metadata-only image in that case, so the loader can patch the
+    // slot tables with runtime pointers. This keeps every AOT
+    // artifact class on the slot-table path, removing the legacy
+    // name-lookup fallback for type-carrier literals.
+    const emit_slot_table_literals = slot_maps_ptr != null;
+
     // 4. Two-pass compilation: first determine which words compile,
     // then re-compile with only the compilable set so that cross-word calls
     // to uncompiled compound callees use `jitInterpretedCall` (permissive
@@ -6604,6 +6679,8 @@ pub fn emitProgramC(
             null,
             null,
             null,
+            slot_maps_ptr,
+            emit_slot_table_literals,
         ) catch |err| {
             if (reason) |r| {
                 try failure_reasons.put(allocator, w.name, r);
@@ -6642,6 +6719,8 @@ pub fn emitProgramC(
             null,
             null,
             null,
+            slot_maps_ptr,
+            emit_slot_table_literals,
         ) catch continue;
         allocator.free(trial);
         try compilable_quotation_ids.put(allocator, q.quotation_id, {});
@@ -6704,6 +6783,8 @@ pub fn emitProgramC(
             &pic_stats,
             &aot_fallback_emit_count,
             &aot_fallback_builder,
+            slot_maps_ptr,
+            emit_slot_table_literals,
         ) catch |err| switch (err) {
             error.NotCompilable => continue,
             else => return err,
@@ -6744,6 +6825,8 @@ pub fn emitProgramC(
             null,
             &aot_fallback_emit_count,
             &aot_fallback_builder,
+            slot_maps_ptr,
+            emit_slot_table_literals,
         ) catch |err| switch (err) {
             error.NotCompilable => continue,
             else => return err,
@@ -6986,12 +7069,25 @@ pub fn emitProgramC(
     try out.appendSlice(allocator, "static int32_t onez_push_string(uintptr_t ctx, const char *str, uintptr_t len) { return jitPushString(ctx, (uintptr_t)str, len); }\n");
     try out.appendSlice(allocator, "static int32_t onez_push_symbol(uintptr_t ctx, const char *str, uintptr_t len) { return jitPushSymbol(ctx, (uintptr_t)str, len); }\n");
     try out.appendSlice(allocator, "static int32_t onez_push_quotation(uintptr_t ctx, const unsigned char *data, uintptr_t len, uintptr_t dest, uintptr_t quotation_id) { return jitPushQuotation(ctx, (uintptr_t)data, len, dest, quotation_id); }\n");
-    try out.appendSlice(allocator, "extern int32_t jitPushWordLiteral(uintptr_t ctx, uintptr_t name_ptr, uintptr_t name_len);\n");
-    try out.appendSlice(allocator, "static int32_t onez_push_word_literal(uintptr_t ctx, const char *name, uintptr_t len) { return jitPushWordLiteral(ctx, (uintptr_t)name, len); }\n");
-    try out.appendSlice(allocator, "extern int32_t jitPushStructType(uintptr_t ctx, uintptr_t name_ptr, uintptr_t name_len);\n");
-    try out.appendSlice(allocator, "static int32_t onez_push_struct_type(uintptr_t ctx, const char *name, uintptr_t len) { return jitPushStructType(ctx, (uintptr_t)name, len); }\n");
     try out.appendSlice(allocator, "extern int32_t jitPushArray(uintptr_t ctx, uintptr_t data_ptr, uintptr_t data_len);\n");
     try out.appendSlice(allocator, "static int32_t onez_push_array(uintptr_t ctx, const unsigned char *data, uintptr_t len) { return jitPushArray(ctx, (uintptr_t)data, len); }\n");
+    // Slot-table-indexed typed-literal helpers. The runtime caches
+    // each slot table's pointer on Context during image loading; the
+    // jit functions index through it to recover the runtime pointer
+    // and push the corresponding Value. Used for `.type_val`,
+    // `.struct_type`, `.marker`, `.parameter`, and `.tagged` literals;
+    // any miss surfaces as `non_serializable_literal` at codegen time
+    // rather than a runtime name lookup.
+    try out.appendSlice(allocator, "extern int32_t jitPushTypeValueSlot(uintptr_t ctx, uintptr_t slot);\n");
+    try out.appendSlice(allocator, "static inline int32_t onez_push_typevalue_slot(uintptr_t ctx, uintptr_t slot) { return jitPushTypeValueSlot(ctx, slot); }\n");
+    try out.appendSlice(allocator, "extern int32_t jitPushStructTypeSlot(uintptr_t ctx, uintptr_t slot);\n");
+    try out.appendSlice(allocator, "static inline int32_t onez_push_struct_type_slot(uintptr_t ctx, uintptr_t slot) { return jitPushStructTypeSlot(ctx, slot); }\n");
+    try out.appendSlice(allocator, "extern int32_t jitPushMarkerSlot(uintptr_t ctx, uintptr_t slot);\n");
+    try out.appendSlice(allocator, "static inline int32_t onez_push_marker_slot(uintptr_t ctx, uintptr_t slot) { return jitPushMarkerSlot(ctx, slot); }\n");
+    try out.appendSlice(allocator, "extern int32_t jitPushParameterSlot(uintptr_t ctx, uintptr_t slot);\n");
+    try out.appendSlice(allocator, "static inline int32_t onez_push_parameter_slot(uintptr_t ctx, uintptr_t slot) { return jitPushParameterSlot(ctx, slot); }\n");
+    try out.appendSlice(allocator, "extern int32_t jitPushTaggedSlot(uintptr_t ctx, uintptr_t slot);\n");
+    try out.appendSlice(allocator, "static inline int32_t onez_push_tagged_slot(uintptr_t ctx, uintptr_t slot) { return jitPushTaggedSlot(ctx, slot); }\n");
     try out.appendSlice(allocator, "\n");
 
     // 4a. Forward declarations (only for successfully compiled words)
@@ -7112,56 +7208,60 @@ pub fn emitProgramC(
         .auto => !interpreter_callbacks_emitted,
     };
 
-    // Image emission. Three paths produce distinct image shapes:
+    // Image emission. Two paths produce distinct image shapes:
     //
     // 1. `--emit-runtime-image` -> full runtime image with executable
     //    body bytecode and blob entries. Produces a runtime-image-aot
     //    or interpreter binary, depending on linkage.
-    // 2. interpreter-free without `--emit-runtime-image` -> metadata-only
-    //    image. The dictionary is rehydrated for read-only
-    //    introspection (`>word-info`, `all-words`, stack traces) but
-    //    bodies stay empty so the contract "frozen metadata, no body
-    //    evaluation" is preserved.
-    // 3. interpreter-linked binary without `--emit-runtime-image` -> no
-    //    image; the prelude reload at `onez_init()` populates the
-    //    dictionary the usual way.
+    // 2. Any other AOT build -> metadata-only image. The dictionary is
+    //    rehydrated for read-only introspection (`>word-info`,
+    //    `all-words`, stack traces); bodies stay empty. Slot tables for
+    //    type-carrier literals are emitted in both shapes so compiled
+    //    code never falls back to runtime name lookup for type
+    //    identity. Interpreter-linked builds reuse the prelude-allocated
+    //    TypeValues by name during loader patching, preserving identity
+    //    with the dispatch table the prelude reload populates.
     if (interp_ctx) |ctx| {
-        const want_metadata_only = interpreter_free and !emit_runtime_image;
-        if (emit_runtime_image or want_metadata_only) {
-            var manifest = try aot_image_mod.buildImageManifest(@constCast(ctx), allocator);
-            defer manifest.deinit(allocator);
+        const want_metadata_only = !emit_runtime_image;
+        const manifest = image_manifest orelse return IrCodegenError.CompilationFailed;
+        const collection = if (image_collection) |*coll| coll else return IrCodegenError.CompilationFailed;
 
-            var image_word_lookup: std.StringHashMapUnmanaged(u32) = .{};
-            defer image_word_lookup.deinit(allocator);
-            for (words) |w| {
-                try image_word_lookup.put(allocator, w.name, w.word_id);
-            }
+        const stats = aot_image_emit_mod.emitImageCFromCollection(
+            &out,
+            allocator,
+            ctx,
+            manifest,
+            &image_word_lookup,
+            collection,
+            .{ .metadata_only = want_metadata_only },
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // The freeze classifier already concluded each
+            // structural body is shaped for static-C-data, so a
+            // NotEncodable here points at a classifier/encoder
+            // mismatch -- surface as NotCompilable so the caller
+            // falls back to the existing codegen-failure pipeline.
+            error.NotEncodable => return IrCodegenError.NotCompilable,
+        };
+        diagnostics.image_stats = stats;
 
-            const stats = aot_image_emit_mod.emitImageC(&out, allocator, ctx, manifest, &image_word_lookup, .{ .metadata_only = want_metadata_only }) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                // The freeze classifier already concluded each
-                // structural body is shaped for static-C-data, so a
-                // NotEncodable here points at a classifier/encoder
-                // mismatch -- surface as NotCompilable so the caller
-                // falls back to the existing codegen-failure pipeline.
-                error.NotEncodable => return IrCodegenError.NotCompilable,
-            };
-            diagnostics.image_stats = stats;
-
-            // Surface the freshly-emitted image through the embedded
-            // metadata record. `format_version` is the source of truth
-            // shared with `aot_image_emit.zig` and the loader, so the
-            // inspector reports the same number the binary actually
-            // carries in `onez_image_header.format_version`.
-            if (want_metadata_only) {
-                meta.metadata_image_present = true;
-            } else {
-                meta.runtime_image_present = true;
-            }
-            meta.runtime_image_format_version = aot_image_emit_mod.format_version;
-            meta.runtime_image_blob_present = stats.blob_present;
-            meta.runtime_image_word_count = stats.word_count;
+        // Surface the freshly-emitted image through the embedded
+        // metadata record. `format_version` is the source of truth
+        // shared with `aot_image_emit.zig` and the loader, so the
+        // inspector reports the same number the binary actually
+        // carries in `onez_image_header.format_version`.
+        if (want_metadata_only) {
+            meta.metadata_image_present = true;
+        } else {
+            meta.runtime_image_present = true;
         }
+        meta.runtime_image_format_version = aot_image_emit_mod.format_version;
+        meta.runtime_image_blob_present = stats.blob_present;
+        meta.runtime_image_word_count = stats.word_count;
+        meta.runtime_image_struct_type_slot_count = stats.struct_type_slot_count;
+        meta.runtime_image_marker_slot_count = stats.marker_slot_count;
+        meta.runtime_image_parameter_slot_count = stats.parameter_slot_count;
+        meta.runtime_image_tagged_slot_count = stats.tagged_slot_count;
     }
 
     // Static cross-check: independently scan the assembled C source for
@@ -7283,7 +7383,52 @@ pub fn emitProgramC(
         try out.appendSlice(allocator,
             \\    extern const onez_image_header_t onez_image_v1;
             \\    extern const struct onez_typevalue *onez_image_typevalue_slots[];
-            \\    if (onez_load_runtime_image(rt, &onez_image_v1, onez_image_typevalue_slots) != 0) {
+            \\
+        );
+        if (meta.runtime_image_struct_type_slot_count > 0) {
+            try out.appendSlice(allocator,
+                \\    extern struct onez_struct_type *onez_image_struct_type_slots[];
+                \\
+            );
+        }
+        if (meta.runtime_image_marker_slot_count > 0) {
+            try out.appendSlice(allocator,
+                \\    extern struct onez_marker *onez_image_marker_slots[];
+                \\
+            );
+        }
+        if (meta.runtime_image_parameter_slot_count > 0) {
+            try out.appendSlice(allocator,
+                \\    extern struct onez_parameter *onez_image_parameter_slots[];
+                \\
+            );
+        }
+        if (meta.runtime_image_tagged_slot_count > 0) {
+            try out.appendSlice(allocator,
+                \\    extern const struct onez_value *onez_image_tagged_slots[];
+                \\
+            );
+        }
+
+        try out.appendSlice(allocator, "    if (onez_load_runtime_image(rt, &onez_image_v1, onez_image_typevalue_slots, ");
+        try out.appendSlice(allocator, if (meta.runtime_image_struct_type_slot_count > 0)
+            "onez_image_struct_type_slots, "
+        else
+            "NULL, ");
+        try out.appendSlice(allocator, if (meta.runtime_image_marker_slot_count > 0)
+            "onez_image_marker_slots, "
+        else
+            "NULL, ");
+        try out.appendSlice(allocator, if (meta.runtime_image_parameter_slot_count > 0)
+            "onez_image_parameter_slots, "
+        else
+            "NULL, ");
+        try out.appendSlice(allocator, if (meta.runtime_image_tagged_slot_count > 0)
+            "onez_image_tagged_slots"
+        else
+            "NULL");
+        try out.appendSlice(allocator,
+            \\) != 0) {
             \\        onez_print_error(rt);
             \\        onez_deinit(rt);
             \\        return 1;
@@ -8361,193 +8506,142 @@ export fn jitPushSymbol(ctx_raw: usize, str_ptr: usize, str_len: usize) callconv
     return 0;
 }
 
-/// Record a structured `word-not-found` failure so `onez_print_error` can
-/// surface the missing name. Used by AOT push-literal callbacks where the
-/// runtime lookup helper returned null. The name is duplicated into the
-/// arena allocator so its lifetime tracks the context, matching the
-/// convention used by other error_details producers.
-fn recordWordNotFound(ctx: *Context, name: []const u8) void {
-    const msg = ctx.arena.allocator().dupe(u8, name) catch return;
+/// Helper: report a typed-literal slot miss (out-of-range or NULL slot)
+/// onto the Context's error_details so the runtime emits a structured
+/// failure for compiled code that consulted a slot table without a live
+/// entry. Used by the four slot-indexed `jitPush*Slot` callbacks.
+fn recordSlotMiss(ctx: *Context, kind: []const u8, slot: usize) void {
+    var buf: [128]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, "{s} slot {d}", .{ kind, slot }) catch return;
+    const owned = ctx.arena.allocator().dupe(u8, msg) catch return;
     ctx.error_details.append(ctx.allocator, .{
-        .error_type = "word-not-found",
-        .message = msg,
+        .error_type = "image-slot-miss",
+        .message = owned,
         .source = "<aot-runtime>",
         .line = 0,
-        .word_name = msg,
+        .word_name = owned,
     }) catch {};
 }
 
-/// Look up a word by name, falling through to the module cache for
-/// module-private words that plain `lookupWord` cannot reach. Returns
-/// the compound body's instructions, or null when not found / not
-/// compound. Shared by AOT runtime callbacks that need to read literal
-/// payloads out of word definitions.
-fn lookupWordCompoundInstrs(ctx: *Context, name: []const u8) ?[]const Instruction {
-    if (lookupWordCompoundEntry(ctx, name)) |entry| return entry.instrs;
-    return null;
-}
-
-const RuntimeImageWordEntry = struct {
-    instrs: []const Instruction,
-    /// Populated only when the word came from a runtime-image module
-    /// (loader-seeded `ModuleWord.word_id`). Words found via the local
-    /// dictionary go through their own JIT registration path and don't
-    /// need this fallback.
-    word_id: ?u32 = null,
-};
-
-/// Like `lookupWordCompoundInstrs` but also returns the runtime-image
-/// JIT word_id when the word came from `module_cache_value`. The
-/// runtime-image M1 stub bodies have `instrs.len == 0`; the AOT-side
-/// callers (`jitPushWordLiteral`, `jitPushStructType`) detect the stub
-/// case and fall through to compiled dispatch via `word_id`.
-fn lookupWordCompoundEntry(ctx: *Context, name: []const u8) ?RuntimeImageWordEntry {
-    if (ctx.lookupWord(name)) |word| {
-        switch (word.action) {
-            .compound => |instrs| return .{ .instrs = instrs, .word_id = word.word_id },
-            .native, .host_callback => {},
-        }
-    }
-    var iter = ctx.module_cache_value.iterator();
-    while (iter.next()) |entry| {
-        if (entry.value_ptr.* != .module) continue;
-        const module = entry.value_ptr.*.module;
-        if (module.words.get(name)) |mw| {
-            switch (mw.action) {
-                .compound => |instrs| return .{ .instrs = instrs, .word_id = mw.word_id },
-                .native, .host_callback => {},
-            }
-        }
-    }
-    return null;
-}
-
-/// Invoke an AOT-compiled word by JIT dispatch id, pushing its results
-/// onto the runtime stack. Returns true on success. False means either
-/// the dispatch entry is missing/uncompiled, or the call bailed; the
-/// caller decides whether to surface that as an error.
-fn invokeCompiledWordById(ctx: *Context, word_id: u32) bool {
-    const entry = ctx.jit_dispatch.get(word_id) orelse return false;
-    const code_ptr = entry.code_ptr orelse return false;
-
-    const saved_sp = ctx.stack.items.items.len;
-    var jit_ctx = JitContext{
-        .items_ptr = ctx.stack.items.items.ptr,
-        .sp_ptr = &ctx.stack.items.items.len,
-        .capacity = ctx.stack.items.capacity,
-        .ctx = ctx,
-    };
-    const func: CompiledFn = @ptrCast(@alignCast(code_ptr));
-    const status = ExecResult.fromStatus(func(&jit_ctx));
-    return switch (status) {
-        .ok => true,
-        .error_propagate => false,
-        .bail => blk: {
-            // A bail from compiled code restores stack depth so the
-            // caller can fall through to its existing failure path
-            // without leaving the stack in an inconsistent state.
-            ctx.stack.items.items.len = saved_sp;
-            break :blk false;
-        },
-    };
-}
-
-/// Push a word's literal value onto the stack. The word must be a single
-/// push_literal instruction (type words, enum variants, parameter definitions).
-/// The name is at `name_ptr` with length `name_len`. The runtime looks up the
-/// word in the dictionary and pushes its literal value.
-///
-/// Falls through to `module_cache_value` on `lookupWord` miss because
-/// enum variants and parameter words for module-private definitions live in
-/// `module.words` and are not visible to plain `lookupWord` from inside
-/// AOT-to-AOT direct calls.
-export fn jitPushWordLiteral(ctx_raw: usize, name_ptr: usize, name_len: usize) callconv(.c) i32 {
+/// Push a `.type_val` literal by reading slot `slot` from
+/// `onez_image_typevalue_slots[]` (cached on Context at load time).
+/// The runtime image loader patched the slot with the live `*TypeValue`
+/// pointer; the helper just pushes the Value variant.
+export fn jitPushTypeValueSlot(ctx_raw: usize, slot: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
     const ctx: *Context = @ptrFromInt(ctx_raw);
-    const src: [*]const u8 = @ptrFromInt(name_ptr);
-    const name = src[0..name_len];
-    const entry = lookupWordCompoundEntry(ctx, name) orelse {
-        recordWordNotFound(ctx, name);
+    const table = ctx.image_typevalue_slots orelse {
+        recordSlotMiss(ctx, "typevalue", slot);
         ctx.jit_pending_error = error.WordNotFound;
         return 2;
     };
-    if (entry.instrs.len == 1) {
-        switch (entry.instrs[0].op) {
-            .push_literal => |val| {
-                ctx.stack.push(val) catch {
-                    ctx.jit_pending_error = error.OutOfMemory;
-                    return 2;
-                };
-                return 0;
-            },
-            else => {},
-        }
-    }
-    // Runtime-image stub: an empty compound body whose word_id maps to
-    // an AOT-compiled dispatch entry. Calling the compiled word lets
-    // the variant constructor (or other literal-pushing word) push the
-    // right Value via its frozen body, which is what the structural
-    // path's M1 emission relies on.
-    if (entry.instrs.len == 0) {
-        if (entry.word_id) |word_id| {
-            if (invokeCompiledWordById(ctx, word_id)) return 0;
-        }
-    }
-    ctx.jit_pending_error = error.TypeMismatch;
-    return 2;
-}
-
-/// Push a struct_type value onto the stack by looking up the constructor word
-/// "make-{name}" and extracting the struct_type from its first instruction.
-/// Used by AOT-compiled struct words whose struct_type pointer is only valid
-/// at compile time.
-///
-/// Falls through to `module_cache_value` on `lookupWord` miss because
-/// constructor words for module-private struct definitions live in
-/// `module.words` and are not visible to plain `lookupWord` from inside
-/// AOT-to-AOT direct calls.
-export fn jitPushStructType(ctx_raw: usize, name_ptr: usize, name_len: usize) callconv(.c) i32 {
-    if (ctx_raw == 0) return 1;
-    const ctx: *Context = @ptrFromInt(ctx_raw);
-    const src: [*]const u8 = @ptrFromInt(name_ptr);
-    const struct_name = src[0..name_len];
-
-    // Build "make-{name}" to look up the constructor word
-    var buf: [256]u8 = undefined;
-    const ctor_name = std.fmt.bufPrint(&buf, "make-{s}", .{struct_name}) catch {
-        ctx.jit_pending_error = error.Overflow;
-        return 2;
-    };
-
-    const ctor_entry = lookupWordCompoundEntry(ctx, ctor_name) orelse {
-        recordWordNotFound(ctx, ctor_name);
+    const tv_const = table[slot] orelse {
+        recordSlotMiss(ctx, "typevalue", slot);
         ctx.jit_pending_error = error.WordNotFound;
         return 2;
     };
+    const tv: *value_mod.TypeValue = @constCast(tv_const);
+    ctx.stack.push(.{ .type_val = tv }) catch {
+        ctx.jit_pending_error = error.OutOfMemory;
+        return 2;
+    };
+    return 0;
+}
 
-    if (ctor_entry.instrs.len >= 1) {
-        switch (ctor_entry.instrs[0].op) {
-            .push_literal => |val| {
-                if (val == .struct_type) {
-                    ctx.stack.push(val) catch {
-                        ctx.jit_pending_error = error.OutOfMemory;
-                        return 2;
-                    };
-                    return 0;
-                }
-            },
-            else => {},
-        }
-    }
-    // Runtime-image stub: empty constructor body with an AOT word_id
-    // that pushes the struct_type when invoked.
-    if (ctor_entry.instrs.len == 0) {
-        if (ctor_entry.word_id) |word_id| {
-            if (invokeCompiledWordById(ctx, word_id)) return 0;
-        }
-    }
-    ctx.jit_pending_error = error.TypeMismatch;
-    return 2;
+/// Push a `.struct_type` literal by reading slot `slot` from
+/// `onez_image_struct_type_slots[]`. The loader patched the slot during
+/// runtime-image rehydration; the helper just pushes the Value variant.
+export fn jitPushStructTypeSlot(ctx_raw: usize, slot: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const table = ctx.image_struct_type_slots orelse {
+        recordSlotMiss(ctx, "struct-type", slot);
+        ctx.jit_pending_error = error.WordNotFound;
+        return 2;
+    };
+    const st = table[slot] orelse {
+        recordSlotMiss(ctx, "struct-type", slot);
+        ctx.jit_pending_error = error.WordNotFound;
+        return 2;
+    };
+    ctx.stack.push(.{ .struct_type = st }) catch {
+        ctx.jit_pending_error = error.OutOfMemory;
+        return 2;
+    };
+    return 0;
+}
+
+/// Push a `.marker` literal by reading slot `slot` from
+/// `onez_image_marker_slots[]`. The loader resolved the slot to either a
+/// well-known marker singleton or a freshly-allocated `*Marker` during
+/// runtime-image rehydration.
+export fn jitPushMarkerSlot(ctx_raw: usize, slot: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const table = ctx.image_marker_slots orelse {
+        recordSlotMiss(ctx, "marker", slot);
+        ctx.jit_pending_error = error.WordNotFound;
+        return 2;
+    };
+    const mk = table[slot] orelse {
+        recordSlotMiss(ctx, "marker", slot);
+        ctx.jit_pending_error = error.WordNotFound;
+        return 2;
+    };
+    ctx.stack.push(.{ .marker = mk }) catch {
+        ctx.jit_pending_error = error.OutOfMemory;
+        return 2;
+    };
+    return 0;
+}
+
+/// Push a `.parameter` literal by reading slot `slot` from
+/// `onez_image_parameter_slots[]`. The loader allocated the `*Parameter`
+/// and deserialized its default quotation during runtime-image
+/// rehydration.
+export fn jitPushParameterSlot(ctx_raw: usize, slot: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const table = ctx.image_parameter_slots orelse {
+        recordSlotMiss(ctx, "parameter", slot);
+        ctx.jit_pending_error = error.WordNotFound;
+        return 2;
+    };
+    const param = table[slot] orelse {
+        recordSlotMiss(ctx, "parameter", slot);
+        ctx.jit_pending_error = error.WordNotFound;
+        return 2;
+    };
+    ctx.stack.push(.{ .parameter = param }) catch {
+        ctx.jit_pending_error = error.OutOfMemory;
+        return 2;
+    };
+    return 0;
+}
+
+/// Push a `.tagged` literal by reading slot `slot` from
+/// `onez_image_tagged_slots[]`. The loader reconstructed the runtime
+/// Value (tag VirtualType recovered via TypeValue.virtual_type, inner
+/// deserialized from the description row's bytecode) during
+/// runtime-image rehydration; the helper pushes the stored Value.
+export fn jitPushTaggedSlot(ctx_raw: usize, slot: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const table = ctx.image_tagged_slots orelse {
+        recordSlotMiss(ctx, "tagged", slot);
+        ctx.jit_pending_error = error.WordNotFound;
+        return 2;
+    };
+    const entry = table[slot] orelse {
+        recordSlotMiss(ctx, "tagged", slot);
+        ctx.jit_pending_error = error.WordNotFound;
+        return 2;
+    };
+    ctx.stack.push(entry.*) catch {
+        ctx.jit_pending_error = error.OutOfMemory;
+        return 2;
+    };
+    return 0;
 }
 
 /// Materialize a quotation literal at a specific memory address. The serialized
@@ -10171,13 +10265,14 @@ test "% with float operand bails" {
 
 test "compile inline virtual-unwrap" {
     var vtype = VirtualType{ .name = "test-vt", .inner_type = "fixnum" };
+    var tv = TypeValue{ .name = "test-vt", .descriptor = null, .virtual_type = &vtype };
+    vtype.type_val = &tv;
     var inner_val = Value{ .fixnum = 42 };
     const tagged_val = Value{ .tagged = .{ .tag = &vtype, .inner = &inner_val } };
-    const vtype_ptr: i64 = @intCast(@intFromPtr(&vtype));
 
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = tagged_val }, .line = 1 },
-        .{ .op = .{ .push_literal = .{ .fixnum = vtype_ptr } }, .line = 2 },
+        .{ .op = .{ .push_literal = .{ .type_val = &tv } }, .line = 2 },
         .{ .op = .{ .call_word = "native.virtual-unwrap" }, .line = 3 },
     };
 
@@ -10196,13 +10291,16 @@ test "compile inline virtual-unwrap" {
 test "inline virtual-unwrap returns error_propagate on wrong vtype" {
     var vtype_a = VirtualType{ .name = "type-a", .inner_type = "fixnum" };
     var vtype_b = VirtualType{ .name = "type-b", .inner_type = "fixnum" };
+    var tv_a = TypeValue{ .name = "type-a", .descriptor = null, .virtual_type = &vtype_a };
+    var tv_b = TypeValue{ .name = "type-b", .descriptor = null, .virtual_type = &vtype_b };
+    vtype_a.type_val = &tv_a;
+    vtype_b.type_val = &tv_b;
     var inner_val = Value{ .fixnum = 99 };
     const tagged_val = Value{ .tagged = .{ .tag = &vtype_a, .inner = &inner_val } };
-    const vtype_b_ptr: i64 = @intCast(@intFromPtr(&vtype_b));
 
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = tagged_val }, .line = 1 },
-        .{ .op = .{ .push_literal = .{ .fixnum = vtype_b_ptr } }, .line = 2 },
+        .{ .op = .{ .push_literal = .{ .type_val = &tv_b } }, .line = 2 },
         .{ .op = .{ .call_word = "native.virtual-unwrap" }, .line = 3 },
     };
 
@@ -10217,10 +10315,11 @@ test "inline virtual-unwrap returns error_propagate on wrong vtype" {
 
 test "inline virtual-unwrap returns error_propagate on non-tagged value" {
     var vtype = VirtualType{ .name = "test-vt", .inner_type = "fixnum" };
-    const vtype_ptr: i64 = @intCast(@intFromPtr(&vtype));
+    var tv = TypeValue{ .name = "test-vt", .descriptor = null, .virtual_type = &vtype };
+    vtype.type_val = &tv;
 
     const instrs = [_]Instruction{
-        .{ .op = .{ .push_literal = .{ .fixnum = vtype_ptr } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .type_val = &tv } }, .line = 1 },
         .{ .op = .{ .call_word = "native.virtual-unwrap" }, .line = 2 },
     };
 
@@ -10235,11 +10334,12 @@ test "inline virtual-unwrap returns error_propagate on non-tagged value" {
 
 test "inline virtual-unwrap on input parameter" {
     var vtype = VirtualType{ .name = "test-vt", .inner_type = "fixnum" };
+    var tv = TypeValue{ .name = "test-vt", .descriptor = null, .virtual_type = &vtype };
+    vtype.type_val = &tv;
     var inner_val = Value{ .fixnum = 77 };
-    const vtype_ptr: i64 = @intCast(@intFromPtr(&vtype));
 
     const instrs = [_]Instruction{
-        .{ .op = .{ .push_literal = .{ .fixnum = vtype_ptr } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .type_val = &tv } }, .line = 1 },
         .{ .op = .{ .call_word = "native.virtual-unwrap" }, .line = 2 },
     };
 
@@ -10257,11 +10357,12 @@ test "inline virtual-unwrap on input parameter" {
 
 test "inline virtual-unwrap then arithmetic" {
     var vtype = VirtualType{ .name = "test-vt", .inner_type = "fixnum" };
+    var tv = TypeValue{ .name = "test-vt", .descriptor = null, .virtual_type = &vtype };
+    vtype.type_val = &tv;
     var inner_val = Value{ .fixnum = 10 };
-    const vtype_ptr: i64 = @intCast(@intFromPtr(&vtype));
 
     const instrs = [_]Instruction{
-        .{ .op = .{ .push_literal = .{ .fixnum = vtype_ptr } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .type_val = &tv } }, .line = 1 },
         .{ .op = .{ .call_word = "native.virtual-unwrap" }, .line = 2 },
         .{ .op = .{ .push_literal = .{ .fixnum = 5 } }, .line = 3 },
         .{ .op = .{ .call_word = "+" }, .line = 4 },
@@ -10490,7 +10591,9 @@ test "compile inline typed-validate-and-promote with fixnum" {
     var fixnum_tv = TypeValue{ .name = "fixnum", .descriptor = null };
     var type_params = [_]*const TypeValue{&fixnum_tv};
     var vt = VirtualType{ .name = "array(fixnum)", .inner_type = "array", .type_params = &type_params };
-    const vtype_ptr: Value = .{ .fixnum = @intCast(@intFromPtr(&vt)) };
+    var tv = TypeValue{ .name = "array(fixnum)", .descriptor = null, .virtual_type = &vt };
+    vt.type_val = &tv;
+    const vtype_ptr: Value = .{ .type_val = &tv };
 
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = .{ .fixnum = 42 } }, .line = 1 },
@@ -10514,7 +10617,9 @@ test "compile inline typed-validate-and-promote with float" {
     var float_tv = TypeValue{ .name = "float", .descriptor = null };
     var type_params = [_]*const TypeValue{&float_tv};
     var vt = VirtualType{ .name = "array(float)", .inner_type = "array", .type_params = &type_params };
-    const vtype_ptr: Value = .{ .fixnum = @intCast(@intFromPtr(&vt)) };
+    var tv = TypeValue{ .name = "array(float)", .descriptor = null, .virtual_type = &vt };
+    vt.type_val = &tv;
+    const vtype_ptr: Value = .{ .type_val = &tv };
 
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = .{ .float = 3.14 } }, .line = 1 },
@@ -10538,7 +10643,9 @@ test "inline typed-validate-and-promote returns error_propagate on type mismatch
     var fixnum_tv = TypeValue{ .name = "fixnum", .descriptor = null };
     var type_params = [_]*const TypeValue{&fixnum_tv};
     var vt = VirtualType{ .name = "array(fixnum)", .inner_type = "array", .type_params = &type_params };
-    const vtype_ptr: Value = .{ .fixnum = @intCast(@intFromPtr(&vt)) };
+    var tv = TypeValue{ .name = "array(fixnum)", .descriptor = null, .virtual_type = &vt };
+    vt.type_val = &tv;
+    const vtype_ptr: Value = .{ .type_val = &tv };
 
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = vtype_ptr }, .line = 1 },
@@ -10556,7 +10663,9 @@ test "inline typed-validate-and-promote returns error_propagate on type mismatch
 
 test "inline typed-validate-and-promote no-op when no type_params" {
     var vt = VirtualType{ .name = "wrapper", .inner_type = "array" };
-    const vtype_ptr: Value = .{ .fixnum = @intCast(@intFromPtr(&vt)) };
+    var tv = TypeValue{ .name = "wrapper", .descriptor = null, .virtual_type = &vt };
+    vt.type_val = &tv;
+    const vtype_ptr: Value = .{ .type_val = &tv };
 
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = .{ .fixnum = 99 } }, .line = 1 },
@@ -10580,7 +10689,9 @@ test "inline typed-validate-and-promote on input parameter" {
     var fixnum_tv = TypeValue{ .name = "fixnum", .descriptor = null };
     var type_params = [_]*const TypeValue{&fixnum_tv};
     var vt = VirtualType{ .name = "vector(fixnum)", .inner_type = "vector", .type_params = &type_params };
-    const vtype_ptr: Value = .{ .fixnum = @intCast(@intFromPtr(&vt)) };
+    var tv = TypeValue{ .name = "vector(fixnum)", .descriptor = null, .virtual_type = &vt };
+    vt.type_val = &tv;
+    const vtype_ptr: Value = .{ .type_val = &tv };
 
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = vtype_ptr }, .line = 1 },
@@ -10603,7 +10714,9 @@ test "inline typed-validate-and-promote then arithmetic" {
     var fixnum_tv = TypeValue{ .name = "fixnum", .descriptor = null };
     var type_params = [_]*const TypeValue{&fixnum_tv};
     var vt = VirtualType{ .name = "array(fixnum)", .inner_type = "array", .type_params = &type_params };
-    const vtype_ptr: Value = .{ .fixnum = @intCast(@intFromPtr(&vt)) };
+    var tv = TypeValue{ .name = "array(fixnum)", .descriptor = null, .virtual_type = &vt };
+    vt.type_val = &tv;
+    const vtype_ptr: Value = .{ .type_val = &tv };
 
     const instrs = [_]Instruction{
         .{ .op = .{ .push_literal = .{ .fixnum = 10 } }, .line = 1 },
@@ -10623,87 +10736,6 @@ test "inline typed-validate-and-promote then arithmetic" {
     try testing.expectEqual(@as(usize, 1), sp);
     try testing.expect(values[0] == .fixnum);
     try testing.expectEqual(@as(i64, 15), values[0].fixnum);
-}
-
-// AOT mode rejects natives whose preceding fixnum literal is a
-// process-local VirtualType pointer. Those pointers do not survive into
-// the AOT binary's runtime process, so the only valid lowering is the
-// JIT-only inline emitter (`tryEmitInlineVirtualUnwrap` and
-// `tryEmitInlineTypedValidateAndPromote`). In AOT mode the dispatch
-// branch falls through to `state.not_compilable_reason =
-// .non_serializable_literal; return IrCodegenError.NotCompilable` before
-// the inline emitter is consulted, which is why the failed-inline AOT
-// path for these two natives is unreachable and not covered by an AOT
-// integration test.
-
-test "AOT mode rejects native.virtual-unwrap with non-serializable-literal" {
-    const instrs = [_]Instruction{
-        .{ .op = .{ .call_word = "native.virtual-unwrap" }, .line = 1 },
-    };
-    var compiled_names: std.StringHashMapUnmanaged(u32) = .{};
-    defer compiled_names.deinit(testing.allocator);
-
-    var reason: ?NotCompilableReason = null;
-    try testing.expectError(
-        IrCodegenError.NotCompilable,
-        emitWordCAot(
-            &instrs,
-            2,
-            1,
-            "test-aot-virtual-unwrap",
-            null,
-            null,
-            &compiled_names,
-            null,
-            null,
-            null,
-            testing.allocator,
-            null,
-            &reason,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-        ),
-    );
-    try testing.expectEqual(NotCompilableReason.non_serializable_literal, reason.?);
-}
-
-test "AOT mode rejects native.typed-validate-and-promote with non-serializable-literal" {
-    const instrs = [_]Instruction{
-        .{ .op = .{ .call_word = "native.typed-validate-and-promote" }, .line = 1 },
-    };
-    var compiled_names: std.StringHashMapUnmanaged(u32) = .{};
-    defer compiled_names.deinit(testing.allocator);
-
-    var reason: ?NotCompilableReason = null;
-    try testing.expectError(
-        IrCodegenError.NotCompilable,
-        emitWordCAot(
-            &instrs,
-            2,
-            1,
-            "test-aot-typed-validate",
-            null,
-            null,
-            &compiled_names,
-            null,
-            null,
-            null,
-            testing.allocator,
-            null,
-            &reason,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-        ),
-    );
-    try testing.expectEqual(NotCompilableReason.non_serializable_literal, reason.?);
 }
 
 // --- C emission tests ---
@@ -10816,6 +10848,8 @@ test "emitWordCAot emits named callback for safepoint" {
         null,
         null,
         null,
+        null,
+        false,
     ) catch |err| {
         // times requires a quotation on stack which we don't have in this
         // minimal test -- NotCompilable is expected. Skip this test case
@@ -10856,6 +10890,8 @@ test "emitWordCAot basic arithmetic" {
         null,
         null,
         null,
+        null,
+        false,
     );
     defer testing.allocator.free(source);
 
@@ -10893,6 +10929,8 @@ test "emitWordCAot quotation call emits code_ptr dispatch" {
         null,
         null,
         null,
+        null,
+        false,
     ) catch |err| {
         if (err == error.NotCompilable) return;
         return err;
@@ -10943,6 +10981,28 @@ test "emitProgramC generates complete C source" {
 
     // Main entry point
     try testing.expect(std.mem.indexOf(u8, source, "int main(") != null);
+}
+
+test "emitProgramC omits legacy name-lookup typed-literal helpers" {
+    // Every AOT compilation routes type-carrier literals through the
+    // slot-table helpers (onez_push_*_slot). The legacy name-lookup
+    // callbacks were deleted; their symbols must not reappear in the
+    // generated C, otherwise a runtime dictionary lookup could sneak
+    // back in for type identity.
+    const double_instrs = makeInstructions(.{ @as(i64, 2), "*" });
+
+    const words = [_]AotWordDesc{
+        .{ .name = "double", .instructions = &double_instrs, .input_count = 1, .output_count = 1, .word_id = 0 },
+    };
+
+    var diag: CodegenDiagnostics = .{};
+    const source = try emitProgramC(&words, &.{}, 0, 0, &.{}, .auto, false, test_aot_metadata, &diag, null, false, testing.allocator);
+    defer testing.allocator.free(source);
+
+    try testing.expect(std.mem.indexOf(u8, source, "jitPushWordLiteral") == null);
+    try testing.expect(std.mem.indexOf(u8, source, "jitPushStructType(") == null);
+    try testing.expect(std.mem.indexOf(u8, source, "onez_push_word_literal") == null);
+    try testing.expect(std.mem.indexOf(u8, source, "onez_push_struct_type(") == null);
 }
 
 test "emitProgramC dispatch table has correct entries" {
