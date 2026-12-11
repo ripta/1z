@@ -26,6 +26,7 @@ const JitDispatchTable = @import("jit_dispatch.zig").JitDispatchTable;
 const ir_codegen = @import("ir_codegen.zig");
 const bail_stats_mod = @import("bail_stats.zig");
 const Scheduler = @import("scheduler.zig").Scheduler;
+const WorkerPool = @import("worker.zig").WorkerPool;
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const types_mod = @import("primitives/types.zig");
 const Capability = types_mod.Capability;
@@ -402,8 +403,18 @@ pub const Context = struct {
     scheduler: ?*Scheduler = null,
     /// Atomic scheduler pointer for cross-thread diagnostic access.
     /// Set by task-scope on entry, cleared on exit. Read by the
-    /// test-timeout watchdog thread.
+    /// test-timeout watchdog thread as a fallback when no worker pool
+    /// is active (REPL, single-eval, or unit-test paths).
     active_scheduler: std.atomic.Value(?*Scheduler) = std.atomic.Value(?*Scheduler).init(null),
+    /// Atomic pool pointer for cross-thread diagnostic access. Set by
+    /// the outermost `task-scope` on entry, cleared on exit. Preferred
+    /// over `active_scheduler` by the test-timeout watchdog so dumps
+    /// aggregate state across every worker.
+    active_worker_pool: std.atomic.Value(?*WorkerPool) = std.atomic.Value(?*WorkerPool).init(null),
+    /// Worker pool backing the M:N scheduler. Set by the outermost
+    /// `task-scope` and read by `spawn` to pick a least-loaded worker.
+    /// Null outside any `task-scope`.
+    worker_pool: ?*WorkerPool = null,
     /// Stack of type registry frames for scoped type descriptor and enum
     /// registry entries. The bottom frame holds boot-time registrations;
     /// additional frames are pushed by `with-isolation`.
@@ -495,6 +506,8 @@ pub const Context = struct {
     /// When non-null, word lookup checks the word's capability against
     /// this spec and rejects words whose capability is not granted.
     active_sandbox: ?*const SandboxSpec = null,
+    /// Number of OS threads for the scheduler. 0 means auto-detect from CPU count.
+    worker_count: usize = 0,
     /// Shared hook registry for lifecycle event callbacks.
     /// Allocated on the container arena by the root context and shared by
     /// pointer to all child task contexts.
@@ -680,6 +693,7 @@ pub const Context = struct {
             .dispatch = DispatchTable.init(allocator),
             .jit_dispatch = JitDispatchTable.init(allocator),
             .scheduler = scheduler,
+            .worker_pool = parent.worker_pool,
             .parent_context = parent,
 
             .trace = parent.trace,
@@ -974,11 +988,23 @@ pub const Context = struct {
 
     /// Push a new empty local frame onto the frame stack.
     pub fn pushLocalFrame(self: *Context) !void {
+        self.acquireSharedWrite();
+        defer self.releaseSharedWrite();
+        try self.pushLocalFrameLocked();
+    }
+
+    fn pushLocalFrameLocked(self: *Context) !void {
         try self.local_frames.append(self.allocator, LocalFrame{});
     }
 
     /// Pop the top local frame from the frame stack.
     pub fn popLocalFrame(self: *Context) void {
+        self.acquireSharedWrite();
+        defer self.releaseSharedWrite();
+        self.popLocalFrameLocked();
+    }
+
+    fn popLocalFrameLocked(self: *Context) void {
         if (self.local_frames.items.len > 0) {
             const last_idx = self.local_frames.items.len - 1;
             self.local_frames.items[last_idx].deinit(self.allocator);
@@ -992,7 +1018,10 @@ pub const Context = struct {
     ///
     /// The module's own words take precedence over its dependencies.
     pub fn pushModuleDepsFrame(self: *Context, module: *const value_mod.Module) !void {
-        try self.pushLocalFrame();
+        self.acquireSharedWrite();
+        defer self.releaseSharedWrite();
+
+        try self.pushLocalFrameLocked();
         const frame_idx = self.local_frames.items.len - 1;
         var frame = &self.local_frames.items[frame_idx];
 

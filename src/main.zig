@@ -238,6 +238,7 @@ const ExecutionFlags = struct {
     cli_set_compile: bool = false,
     cli_set_profile_top: bool = false,
     allow_interpreter_fallback: bool = false,
+    worker_count: usize = 0,
 };
 
 /// Result of attempting to parse a single argument as a flag.
@@ -419,6 +420,21 @@ fn parseExecutionFlag(
     }
     if (std.mem.eql(u8, arg, "--allow-interpreter-fallback")) {
         state.allow_interpreter_fallback = true;
+        return .consumed;
+    }
+    if (std.mem.startsWith(u8, arg, "--threads=")) {
+        const value = arg["--threads=".len..];
+        const n = std.fmt.parseUnsigned(usize, value, 10) catch {
+            err_writer.print("Error: invalid value for --threads: '{s}'\n", .{value}) catch {};
+            err_writer.flush() catch {};
+            return error.InvalidFlagValue;
+        };
+        if (n == 0) {
+            err_writer.print("Error: --threads must be at least 1\n", .{}) catch {};
+            err_writer.flush() catch {};
+            return error.InvalidFlagValue;
+        }
+        state.worker_count = n;
         return .consumed;
     }
     if (std.mem.startsWith(u8, arg, "--compile=")) {
@@ -773,6 +789,7 @@ const ExecutionContext = struct {
 
         ec.ctx.trace = exec.trace_config;
         ec.ctx.deadlock_detect_ns = exec.deadlock_detect_ns;
+        ec.ctx.worker_count = exec.worker_count;
 
         for (global.load_paths.items) |lp| {
             const duped = ec.ctx.quotationAllocator().dupe(u8, lp) catch {
@@ -1372,7 +1389,12 @@ fn testTimeoutWatchdog(timeout_ns: u64, ctx: *Context) void {
     const secs = @as(f64, @floatFromInt(timeout_ns)) /
         @as(f64, @floatFromInt(@as(u64, std.time.ns_per_s)));
     tw.print("TEST-TIMEOUT: {d:.1}s limit reached\n", .{secs});
-    if (ctx.active_scheduler.load(.acquire)) |sched| {
+    // Prefer the pool dump so tasks pinned to background workers appear
+    // alongside primary tasks. Fall back to the active scheduler for
+    // contexts that run outside a `task-scope` (REPL, eval).
+    if (ctx.active_worker_pool.load(.acquire)) |pool| {
+        pool.dumpAllTasks();
+    } else if (ctx.active_scheduler.load(.acquire)) |sched| {
         sched.dumpAllTasks();
     }
     std.process.exit(124);

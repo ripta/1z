@@ -6,6 +6,9 @@ const Task = task_mod.Task;
 const TaskScope = task_mod.TaskScope;
 const scheduler_mod = @import("../scheduler.zig");
 const Scheduler = scheduler_mod.Scheduler;
+const worker_mod = @import("../worker.zig");
+const Worker = worker_mod.Worker;
+const WorkerPool = worker_mod.WorkerPool;
 const Primitive = @import("types.zig").Primitive;
 const helpers = @import("helpers.zig");
 const value_mod = @import("../value.zig");
@@ -59,6 +62,16 @@ fn allocateTask(
     scope: *TaskScope,
     quotation: Quotation,
 ) !*Task {
+    return allocateTaskWithEntry(ctx, scheduler, scope, quotation, &task_mod.taskEntryPoint);
+}
+
+fn allocateTaskWithEntry(
+    ctx: *Context,
+    scheduler: *Scheduler,
+    scope: *TaskScope,
+    quotation: Quotation,
+    entry_fn: task_mod.CoroEntryFn,
+) !*Task {
     const task = try ctx.allocator.create(Task);
     errdefer ctx.allocator.destroy(task);
 
@@ -66,25 +79,23 @@ fn allocateTask(
     errdefer ctx.allocator.destroy(task_ctx);
     task_ctx.* = try Context.initForTask(ctx.allocator, ctx, scheduler);
 
-    const stack_mem = try task_mod.allocateTaskStack(task_stack_size);
-    errdefer task_mod.freeTaskStack(stack_mem);
-
     task.* = .{
         .id = scheduler.nextId(),
         .name = null,
         .status = std.atomic.Value(task_mod.TaskStatus).init(.pending),
-        .uctx = undefined,
-        .stack_mem = stack_mem,
         .ctx = task_ctx,
         .scope = scope,
         .quotation = quotation,
     };
 
-    task_ctx.stack_high = @intFromPtr(stack_mem.ptr) + stack_mem.len;
-    task_ctx.stack_limit = @intFromPtr(stack_mem.ptr) + task_stack_reserve;
+    try task_mod.initCoroContext(task, entry_fn, task_stack_size);
+    errdefer task_mod.coroDestroy(task);
 
-    task_mod.initTaskContext(task, &task_mod.taskEntryPoint, &scheduler.scheduler_uctx);
-    try scheduler.all_tasks.append(ctx.allocator, task);
+    const coro = task.coro.?;
+    task_ctx.stack_high = @intFromPtr(coro.stack_base) + coro.stack_size;
+    task_ctx.stack_limit = @intFromPtr(coro.stack_base) + task_stack_reserve;
+
+    try scheduler.trackTask(task);
     return task;
 }
 
@@ -130,33 +141,58 @@ fn nativeTaskScope(ctx: *Context) anyerror!void {
         return;
     }
 
-    // Case: Top-level
-    var scheduler = try Scheduler.init(ctx.allocator);
-    defer scheduler.deinit();
+    // Case: Top-level. Build the worker pool, run the primary worker on
+    // this thread, and let background workers handle tasks dispatched
+    // there by `spawn`'s least-loaded selection.
+    const n: usize = blk: {
+        if (ctx.worker_count > 0) break :blk ctx.worker_count;
+        break :blk std.Thread.getCpuCount() catch 1;
+    };
 
-    scheduler.deadlock_detect_ns = ctx.deadlock_detect_ns;
+    var pool: WorkerPool = undefined;
+    try pool.init(ctx.allocator, n);
+    defer pool.deinit();
+    // Stall detection is pool-wide: every worker reads the shared
+    // threshold and timestamp so a busy background worker correctly
+    // suppresses a false stall warning on an idle primary.
+    pool.deadlock_threshold_ns = ctx.deadlock_detect_ns;
 
-    ctx.scheduler = &scheduler;
-    ctx.active_scheduler.store(&scheduler, .release);
+    const primary = pool.primary();
+
+    ctx.scheduler = &primary.scheduler;
+    ctx.worker_pool = &pool;
+    ctx.active_scheduler.store(&primary.scheduler, .release);
+    ctx.active_worker_pool.store(&pool, .release);
     defer {
         ctx.scheduler = null;
+        ctx.worker_pool = null;
         ctx.active_scheduler.store(null, .release);
+        ctx.active_worker_pool.store(null, .release);
     }
 
     var scope = TaskScope.init(ctx.allocator);
     defer scope.deinit();
 
-    const scope_task = try allocateTask(ctx, &scheduler, &scope, quot);
+    const scope_task = try allocateTask(ctx, &primary.scheduler, &scope, quot);
     scope.scope_task = scope_task;
 
     try scope.addChild(scope_task);
-    try scheduler.enqueue(scope_task);
+    try primary.scheduler.enqueue(scope_task);
+    _ = primary.active_tasks.fetchAdd(1, .release);
 
-    scheduler.runLoop();
+    try pool.startBackgroundWorkers();
+    primary.scheduler.runLoop();
+
+    // Tell background workers to drain their queues and exit, then join.
+    // Their runLoop now exits only after `signalShutdown` plus empty
+    // local queues, so this is the cooperative shutdown path.
+    for (pool.workers[1..]) |*w| w.signalShutdown();
+    pool.join();
 
     if (ctx.benchmark) |bench| {
-        if (scheduler.peak_task_stack_usage > bench.peak_task_stack_usage) {
-            bench.peak_task_stack_usage = scheduler.peak_task_stack_usage;
+        // TODO(ripta): aggregate peak_task_stack_usage across all workers.
+        if (primary.scheduler.peak_task_stack_usage > bench.peak_task_stack_usage) {
+            bench.peak_task_stack_usage = primary.scheduler.peak_task_stack_usage;
         }
     }
 
@@ -168,9 +204,9 @@ fn nativeTaskScope(ctx: *Context) anyerror!void {
 
 /// spawn ( quot -- task )
 ///
-/// Must be called within a `task-scope`. We first read the current scope from
-/// `scheduler.current_task.scope`, allocate a new task, add task as a child,
-/// enqueues the task, and pushes the task value onto the caller's stack.
+/// Must be called within a `task-scope`. Picks the worker with the fewest
+/// active tasks, allocates the new task on its scheduler, adds it to the
+/// caller's scope, and dispatches it via local or cross-thread enqueue.
 fn nativeSpawn(ctx: *Context) anyerror!void {
     const quot = try helpers.popQuotation(ctx);
 
@@ -185,10 +221,7 @@ fn nativeSpawn(ctx: *Context) anyerror!void {
     };
 
     const scope = current.scope;
-    const task = try allocateTask(ctx, scheduler, scope, quot);
-    try scope.addChild(task);
-    try scheduler.enqueue(task);
-
+    const task = try spawnTaskOnPool(ctx, scheduler, scope, quot);
     try ctx.stack.push(.{ .task = task });
 }
 
@@ -211,12 +244,39 @@ fn nativeSpawnNamed(ctx: *Context) anyerror!void {
     };
 
     const scope = current.scope;
-    const task = try allocateTask(ctx, scheduler, scope, quot);
+    const task = try spawnTaskOnPool(ctx, scheduler, scope, quot);
     task.name = name;
+    try ctx.stack.push(.{ .task = task });
+}
+
+/// Allocate a child task on the least-loaded worker, attach it to the
+/// given scope, and either enqueue locally or push to the target worker's
+/// cross-thread external queue. The active-tasks counter on the target is
+/// incremented before allocation so racing spawners observe the new load
+/// even if allocation is still in progress. Falls back to the legacy
+/// single-scheduler enqueue when there is no `worker_pool` (standalone
+/// schedulers in tests).
+fn spawnTaskOnPool(ctx: *Context, scheduler: *Scheduler, scope: *TaskScope, quot: Quotation) !*Task {
+    if (ctx.worker_pool) |pool| {
+        const target = pool.pickLeastLoaded();
+        _ = target.active_tasks.fetchAdd(1, .release);
+        errdefer _ = target.active_tasks.fetchSub(1, .release);
+
+        const task = try allocateTask(ctx, &target.scheduler, scope, quot);
+        try scope.addChild(task);
+        if (&target.scheduler == scheduler) {
+            try target.scheduler.enqueue(task);
+        } else {
+            try target.enqueueExternal(task);
+        }
+        return task;
+    }
+
+    // Legacy single-scheduler path (used by standalone schedulers in tests).
+    const task = try allocateTask(ctx, scheduler, scope, quot);
     try scope.addChild(task);
     try scheduler.enqueue(task);
-
-    try ctx.stack.push(.{ .task = task });
+    return task;
 }
 
 /// task-self ( -- task )
@@ -327,8 +387,7 @@ fn nativeWithTimeout(ctx: *Context) anyerror!void {
     const timer_quot: Quotation = .{ .instructions = timer_instrs };
 
     // spawn the timer task with a custom entry point that marks as failed with a timeout error after the sleep completes
-    const timer_task = try allocateTask(ctx, scheduler, &scope, timer_quot);
-    task_mod.initTaskContext(timer_task, &timerTaskEntryPoint, &scheduler.scheduler_uctx);
+    const timer_task = try allocateTaskWithEntry(ctx, scheduler, &scope, timer_quot, &timerTaskEntryPoint);
     try scope.addChild(timer_task);
     try scheduler.enqueue(timer_task);
 
@@ -376,12 +435,11 @@ fn nativeWithTimeout(ctx: *Context) anyerror!void {
 /// Runs the timer quotation (which sleeps), then marks the task as failed
 /// with a timeout error. This failure triggers sibling cancellation of the
 /// main task in the isolated scope.
-fn timerTaskEntryPoint() callconv(.c) void {
-    const task = task_mod.pending_entry_task.?;
-    task_mod.pending_entry_task = null;
+fn timerTaskEntryPoint(co: task_mod.CoroPtr) callconv(.c) void {
+    const task: *Task = @ptrCast(@alignCast(task_mod.getCoroUserData(co)));
 
     task.ctx.executeQuotation(task.quotation) catch {
-        if (task.cancellation_phase != .none) {
+        if (task.getCancellationPhase() != .none) {
             task.setStatus(.cancelled);
         } else {
             task.setStatus(.failed);
@@ -803,7 +861,7 @@ fn deepCopyErrorObject(err: *const ErrorObject, box_alloc: Allocator, inner_allo
 /// need to poll for cancellation.
 fn nativeCancelledQuery(ctx: *Context) anyerror!void {
     const cancelled = if (ctx.scheduler) |sched|
-        if (sched.current_task) |task| task.cancellation_phase != .none else false
+        if (sched.current_task) |task| task.getCancellationPhase() != .none else false
     else
         false;
     try ctx.stack.push(.{ .boolean = cancelled });

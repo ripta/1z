@@ -49,22 +49,79 @@ pub const ClockMode = union(enum) {
     fake: i128,
 };
 
+/// Callbacks the owning `Worker` registers with its scheduler so the
+/// scheduler can drain the worker's cross-thread external queue, decrement
+/// its active-task counter, and observe shutdown requests without
+/// importing `worker.zig` (which would form an import cycle).
+pub const WorkerOps = struct {
+    drainExternal: *const fn (owner: *anyopaque) void,
+    onTaskDone: *const fn (owner: *anyopaque) void,
+    shutdownRequested: *const fn (owner: *anyopaque) bool,
+    drainWake: *const fn (owner: *anyopaque) void,
+    isPrimary: *const fn (owner: *anyopaque) bool,
+    enqueueExternal: *const fn (owner: *anyopaque, task: *Task) anyerror!void,
+    /// Ask the owning worker to cancel a task on its own thread. The worker
+    /// pushes the task pointer onto its cancellation queue and signals its
+    /// wake source so a blocked `poll()` returns promptly. The home worker
+    /// then drains the queue and runs the local cancellation logic.
+    requestCancellation: *const fn (owner: *anyopaque, task: *Task) anyerror!void,
+    /// Drain the worker's cancellation request queue, invoking the
+    /// scheduler's local-cancellation logic for each entry. Owning thread
+    /// only.
+    drainCancellations: *const fn (owner: *anyopaque) void,
+    /// Allocate the next globally-unique task ID from the worker's pool so
+    /// that diagnostic output can refer to any task by a single integer
+    /// regardless of which worker it lives on. Safe to call from any
+    /// thread.
+    nextTaskId: *const fn (owner: *anyopaque) u64,
+    /// Publish a monotonic progress timestamp to the pool. Called from
+    /// every worker on task completion, sleeper wake, and I/O readiness
+    /// events so stall detection accounts for progress made on any worker.
+    /// Safe to call from any thread; racing writers don't matter because
+    /// the monotonic clock guarantees the latest writer is approximately
+    /// the most recent event.
+    recordPoolProgress: *const fn (owner: *anyopaque, now_ns: i128) void,
+    /// Read the pool's most recent progress timestamp. Used by stall
+    /// detection to compute elapsed-since-progress against a shared
+    /// timeline rather than the per-worker `last_progress_ns`.
+    poolLastProgressNs: *const fn (owner: *anyopaque) i128,
+    /// Read the pool-level stall detection threshold (nanoseconds since
+    /// last progress before a stall is declared). Null disables.
+    poolDeadlockThresholdNs: *const fn (owner: *anyopaque) ?i128,
+    /// CAS-elect this worker as the unique stall reporter. Returns true
+    /// when the current worker has won the race to dump and exit; false
+    /// when another worker has already taken responsibility.
+    claimStallReport: *const fn (owner: *anyopaque) bool,
+    /// Emit the `STALL-DETECT: ...` header with aggregated active and
+    /// runnable counts across every worker in the pool. Paired with
+    /// `dumpAllPoolTasks` on the stall path.
+    emitPoolStallDetect: *const fn (owner: *anyopaque, threshold_ns: i128) void,
+    /// Dump every task across every worker in the pool to stderr in
+    /// task-id order, then return. Caller is responsible for
+    /// `std.process.exit(124)` afterwards.
+    dumpAllPoolTasks: *const fn (owner: *anyopaque) void,
+};
+
 /// Cooperative scheduler with a FIFO run queue.
 ///
 /// Drives green thread execution by round-robin scheduling tasks. Each task
 /// runs until it yields or completes, then control returns to the scheduler
-/// loop via swapcontext.
+/// loop when the coroutine yields back to its caller.
 pub const Scheduler = struct {
     run_queue: std.ArrayListUnmanaged(*Task),
     sleep_queue: SleepQueue,
     current_task: ?*Task = null,
-    scheduler_uctx: std.c.ucontext_t = undefined,
-    next_task_id: u64 = 1,
+    /// Monotonic task-id counter. Atomic so spawn paths on other worker
+    /// threads can allocate IDs against this scheduler without locking.
+    next_task_id: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
     allocator: Allocator,
     /// Finished tasks whose stacks and arenas are freed on deinit.
     finished_tasks: std.ArrayListUnmanaged(*Task),
     /// All tasks ever created, for diagnostic dumps.
     all_tasks: std.ArrayListUnmanaged(*Task) = .{},
+    /// Guards `all_tasks` against concurrent appends from other worker
+    /// threads (spawn dispatches a fresh task onto the target scheduler).
+    all_tasks_mu: std.Thread.Mutex = .{},
     /// Channels created during this scheduler's lifetime, freed on deinit.
     channels: std.ArrayListUnmanaged(*Channel) = .{},
     /// Platform I/O multiplexer for async-aware stream operations.
@@ -80,13 +137,21 @@ pub const Scheduler = struct {
     /// Clock mode.
     clock: ClockMode = .real,
     peak_task_stack_usage: usize = 0,
+    /// Type-erased back-pointer to the owning `Worker`. Null on standalone
+    /// schedulers used in tests. Erased to break a circular import between
+    /// `worker.zig` and this file. Paired with `ops` for invoking worker
+    /// callbacks.
+    owner: ?*anyopaque = null,
+    /// Callback table the owning worker fills in so the scheduler can
+    /// drain the worker's external queue, observe shutdown, etc. Null
+    /// for standalone schedulers.
+    ops: ?*const WorkerOps = null,
 
     pub fn init(allocator: Allocator) !Scheduler {
         return .{
             .run_queue = .{},
             .sleep_queue = SleepQueue.init(allocator, {}),
             .current_task = null,
-            .next_task_id = 1,
             .allocator = allocator,
             .finished_tasks = .{},
             .multiplexer = try Multiplexer.init(),
@@ -110,10 +175,7 @@ pub const Scheduler = struct {
 
     pub fn deinit(self: *Scheduler) void {
         for (self.finished_tasks.items) |t| {
-            if (t.stack_mem) |mem| {
-                task_mod.freeTaskStack(mem);
-                t.stack_mem = null;
-            }
+            task_mod.coroDestroy(t);
             t.ctx.deinit();
             self.allocator.destroy(t.ctx);
             self.allocator.destroy(t);
@@ -142,38 +204,150 @@ pub const Scheduler = struct {
         try self.run_queue.append(self.allocator, task);
     }
 
-    /// Return the next task ID and increment the counter.
-    pub fn nextId(self: *Scheduler) u64 {
-        const id = self.next_task_id;
-        self.next_task_id += 1;
-        return id;
+    /// Route `task` to its home worker's run queue. If the home is `self`,
+    /// append locally. Otherwise push to the home worker's mutex-guarded
+    /// external queue, which signals the home worker's wake source so a
+    /// blocked `poll()` returns promptly. Safe to call from any worker.
+    pub fn wakeTask(self: *Scheduler, task: *Task) !void {
+        const home = if (task.ctx.scheduler) |s| s else self;
+        if (home == self) {
+            try self.run_queue.append(self.allocator, task);
+            return;
+        }
+        if (home.owner) |owner| {
+            if (home.ops) |ops| {
+                try ops.enqueueExternal(owner, task);
+                return;
+            }
+        }
+        // Standalone home scheduler (tests). Fall back to a direct append
+        // on the home's run queue; standalone schedulers are not
+        // concurrently driven by another OS thread.
+        try home.run_queue.append(home.allocator, task);
     }
 
-    /// Re-enqueue the current task and swap back to the scheduler context.
+    /// Return the next task ID and increment the counter. Safe to call from
+    /// any thread.
+    ///
+    /// When owned by a worker, IDs are drawn from the pool's shared counter
+    /// so task IDs are globally unique across workers. Standalone
+    /// schedulers (unit tests, REPL eval outside `task-scope`) keep their
+    /// own counter starting at 1.
+    pub fn nextId(self: *Scheduler) u64 {
+        if (self.owner) |owner| {
+            if (self.ops) |ops| {
+                return ops.nextTaskId(owner);
+            }
+        }
+        return self.next_task_id.fetchAdd(1, .acq_rel);
+    }
+
+    /// Append a freshly allocated task to `all_tasks` under the cross-thread
+    /// mutex. Called from `spawn` paths that may target a scheduler owned by
+    /// a different OS thread.
+    pub fn trackTask(self: *Scheduler, task: *Task) !void {
+        self.all_tasks_mu.lock();
+        defer self.all_tasks_mu.unlock();
+        try self.all_tasks.append(self.allocator, task);
+    }
+
+    fn drainOwnedExternal(self: *Scheduler) void {
+        const owner = self.owner orelse return;
+        const ops = self.ops orelse return;
+        ops.drainExternal(owner);
+    }
+
+    fn drainOwnedCancellations(self: *Scheduler) void {
+        const owner = self.owner orelse return;
+        const ops = self.ops orelse return;
+        ops.drainCancellations(owner);
+    }
+
+    fn drainOwnedWake(self: *Scheduler) void {
+        const owner = self.owner orelse return;
+        const ops = self.ops orelse return;
+        ops.drainWake(owner);
+    }
+
+    fn notifyOwnerTaskDone(self: *Scheduler) void {
+        const owner = self.owner orelse return;
+        const ops = self.ops orelse return;
+        ops.onTaskDone(owner);
+    }
+
+    fn isBackgroundWorker(self: *Scheduler) bool {
+        const owner = self.owner orelse return false;
+        const ops = self.ops orelse return false;
+        return !ops.isPrimary(owner);
+    }
+
+    /// Capture a progress event. Updates the scheduler-local timestamp
+    /// (used by standalone schedulers) and, when owned by a worker,
+    /// publishes the timestamp to the pool's shared atomic so stall
+    /// detection on every worker observes global progress.
+    fn recordProgress(self: *Scheduler) void {
+        const now = monotonicNowNs();
+        self.last_progress_ns = now;
+        if (self.owner) |owner| {
+            if (self.ops) |ops| {
+                ops.recordPoolProgress(owner, now);
+            }
+        }
+    }
+
+    /// Read the elapsed-since-last-progress source of truth: the pool's
+    /// shared timestamp when owned, otherwise the scheduler-local field.
+    fn lastProgressNs(self: *Scheduler) i128 {
+        if (self.owner) |owner| {
+            if (self.ops) |ops| {
+                return ops.poolLastProgressNs(owner);
+            }
+        }
+        return self.last_progress_ns;
+    }
+
+    /// Read the effective stall threshold: pool-level when owned (set by
+    /// `task-scope`), scheduler-local otherwise (set directly by tests).
+    fn stallThresholdNs(self: *Scheduler) ?i128 {
+        if (self.owner) |owner| {
+            if (self.ops) |ops| {
+                return ops.poolDeadlockThresholdNs(owner);
+            }
+        }
+        return self.deadlock_detect_ns;
+    }
+
+    fn shutdownObserved(self: *Scheduler) bool {
+        const owner = self.owner orelse return true;
+        const ops = self.ops orelse return true;
+        return ops.shutdownRequested(owner);
+    }
+
+    /// Re-enqueue the current task and yield back to the scheduler loop.
     /// Called from within a running task by the `yield` primitive.
     pub fn yieldCurrentTask(self: *Scheduler) void {
         if (self.current_task) |task| {
             self.run_queue.append(self.allocator, task) catch {};
-            _ = task_mod.swapcontext(&task.uctx, &self.scheduler_uctx);
+            task_mod.coroYield();
         }
     }
 
-    /// Swap context back to the scheduler without reënqueuing the current task.
+    /// Yield back to the scheduler without reënqueuing the current task.
     /// Used by nested `task-scope` to block the calling task until its scope completes.
     pub fn suspendCurrentTask(self: *Scheduler) void {
-        if (self.current_task) |task| {
-            _ = task_mod.swapcontext(&task.uctx, &self.scheduler_uctx);
+        if (self.current_task != null) {
+            task_mod.coroYield();
         }
     }
 
     /// Suspend the current task until `duration_ns` nanoseconds have elapsed.
-    /// Inserts the task into the sleep queue and swaps back to the scheduler.
+    /// Inserts the task into the sleep queue and yields back to the scheduler.
     pub fn sleepCurrentTask(self: *Scheduler, duration_ns: i128) void {
         if (self.current_task) |task| {
             const wake_time = self.nowNs() + duration_ns;
 
             self.sleep_queue.add(.{ .task = task, .wake_time = wake_time }) catch {};
-            _ = task_mod.swapcontext(&task.uctx, &self.scheduler_uctx);
+            task_mod.coroYield();
         }
     }
 
@@ -200,7 +374,7 @@ pub const Scheduler = struct {
     fn drainCancelledSleepers(self: *Scheduler) void {
         var i: usize = 0;
         while (i < self.sleep_queue.count()) {
-            if (self.sleep_queue.items[i].task.cancellation_phase != .none) {
+            if (self.sleep_queue.items[i].task.getCancellationPhase() != .none) {
                 const entry = self.sleep_queue.items[i];
                 _ = self.sleep_queue.removeIndex(i);
                 self.run_queue.append(self.allocator, entry.task) catch {};
@@ -217,7 +391,7 @@ pub const Scheduler = struct {
             self.multiplexer.register(fd, event) catch {};
             self.io_wait_map.put(self.allocator, fd, .{ .task = task, .event = event }) catch {};
             task.blocked_on_io_fd = fd;
-            _ = task_mod.swapcontext(&task.uctx, &self.scheduler_uctx);
+            task_mod.coroYield();
         }
     }
 
@@ -235,7 +409,7 @@ pub const Scheduler = struct {
         });
         task.blocked_on_process_pid = pid;
         task.blocked_on_process_key = key;
-        _ = task_mod.swapcontext(&task.uctx, &self.scheduler_uctx);
+        task_mod.coroYield();
     }
 
     /// Move cancelled tasks from the I/O wait map to the run queue so they
@@ -246,7 +420,7 @@ pub const Scheduler = struct {
 
         var it = self.io_wait_map.iterator();
         while (it.next()) |entry| {
-            if (entry.value_ptr.task.cancellation_phase != .none) {
+            if (entry.value_ptr.task.getCancellationPhase() != .none) {
                 removals.append(self.allocator, entry.key_ptr.*) catch {};
             }
         }
@@ -267,7 +441,7 @@ pub const Scheduler = struct {
 
         var it = self.process_wait_map.iterator();
         while (it.next()) |entry| {
-            if (entry.value_ptr.task.cancellation_phase != .none) {
+            if (entry.value_ptr.task.getCancellationPhase() != .none) {
                 removals.append(self.allocator, entry.key_ptr.*) catch {};
             }
         }
@@ -288,35 +462,38 @@ pub const Scheduler = struct {
     ///
     /// 1. Wake expired sleepers into the run queue.
     /// 2. If run queue non-empty: dequeue one task, handle cancellation or
-    ///    resume via swapcontext, handle completion. Loop back to step 1.
+    ///    resume via mco_resume, handle completion. Loop back to step 1.
     /// 3. Run queue empty: drain cancelled sleepers and I/O waiters.
     /// 4. If sleepers or I/O waiters remain: poll multiplexer with the next
     ///    sleep deadline as timeout, re-enqueue tasks whose fds are ready.
     ///    Loop back to step 1.
     pub fn runLoop(self: *Scheduler) void {
-        self.last_progress_ns = monotonicNowNs();
+        self.recordProgress();
 
         while (true) {
+            // Move any tasks pushed onto the owning worker's external queue
+            // into the local run queue before we make scheduling decisions.
+            self.drainOwnedExternal();
+            // Process cross-thread cancellation requests next so the local
+            // logic can route blocked tasks (IO/sleep/process/scope/channel)
+            // back into the run queue before the scheduling pass picks one.
+            self.drainOwnedCancellations();
+
             if (self.wakeExpiredSleepers()) {
-                self.last_progress_ns = monotonicNowNs();
+                self.recordProgress();
             }
 
             if (self.run_queue.items.len > 0) {
                 const task = self.run_queue.orderedRemove(0);
                 self.current_task = task;
 
-                // NOTE(ripta): Set `pending_entry_task` before swapcontext.
-                //              For new tasks, the entry function reads and clears it.
-                //              For resumed tasks, the variable is ignored and overwritten on the next iteration.
-                task_mod.pending_entry_task = task;
                 task.setStatus(.running);
-
-                _ = task_mod.swapcontext(&self.scheduler_uctx, &task.uctx);
+                task_mod.coroResume(task);
                 self.current_task = null;
                 switch (task.getStatus()) {
                     .completed, .failed, .cancelled => {
                         self.handleTaskDone(task);
-                        self.last_progress_ns = monotonicNowNs();
+                        self.recordProgress();
                     },
                     .running, .pending => {},
                 }
@@ -333,19 +510,43 @@ pub const Scheduler = struct {
             const has_sleepers = self.sleep_queue.count() > 0;
             const has_io_waiters = self.io_wait_map.count() > 0;
             const has_process_waiters = self.process_wait_map.count() > 0;
+            // Any task pinned to this worker that has not yet reached a
+            // terminal status is "blocked" for runLoop purposes -- it has
+            // either yielded for sleep/IO (already counted above) or is
+            // suspended awaiting a wake that will arrive on the local run
+            // queue, the local sleep queue, or the cross-thread external
+            // queue. The latter case is invisible to the per-state flags
+            // (`blocked_on_channel`, `blocked_on_scope`, ...), so without
+            // this broader check a worker can fall through `break` while a
+            // task on a sibling worker is still racing to enqueue the
+            // wake.
             const has_blocked_tasks = blk: {
+                self.all_tasks_mu.lock();
+                defer self.all_tasks_mu.unlock();
                 for (self.all_tasks.items) |task| {
                     switch (task.getStatus()) {
                         .completed, .failed, .cancelled => continue,
-                        .pending, .running => {},
+                        .pending, .running => break :blk true,
                     }
-                    if (task.blocked_on_channel != null or task.blocked_on_scope != null) break :blk true;
                 }
                 break :blk false;
             };
 
-            if (!has_sleepers and !has_io_waiters and !has_process_waiters and !has_blocked_tasks) break;
+            // Background workers do not exit on empty queues -- they sit in
+            // a blocking poll until either a cross-thread enqueue wakes
+            // them or the driver signals shutdown. Primary worker and
+            // standalone schedulers retain the original drain-and-exit
+            // behavior.
+            const background = self.isBackgroundWorker();
+            if (!background) {
+                if (!has_sleepers and !has_io_waiters and !has_process_waiters and !has_blocked_tasks) break;
+            } else {
+                if (self.shutdownObserved() and !has_sleepers and !has_io_waiters and !has_process_waiters and !has_blocked_tasks) break;
+            }
 
+            // Background workers without local work block indefinitely
+            // until a wake signal or registered I/O arrives; non-background
+            // schedulers use the sleep queue head as the natural timeout.
             var timeout: ?i128 = if (has_sleepers) blk: {
                 const next = self.sleep_queue.peek().?;
                 const now = self.nowNs();
@@ -353,9 +554,9 @@ pub const Scheduler = struct {
                 break :blk if (remaining > 0) remaining else @as(i128, 0);
             } else null;
 
-            if (self.deadlock_detect_ns) |threshold| {
+            if (self.stallThresholdNs()) |threshold| {
                 const now = monotonicNowNs();
-                const stall_remaining = threshold - (now - self.last_progress_ns);
+                const stall_remaining = threshold - (now - self.lastProgressNs());
                 const stall_timeout: i128 = if (stall_remaining > 0) stall_remaining else 0;
                 timeout = if (timeout) |t| @min(t, stall_timeout) else stall_timeout;
             }
@@ -366,7 +567,7 @@ pub const Scheduler = struct {
 
             const ready = self.multiplexer.poll(timeout) catch &.{};
             if (ready.len > 0) {
-                self.last_progress_ns = monotonicNowNs();
+                self.recordProgress();
             }
             for (ready) |ev| {
                 switch (ev) {
@@ -385,24 +586,52 @@ pub const Scheduler = struct {
                             self.run_queue.append(self.allocator, kv.value.task) catch {};
                         }
                     },
+                    .wake => {
+                        // Drain the wake fd so a future cross-thread
+                        // `signal()` can fire an edge again (edge-triggered
+                        // eventfd otherwise stays asserted forever). The
+                        // external queue itself is drained at the top of
+                        // the next iteration.
+                        self.drainOwnedWake();
+                    },
                 }
             }
 
-            if (self.deadlock_detect_ns) |threshold| {
-                const elapsed = monotonicNowNs() - self.last_progress_ns;
+            if (self.stallThresholdNs()) |threshold| {
+                const elapsed = monotonicNowNs() - self.lastProgressNs();
                 if (elapsed >= threshold) {
-                    self.emitStallDetect(threshold);
-                    self.dumpAllTasks();
-                    std.process.exit(124);
+                    self.reportStall(threshold);
                 }
             }
         }
     }
 
-    fn emitStallDetect(self: *const Scheduler, threshold_ns: i128) void {
+    /// Emit the stall diagnostic and abort. When owned by a pool, only
+    /// one worker wins the CAS race and runs the aggregated dump across
+    /// every worker; the losers return without dumping (their progress is
+    /// moot because the winner is about to `exit(124)`). Standalone
+    /// schedulers fall back to the per-scheduler dump.
+    fn reportStall(self: *Scheduler, threshold_ns: i128) void {
+        if (self.owner) |owner| {
+            if (self.ops) |ops| {
+                if (!ops.claimStallReport(owner)) return;
+                ops.emitPoolStallDetect(owner, threshold_ns);
+                ops.dumpAllPoolTasks(owner);
+                std.process.exit(124);
+            }
+        }
+        self.emitStallDetect(threshold_ns);
+        self.dumpAllTasks();
+        std.process.exit(124);
+    }
+
+    fn emitStallDetect(self: *Scheduler, threshold_ns: i128) void {
         var tw = trace.TraceWriter.init();
 
         const secs = @as(f64, @floatFromInt(@as(i64, @intCast(@min(threshold_ns, std.math.maxInt(i64)))))) / @as(f64, @floatFromInt(@as(i64, std.time.ns_per_s)));
+
+        self.all_tasks_mu.lock();
+        defer self.all_tasks_mu.unlock();
 
         var active_count: usize = 0;
         var runnable_count: usize = 0;
@@ -428,6 +657,9 @@ pub const Scheduler = struct {
     pub fn dumpAllTasks(self: *Scheduler) void {
         var tw = trace.TraceWriter.init();
 
+        self.all_tasks_mu.lock();
+        defer self.all_tasks_mu.unlock();
+
         var runnable_count: usize = 0;
         var active_count: usize = 0;
         for (self.all_tasks.items) |task| {
@@ -452,7 +684,7 @@ pub const Scheduler = struct {
         }
     }
 
-    const TaskState = enum {
+    pub const TaskState = enum {
         running,
         blocked_fd,
         blocked_process,
@@ -462,7 +694,7 @@ pub const Scheduler = struct {
         runnable,
     };
 
-    fn taskState(self: *const Scheduler, task: *const Task) TaskState {
+    pub fn taskState(self: *const Scheduler, task: *const Task) TaskState {
         if (self.current_task == task) return .running;
         if (task.blocked_on_io_fd != null) return .blocked_fd;
         if (task.blocked_on_process_pid != null) return .blocked_process;
@@ -474,7 +706,7 @@ pub const Scheduler = struct {
         return .runnable;
     }
 
-    fn dumpOneTask(self: *const Scheduler, tw: *trace.TraceWriter, task: *const Task) void {
+    pub fn dumpOneTask(self: *const Scheduler, tw: *trace.TraceWriter, task: *const Task) void {
         var buf: [4096]u8 = undefined;
         var fbs = std.io.fixedBufferStream(&buf);
         const w = fbs.writer();
@@ -539,19 +771,40 @@ pub const Scheduler = struct {
         }
     }
 
-    /// Cancel a task cooperatively. Sets `cancellation_phase` to `.pending`
-    /// and requeues the task so it resumes and unwinds through its cleanup
-    /// handlers. If the task is blocked on a channel, I/O fd, or sleeping,
-    /// it is moved to the run queue immediately. If the task is waiting on a
-    /// nested scope, we recursively cancel all children so the scope drains
-    /// and the waiting task is eventually requeued by `handleTaskDone`.
+    /// Cancel a task cooperatively. Routes the request to the task's home
+    /// worker so all per-state cleanup (IO/sleep/process/scope/channel)
+    /// runs on the thread that owns the relevant queues.
+    ///
+    /// - Local target: process inline via `cancelTaskLocal`.
+    /// - Remote target: publish `cancellation_phase = .pending`, push the
+    ///   task onto the home worker's cancellation queue, and signal its
+    ///   wake source. The home worker drains the queue at the top of its
+    ///   next loop iteration and runs `cancelTaskLocal` itself.
+    ///
+    /// Safe to call from any worker. Idempotent: re-cancelling a task
+    /// that has already observed cancellation is a no-op.
     pub fn cancelTask(self: *Scheduler, task: *Task) void {
+        const home = if (task.ctx.scheduler) |s| s else self;
+        if (home == self) {
+            self.cancelTaskLocal(task);
+        } else {
+            self.cancelTaskRemote(home, task);
+        }
+    }
+
+    /// Cancel a task whose home scheduler is `self`. Sets
+    /// `cancellation_phase` to `.pending` and routes the task back to the
+    /// run queue, unwiring any blocked-on state it currently owns. If the
+    /// task is waiting on a nested scope, the scope's children are
+    /// cancelled (each child re-enters the public `cancelTask` router so
+    /// children on other workers take the remote path).
+    pub fn cancelTaskLocal(self: *Scheduler, task: *Task) void {
         switch (task.getStatus()) {
             .completed, .failed, .cancelled => return,
             .pending, .running => {},
         }
 
-        task.cancellation_phase = .pending;
+        task.setCancellationPhase(.pending);
 
         if (task.blocked_on_channel != null) {
             self.run_queue.append(self.allocator, task) catch {};
@@ -569,12 +822,39 @@ pub const Scheduler = struct {
             task.blocked_on_process_key = null;
             self.run_queue.append(self.allocator, task) catch {};
         } else if (task.blocked_on_scope) |scope| {
+            scope.children_mu.lock();
+            defer scope.children_mu.unlock();
             for (scope.children.items) |child| {
                 self.cancelTask(child);
             }
         } else {
             self.wakeSleepingTask(task);
         }
+    }
+
+    /// Cancel a task whose home scheduler is on a different worker.
+    /// Publishes the flag, then hands the task off to the home worker's
+    /// cancellation queue so per-state cleanup runs on the owning thread.
+    fn cancelTaskRemote(self: *Scheduler, home: *Scheduler, task: *Task) void {
+        _ = self;
+        switch (task.getStatus()) {
+            .completed, .failed, .cancelled => return,
+            .pending, .running => {},
+        }
+
+        // Idempotent: skip if already cancelling.
+        if (task.getCancellationPhase() != .none) return;
+        task.setCancellationPhase(.pending);
+
+        if (home.owner) |owner| {
+            if (home.ops) |ops| {
+                ops.requestCancellation(owner, task) catch {};
+                return;
+            }
+        }
+        // Standalone test scheduler with no concurrent runLoop: process
+        // inline. Mirrors the `wakeTask` standalone fallback.
+        home.cancelTaskLocal(task);
     }
 
     /// Remove a specific task from the sleep queue and add it to the run queue.
@@ -598,10 +878,10 @@ pub const Scheduler = struct {
     /// 3. If all children in the scope are done and the scope is being awaited, re-enqueue the scope waiter.
     /// 4. Track the finished task for resource cleanup in deinit.
     fn handleTaskDone(self: *Scheduler, task: *Task) void {
-        _ = task.scope.active_children.fetchSub(1, .release);
+        const prev_children = task.scope.active_children.fetchSub(1, .acq_rel);
 
         if (task.awaiting_task) |awaiter| {
-            self.run_queue.append(self.allocator, awaiter) catch {};
+            self.wakeTask(awaiter) catch {};
         }
 
         if (task.getStatus() == .failed and task.scope.failed_error == null) {
@@ -620,11 +900,16 @@ pub const Scheduler = struct {
             //              flag is checked in the scheduler loop before resuming a task, but if a sibling
             //              is already running then it may not observe the cancellation until it yields
             //              back to the scheduler.
-            //
             task.scope.cancellation_requested.store(true, .release);
 
             // XXX(ripta): Be sure to skip the scope task since it's the coordinator and needs to observe
             //             the failure via await, but it may not be in the same scope if it's a nested scope.
+            //
+            // `cancelTask` routes siblings on other workers through their
+            // home worker's cancellation queue, so per-state cleanup
+            // happens on the owning thread.
+            task.scope.children_mu.lock();
+            defer task.scope.children_mu.unlock();
             for (task.scope.children.items) |sibling| {
                 if (sibling == task) continue;
                 if (sibling == task.scope.scope_task) continue;
@@ -632,10 +917,15 @@ pub const Scheduler = struct {
             }
         }
 
-        if (task.scope.allChildrenDone()) {
+        // Only the worker that decremented `active_children` to zero is
+        // allowed to wake the scope waiter. Reading `waiting_task` here is
+        // race-free because under M:N two completing children could both
+        // observe `allChildrenDone()` true if both checked after both
+        // decrements; the unique-winner guard prevents a double-wake.
+        if (prev_children == 1) {
             if (task.scope.waiting_task) |scope_waiter| {
-                self.run_queue.append(self.allocator, scope_waiter) catch {};
                 task.scope.waiting_task = null;
+                self.wakeTask(scope_waiter) catch {};
             }
         }
 
@@ -643,6 +933,11 @@ pub const Scheduler = struct {
             self.peak_task_stack_usage = task.peak_stack_usage;
         }
         self.finished_tasks.append(self.allocator, task) catch {};
+
+        // Drop the owning worker's active-task counter so future
+        // `pickLeastLoaded` decisions reflect the freed slot. No-op when
+        // the scheduler is standalone or unowned.
+        self.notifyOwnerTaskDone();
     }
 };
 
@@ -656,7 +951,7 @@ test "init and deinit empty scheduler" {
 
     try std.testing.expectEqual(@as(usize, 0), sched.run_queue.items.len);
     try std.testing.expect(sched.current_task == null);
-    try std.testing.expectEqual(@as(u64, 1), sched.next_task_id);
+    try std.testing.expectEqual(@as(u64, 1), sched.next_task_id.load(.acquire));
 }
 
 test "nextId increments" {
@@ -690,4 +985,39 @@ test "advanceClock advances fake time" {
     sched.clock = .{ .fake = 1_000_000_000 };
     sched.advanceClock(500_000_000);
     try std.testing.expectEqual(@as(i128, 1_500_000_000), sched.nowNs());
+}
+
+test "nextId is unique under concurrent access" {
+    var sched = try Scheduler.init(std.testing.allocator);
+    defer sched.deinit();
+
+    const Worker = struct {
+        sched: *Scheduler,
+        ids: []u64,
+
+        fn run(self: @This()) void {
+            for (self.ids) |*slot| {
+                slot.* = self.sched.nextId();
+            }
+        }
+    };
+
+    const per_thread: usize = 2_000;
+    const thread_count: usize = 4;
+    var buf: [thread_count * per_thread]u64 = undefined;
+
+    var threads: [thread_count]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| {
+        const slice = buf[i * per_thread .. (i + 1) * per_thread];
+        t.* = try std.Thread.spawn(.{}, Worker.run, .{Worker{ .sched = &sched, .ids = slice }});
+    }
+    for (threads) |t| t.join();
+
+    var seen = std.AutoHashMap(u64, void).init(std.testing.allocator);
+    defer seen.deinit();
+    for (buf) |id| {
+        const gop = try seen.getOrPut(id);
+        try std.testing.expect(!gop.found_existing);
+    }
+    try std.testing.expectEqual(@as(usize, thread_count * per_thread), seen.count());
 }
