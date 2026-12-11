@@ -4,6 +4,7 @@ const dispatch_mod = @import("../dispatch.zig");
 const pic_mod = @import("../pic.zig");
 const PolymorphicCache = pic_mod.PolymorphicCache;
 const value_mod = @import("../value.zig");
+const container_backing = @import("../container_backing.zig");
 const Instruction = value_mod.Instruction;
 const Value = value_mod.Value;
 
@@ -22,6 +23,7 @@ pub fn executeDispatchBody(ctx: *Context, body: dispatch_mod.DispatchBody) !void
 /// Auto-unwrap the top stack operand from a tagged value to its inner value.
 fn autoUnwrapTopOperand(ctx: *Context) !void {
     const val = try ctx.stack.pop();
+    defer container_backing.releaseValue(val);
     try ctx.stack.push(val.tagged.inner.*);
 }
 
@@ -30,6 +32,8 @@ fn autoUnwrapTopOperand(ctx: *Context) !void {
 fn autoUnwrapBinaryOperands(ctx: *Context, unwrap_a: bool, unwrap_b: bool) !void {
     const b = try ctx.stack.pop();
     const a = try ctx.stack.pop();
+    defer container_backing.releaseValue(a);
+    defer container_backing.releaseValue(b);
     const new_a = if (unwrap_a) a.tagged.inner.* else a;
     const new_b = if (unwrap_b) b.tagged.inner.* else b;
     try ctx.stack.push(new_a);
@@ -252,6 +256,7 @@ pub fn tryDispatchBinaryViaCmp(ctx: *Context, comptime op: enum { eq, lt, gt }) 
         }
         try executeDispatchBody(ctx, result.entry.body);
         const cmp_result = try ctx.stack.pop();
+        defer container_backing.releaseValue(cmp_result);
         const boolean = switch (cmp_result) {
             .fixnum => |cmp_val| switch (op) {
                 .eq => cmp_val == 0,
@@ -575,7 +580,7 @@ test "tryDispatchGenericWithPic hits cache on matching types" {
     try ctx.stack.push(.{ .fixnum = 1 });
     try ctx.stack.push(.{ .fixnum = 2 });
     _ = try tryDispatchGenericById(&ctx, dispatch_id, &cache);
-    _ = try ctx.stack.pop();
+    try ctx.stack.popAndRelease();
 
     // Second call: should hit cache (same types)
     try ctx.stack.push(.{ .fixnum = 10 });
@@ -607,7 +612,7 @@ test "tryDispatchGenericWithPic invalidates on generation change" {
     try ctx.stack.push(.{ .fixnum = 1 });
     try ctx.stack.push(.{ .fixnum = 2 });
     _ = try tryDispatchGenericById(&ctx, add_id, &cache);
-    _ = try ctx.stack.pop();
+    try ctx.stack.popAndRelease();
 
     const gen_before = cache.generation;
 

@@ -16,6 +16,7 @@ const helpers = @import("helpers.zig");
 const markers_mod = @import("markers.zig");
 const struct_field_spec = @import("struct_field_spec.zig");
 const dispatch_mod = @import("../dispatch.zig");
+const container_backing = @import("../container_backing.zig");
 
 const types_mod = @import("types.zig");
 const Primitive = types_mod.Primitive;
@@ -82,6 +83,7 @@ fn nativeDefineVirtual(ctx: *Context) anyerror!void {
     // Clone the map so each virtual type gets its own descriptor,
     // since parse-time literals like M{ } are shared across invocations.
     const desc_val = try ctx.stack.pop();
+    defer container_backing.releaseValue(desc_val);
     const src_map: *MutableMap = switch (desc_val) {
         .mutable_map => |m| m,
         else => {
@@ -90,19 +92,19 @@ fn nativeDefineVirtual(ctx: *Context) anyerror!void {
         },
     };
     const descriptor_flags = value_mod.DescriptorFlags{
-        .numeric = if (src_map.get("numeric")) |v| switch (v) {
+        .numeric = if (src_map.map.get("numeric")) |v| switch (v) {
             .boolean => |b| b,
             else => true,
         } else false,
-        .exact = if (src_map.get("exact")) |v| switch (v) {
+        .exact = if (src_map.map.get("exact")) |v| switch (v) {
             .boolean => |b| b,
             else => true,
         } else false,
-        .integer = if (src_map.get("integer")) |v| switch (v) {
+        .integer = if (src_map.map.get("integer")) |v| switch (v) {
             .boolean => |b| b,
             else => true,
         } else false,
-        .mutable = if (src_map.get("mutable")) |v| switch (v) {
+        .mutable = if (src_map.map.get("mutable")) |v| switch (v) {
             .boolean => |b| b,
             else => true,
         } else false,
@@ -115,7 +117,7 @@ fn nativeDefineVirtual(ctx: *Context) anyerror!void {
         .{ .virtual = .{} },
         descriptor_flags,
     );
-    const inner_type_raw = src_map.get("inner-type") orelse return error.MissingField;
+    const inner_type_raw = src_map.map.get("inner-type") orelse return error.MissingField;
     const inner_type_val = switch (inner_type_raw) {
         .array => |arr| blk: {
             if (arr.len != 1) {
@@ -199,7 +201,7 @@ fn nativeDefineVirtual(ctx: *Context) anyerror!void {
             try ctx.registerTypeDescriptor(name, desc_map);
         },
         .mutable_map => |struct_desc| {
-            const fields_val = struct_desc.get("fields") orelse return error.MissingField;
+            const fields_val = struct_desc.map.get("fields") orelse return error.MissingField;
             const fields_array = switch (fields_val) {
                 .array => |arr| arr,
                 else => {
@@ -210,7 +212,7 @@ fn nativeDefineVirtual(ctx: *Context) anyerror!void {
             const parsed_fields = try struct_field_spec.parse(alloc, ctx, fields_array, "virtual{");
             const fields_slice = parsed_fields.names;
             const field_types_slice = parsed_fields.types;
-            const inner_mutable = if (struct_desc.get("mutable")) |v| switch (v) {
+            const inner_mutable = if (struct_desc.map.get("mutable")) |v| switch (v) {
                 .boolean => |b| b,
                 else => false,
             } else false;
@@ -325,7 +327,10 @@ fn virtualWrapHelper(ctx: *Context) anyerror!void {
     const inner = try alloc.create(Value);
     inner.* = val;
 
-    try ctx.stack.push(.{ .tagged = .{ .tag = vt, .inner = inner } });
+    // `val` was popped (ownership transferred); wrapping it in the tagged
+    // makes the tagged its owner. pushMoved transfers that baseline to the
+    // slot without an extra retain.
+    try ctx.stack.pushMoved(.{ .tagged = .{ .tag = vt, .inner = inner } });
 }
 
 /// Trampoline helper ( tagged tv -- value )
@@ -339,13 +344,18 @@ fn virtualUnwrapHelper(ctx: *Context) anyerror!void {
     switch (val) {
         .tagged => |t| {
             if (t.tag == vt) {
-                try ctx.stack.push(t.inner.*);
+                // The consumed wrapper owns its inner value; unwrapping
+                // transfers that ownership to the new stack slot, so move
+                // the inner out rather than taking a second reference.
+                try ctx.stack.pushMoved(t.inner.*);
             } else {
+                container_backing.releaseValue(val);
                 helpers.setErrorContext(ctx, "expected {s}, got {s}", .{ vt.name, t.tag.name });
                 return error.TypeMismatch;
             }
         },
         else => {
+            container_backing.releaseValue(val);
             helpers.setErrorContext(ctx, "expected {s}, got {s}", .{ vt.name, helpers.valueTypeName(val) });
             return error.TypeMismatch;
         },
@@ -360,6 +370,7 @@ fn virtualTypePredicateHelper(ctx: *Context) anyerror!void {
     const vt = tv.virtual_type.?;
 
     const val = try ctx.stack.pop();
+    defer container_backing.releaseValue(val);
     const is_match = switch (val) {
         .tagged => |t| t.tag == vt,
         else => false,
@@ -472,7 +483,9 @@ fn virtualStructWrapHelper(ctx: *Context) anyerror!void {
     const inner = try alloc.create(Value);
     inner.* = .{ .struct_instance = instance };
 
-    try ctx.stack.push(.{ .tagged = .{ .tag = vt, .inner = inner } });
+    // Fields were popped (ownership transferred); the tagged value inherits
+    // that ownership, so move it onto the stack without an extra retain.
+    try ctx.stack.pushMoved(.{ .tagged = .{ .tag = vt, .inner = inner } });
 }
 
 /// Trampoline helper ( tagged tv -- field1..fieldN )
@@ -481,6 +494,9 @@ fn virtualStructUnwrapHelper(ctx: *Context) anyerror!void {
     const vt = tv.virtual_type.?;
 
     const val = try ctx.stack.pop();
+    // The popped tagged value is consumed; release it on every path. The
+    // pushed fields take their own owning reference via push.
+    defer container_backing.releaseValue(val);
     switch (val) {
         .tagged => |t| {
             if (t.tag != vt) {
@@ -521,6 +537,9 @@ fn virtualStructToHashHelper(ctx: *Context) anyerror!void {
     };
 
     const val = try ctx.stack.pop();
+    // The popped tagged value is consumed; release it on every path. Pushing
+    // the resulting hash retains every field value it stores.
+    defer container_backing.releaseValue(val);
     switch (val) {
         .tagged => |t| {
             if (t.tag != vt) {
@@ -567,6 +586,8 @@ fn virtualStructHashWrapHelper(ctx: *Context) anyerror!void {
     };
 
     const val = try ctx.stack.pop();
+    // The popped hash is consumed by this word; release it on every path.
+    defer container_backing.releaseValue(val);
     const hash = switch (val) {
         .hash => |h| h,
         else => {
@@ -588,6 +609,10 @@ fn virtualStructHashWrapHelper(ctx: *Context) anyerror!void {
         };
     }
 
+    // Fields are borrowed from the source hash; retain each so the tagged
+    // instance becomes an independent owner before the hash is released above.
+    container_backing.retainValues(field_values);
+
     const instance = try alloc.create(StructInstance);
     instance.* = .{
         .struct_type = st,
@@ -597,7 +622,7 @@ fn virtualStructHashWrapHelper(ctx: *Context) anyerror!void {
     const inner = try alloc.create(Value);
     inner.* = .{ .struct_instance = instance };
 
-    try ctx.stack.push(.{ .tagged = .{ .tag = vt, .inner = inner } });
+    try ctx.stack.pushMoved(.{ .tagged = .{ .tag = vt, .inner = inner } });
 }
 
 /// >NAME: ( hash -- tagged ) - hash-based wrap for struct-backed virtuals
@@ -721,27 +746,32 @@ fn typedValidateAndPromote(ctx: *Context) anyerror!void {
 
     const val = try ctx.stack.pop();
 
+    // Each branch re-stores the popped value (or a freshly promoted
+    // replacement) into the slot it came from, so transfer ownership via
+    // pushMoved rather than taking a second owning reference.
     const params = vt.type_params orelse {
-        try ctx.stack.push(val);
+        try ctx.stack.pushMoved(val);
         return;
     };
     if (params.len == 0) {
-        try ctx.stack.push(val);
+        try ctx.stack.pushMoved(val);
         return;
     }
 
     const expected_tv = params[0];
     const actual_tv = dispatch_mod.dispatchTypeValue(val, ctx);
     if (actual_tv == expected_tv) {
-        try ctx.stack.push(val);
+        try ctx.stack.pushMoved(val);
         return;
     }
 
     if (tryPromoteElement(alloc, val, expected_tv.name)) |promoted| {
-        try ctx.stack.push(promoted);
+        container_backing.releaseValue(val);
+        try ctx.stack.pushMoved(promoted);
         return;
     }
 
+    container_backing.releaseValue(val);
     helpers.setErrorContext(ctx, "{s} element has type {s}, expected {s}", .{ vt.name, actual_tv.name, expected_tv.name });
     return error.TypeMismatch;
 }
@@ -756,21 +786,24 @@ fn typedValidateSeqElements(ctx: *Context) anyerror!void {
 
     const seq = try ctx.stack.pop();
 
+    // Like typedValidateAndPromote, every branch re-stores the popped
+    // sequence (or an in-place-promoted version of it) into its slot, so
+    // transfer ownership via pushMoved instead of retaining again.
     const params = vt.type_params orelse {
-        try ctx.stack.push(seq);
+        try ctx.stack.pushMoved(seq);
         return;
     };
     if (params.len == 0) {
-        try ctx.stack.push(seq);
+        try ctx.stack.pushMoved(seq);
         return;
     }
 
     const expected_tv = params[0];
     const items: []const Value = switch (seq) {
         .array => |arr| arr,
-        .vector => |v| v.items,
+        .vector => |v| v.list.items,
         else => {
-            try ctx.stack.push(seq);
+            try ctx.stack.pushMoved(seq);
             return;
         },
     };
@@ -797,15 +830,16 @@ fn typedValidateSeqElements(ctx: *Context) anyerror!void {
 
     if (promoted_items) |pi| {
         switch (seq) {
-            .array => try ctx.stack.push(.{ .array = pi.items }),
+            .array => try ctx.stack.pushMoved(.{ .array = pi.items }),
             .vector => |v| {
-                v.items = pi.items;
-                try ctx.stack.push(.{ .vector = v });
+                v.list.items = pi.items;
+                v.list.capacity = pi.capacity;
+                try ctx.stack.pushMoved(.{ .vector = v });
             },
-            else => try ctx.stack.push(seq),
+            else => try ctx.stack.pushMoved(seq),
         }
     } else {
-        try ctx.stack.push(seq);
+        try ctx.stack.pushMoved(seq);
     }
 }
 
@@ -823,6 +857,10 @@ fn typedNthMutDispatch(ctx: *Context) anyerror!void {
     var elem = try ctx.stack.pop();
     const n = try ctx.stack.pop();
     const typed_vec = try ctx.stack.pop();
+    // The consumed typed vector still owns its inner backing. The rewrap
+    // below reuses the same mutated backing and takes a fresh owning
+    // reference, so release this slot's reference when the helper returns.
+    defer container_backing.releaseValue(typed_vec);
 
     // Validate and promote element
     if (vt.type_params) |params| {
@@ -856,7 +894,7 @@ fn typedNthMutDispatch(ctx: *Context) anyerror!void {
     const result_vec = try ctx.stack.pop();
     const inner = try alloc.create(Value);
     inner.* = result_vec;
-    try ctx.stack.push(.{ .tagged = .{ .tag = vt, .inner = inner } });
+    try ctx.stack.pushMoved(.{ .tagged = .{ .tag = vt, .inner = inner } });
 }
 
 /// Native dispatch helper for @set! on typed mutable maps.
@@ -870,6 +908,9 @@ fn typedAtSetMutDispatch(ctx: *Context) anyerror!void {
     var new_value = try ctx.stack.pop();
     const key = try ctx.stack.pop();
     const typed_mmap = try ctx.stack.pop();
+    // The rewrap reuses the same mutated backing and takes a fresh owning
+    // reference, so release this consumed slot's reference on return.
+    defer container_backing.releaseValue(typed_mmap);
 
     // Validate and promote value
     if (vt.type_params) |params| {
@@ -903,7 +944,7 @@ fn typedAtSetMutDispatch(ctx: *Context) anyerror!void {
     const result_mmap = try ctx.stack.pop();
     const inner = try alloc.create(Value);
     inner.* = result_mmap;
-    try ctx.stack.push(.{ .tagged = .{ .tag = vt, .inner = inner } });
+    try ctx.stack.pushMoved(.{ .tagged = .{ .tag = vt, .inner = inner } });
 }
 
 /// Native dispatch helper for @remove! on typed mutable maps.
@@ -916,6 +957,9 @@ fn typedAtRemoveMutDispatch(ctx: *Context) anyerror!void {
 
     const key = try ctx.stack.pop();
     const typed_mmap = try ctx.stack.pop();
+    // The rewrap reuses the same mutated backing and takes a fresh owning
+    // reference, so release this consumed slot's reference on return.
+    defer container_backing.releaseValue(typed_mmap);
 
     // Unwrap typed mmap to raw mmap, push raw-mmap key for @remove!
     try ctx.stack.push(typed_mmap.tagged.inner.*);
@@ -932,7 +976,7 @@ fn typedAtRemoveMutDispatch(ctx: *Context) anyerror!void {
     const result_mmap = try ctx.stack.pop();
     const inner = try alloc.create(Value);
     inner.* = result_mmap;
-    try ctx.stack.push(.{ .tagged = .{ .tag = vt, .inner = inner } });
+    try ctx.stack.pushMoved(.{ .tagged = .{ .tag = vt, .inner = inner } });
 }
 
 /// Native dispatch helper for freeze on typed vectors.
@@ -945,6 +989,9 @@ fn typedFreezeDispatch(ctx: *Context) anyerror!void {
     const vt = tv.virtual_type.?;
 
     const typed_vec = try ctx.stack.pop();
+    // freeze consumes the typed vector and produces a fresh typed array;
+    // release the consumed wrapper's owning reference on return.
+    defer container_backing.releaseValue(typed_vec);
 
     // Unwrap tagged vec to raw vec
     const raw_vec = typed_vec.tagged.inner.*;
@@ -957,7 +1004,7 @@ fn typedFreezeDispatch(ctx: *Context) anyerror!void {
     };
 
     // Dupe items to create raw array
-    const items = try alloc.dupe(Value, vec.items);
+    const items = try alloc.dupe(Value, vec.list.items);
 
     // Construct target type name: "array(" ++ elem_type ++ ")"
     const params = vt.type_params orelse {
@@ -1037,7 +1084,9 @@ fn virtualParameterizedWrapHelper(ctx: *Context) anyerror!void {
     const inner = try alloc.create(Value);
     inner.* = val;
 
-    try ctx.stack.push(.{ .tagged = .{ .tag = vt, .inner = inner } });
+    // `val` was popped (ownership transferred); the tagged becomes its
+    // owner via pushMoved without an extra retain.
+    try ctx.stack.pushMoved(.{ .tagged = .{ .tag = vt, .inner = inner } });
 }
 
 /// >NAME: ( value -- tagged ) - validating wrap for parameterized types
@@ -1079,6 +1128,7 @@ fn nativeDefineParameterizedType(ctx: *Context) anyerror!void {
     };
 
     const desc_val = try ctx.stack.pop();
+    defer container_backing.releaseValue(desc_val);
     const desc_map: *MutableMap = switch (desc_val) {
         .mutable_map => |m| m,
         else => {
@@ -1087,7 +1137,7 @@ fn nativeDefineParameterizedType(ctx: *Context) anyerror!void {
         },
     };
 
-    const base_type_val = desc_map.get("inner-type") orelse {
+    const base_type_val = desc_map.map.get("inner-type") orelse {
         helpers.setErrorContext(ctx, "define-parameterized-type descriptor missing 'inner-type' field", .{});
         return error.MissingField;
     };
@@ -1099,7 +1149,7 @@ fn nativeDefineParameterizedType(ctx: *Context) anyerror!void {
         },
     };
 
-    const elem_type_val = desc_map.get("element-type") orelse {
+    const elem_type_val = desc_map.map.get("element-type") orelse {
         helpers.setErrorContext(ctx, "define-parameterized-type descriptor missing 'element-type' field", .{});
         return error.MissingField;
     };

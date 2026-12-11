@@ -1,4 +1,4 @@
-.PHONY: all build release run fmt test test-threads-1 test-threads-auto unit-test integration-test eager-test fmt-test lsp-test aot-test aot-run aot-interpreter-strip-check bail-stats update-golden update-fmt-golden update-aot-golden update-lsp-golden benchmark benchmark-fib benchmark-quotation benchmark-ffi-gen-filter profiles build-example clean help docs docker-build docker-test
+.PHONY: all build release run fmt test test-threads-1 test-threads-auto unit-test integration-test eager-test fmt-test leak-goldens-check lsp-test aot-test aot-run aot-interpreter-strip-check bail-stats update-golden update-fmt-golden update-aot-golden update-lsp-golden benchmark benchmark-fib benchmark-quotation benchmark-ffi-gen-filter profiles build-example clean help docs docker-build docker-test
 
 export DEVELOPER_DIR := /Library/Developer/CommandLineTools
 SHELL := /bin/bash
@@ -33,6 +33,12 @@ ZIG_PREFIX ?= zig-out
 DOCKER_IMAGE ?= gcr.io/$(GCP_PROJECT_ID)/zag:v0.15.2
 TEST_FILTER_ARG = $(if $(TEST_FILTER),-Dtest-filter=$(TEST_FILTER))
 
+# Optional CPU target for the build. Empty selects the Zig default (baseline
+# CPU for the native arch); set ZIG_CPU=native to enable host CPU features such
+# as the SIMD paths inside std.mem.indexOf.
+ZIG_CPU ?=
+ZIG_CPU_ARG = $(if $(ZIG_CPU),-Dcpu=$(ZIG_CPU))
+
 # Within each zig build invocation, the build runner parallelizes independent
 # test steps automatically. JOBS controls the zig build runner thread count.
 # Tests marked .serial=true in their .zon metadata, e.g., HTTP server tests,
@@ -43,10 +49,10 @@ ZIG_JOBS_ARG = -j$(JOBS)
 all: build test
 
 build: ## Build the project (default)
-	$(ZIG) build --prefix $(ZIG_PREFIX)
+	$(ZIG) build --prefix $(ZIG_PREFIX) $(ZIG_CPU_ARG)
 
 release: ## Build with optimizations
-	$(ZIG) build --release=fast --prefix $(ZIG_PREFIX)
+	$(ZIG) build --release=fast --prefix $(ZIG_PREFIX) $(ZIG_CPU_ARG)
 
 run: build ## Build and run the 1z interpreter
 	./$(ZIG_PREFIX)/bin/1z $(ARGS)
@@ -55,7 +61,14 @@ fmt: build ## Format zig and 1z source files
 	timeout $(TARGET_TIMEOUT) $(ZIG) fmt src/ build.zig
 	timeout $(TARGET_TIMEOUT) ./$(ZIG_PREFIX)/bin/1z fmt $$(find . \( -path './.zig-cache' -o -path './$(ZIG_PREFIX)' \) -prune -o -name '*.1z' -print)
 
-test: test-threads-1 test-threads-auto ## Run all tests under both --threads=1 and --threads=auto
+test: leak-goldens-check test-threads-1 test-threads-auto ## Run all tests under both --threads=1 and --threads=auto
+
+leak-goldens-check: ## Fail if any test golden has baked-in GPA leak text
+	@if grep -rl 'error(gpa)' tests/ --include='*.golden'; then \
+		echo "FAIL: GPA leak text baked into the golden(s) above; a leaking test is being masked"; \
+		exit 1; \
+	fi
+	@echo "PASS: no GPA leak text in golden files"
 
 test-threads-1: ## Run all tests with default --threads=1 for integration tests
 	timeout $(TARGET_TIMEOUT) $(ZIG) build test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT)
@@ -90,9 +103,6 @@ eager-test: ## Run integration tests with eager compilation
 
 fmt-test: ## Run formatter tests
 	timeout $(TARGET_TIMEOUT) $(ZIG) build fmt-test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT) $(TEST_FILTER_ARG)
-
-lint: ## Check src/ and lib/ comments for em-dash and prose double-dash usage
-	./scripts/lint-dashes.sh
 
 aot-run: build ## AOT-compile and run a 1z file (FILE= ARGS= AOT_TIMEOUT=10)
 	$(eval _aot_tmp := $(shell mktemp /tmp/1z-aot-run-XXXXXX))
@@ -233,3 +243,6 @@ docker-build: ## Build the project inside Docker (Linux)
 
 docker-test: ## Run integration tests inside a Docker container
 	docker run --rm gcr.io/$(GCP_PROJECT_ID)/1z make integration-test
+
+lint-dashes: ## Check src/ and lib/ comments for em-dash and prose double-dash usage
+	./scripts/lint-dashes.sh

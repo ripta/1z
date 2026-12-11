@@ -51,14 +51,21 @@ fn seqToArrayIter(seq: Value, alloc: Allocator) !?*Iterator {
 }
 
 const arithmetic = @import("arithmetic.zig");
+const container_backing = @import("../container_backing.zig");
 
 /// Materialize any iterable to a mutable []Value for in-place sorting.
+///
+/// The returned slice owns one reference per element: array and sequence
+/// sources retain their copied elements, and the iterator source forwards the
+/// owned references its `next` already yields. The caller owns the slice and
+/// must release each element once (typically after pushing the result array).
 fn collectToMutableArray(in_seq: Value, ctx: *Context, alloc: Allocator) ![]Value {
     const seq = unwrapBaseType(in_seq);
     switch (seq) {
         .array => |arr| {
             const result = alloc.alloc(Value, arr.len) catch return error.OutOfMemory;
             @memcpy(result, arr);
+            container_backing.retainValues(result);
             return result;
         },
         .iterator => |iter| {
@@ -68,7 +75,11 @@ fn collectToMutableArray(in_seq: Value, ctx: *Context, alloc: Allocator) ![]Valu
             }
             return list.items;
         },
-        .string, .vector, .byte_array, .set => return try sequenceToValues(seq, alloc),
+        .string, .vector, .byte_array, .set => {
+            const result = try sequenceToValues(seq, alloc);
+            container_backing.retainValues(result);
+            return result;
+        },
         else => {
             setErrorContext(ctx, "expected sequence, got {s}", .{valueTypeName(seq)});
             return error.TypeMismatch;
@@ -106,11 +117,15 @@ fn sortCompareFn(sort_ctx: *SortContext, a: Value, b: Value) bool {
 fn nativeSort(ctx: *Context) anyerror!void {
     const quot = try popQuotation(ctx);
     const seq = try ctx.stack.pop();
+    defer container_backing.releaseValue(seq);
     const alloc = ctx.quotationAllocator();
 
+    // collectToMutableArray hands back owned elements; pushing the result array
+    // retains them again, so release our owning references afterwards.
     const items = try collectToMutableArray(seq, ctx, alloc);
     if (items.len <= 1) {
         try ctx.stack.push(.{ .array = items });
+        container_backing.releaseValues(items);
         return;
     }
 
@@ -120,8 +135,12 @@ fn nativeSort(ctx: *Context) anyerror!void {
         .err = null,
     };
     std.mem.sort(Value, items, &sort_ctx, sortCompareFn);
-    if (sort_ctx.err) |e| return e;
+    if (sort_ctx.err) |e| {
+        container_backing.releaseValues(items);
+        return e;
+    }
     try ctx.stack.push(.{ .array = items });
+    container_backing.releaseValues(items);
 }
 
 const SortByContext = struct {
@@ -177,11 +196,15 @@ fn sortByKeyCompareFn(sort_ctx: *SortByContext, a_idx: usize, b_idx: usize) bool
 fn nativeSortBy(ctx: *Context) anyerror!void {
     const quot = try popQuotation(ctx);
     const seq = try ctx.stack.pop();
+    defer container_backing.releaseValue(seq);
     const alloc = ctx.quotationAllocator();
 
+    // collectToMutableArray hands back owned elements; the result array retains
+    // them again on push, so release our owning references afterwards.
     const items = try collectToMutableArray(seq, ctx, alloc);
     if (items.len == 0) {
         try ctx.stack.push(.{ .array = items });
+        container_backing.releaseValues(items);
         return;
     }
 
@@ -207,6 +230,8 @@ fn nativeSortBy(ctx: *Context) anyerror!void {
         if (e == error.NotComparable) {
             setErrorContext(ctx, "keys are not comparable", .{});
         }
+        container_backing.releaseValues(keys);
+        container_backing.releaseValues(items);
         return e;
     }
 
@@ -215,6 +240,10 @@ fn nativeSortBy(ctx: *Context) anyerror!void {
         result[dst_idx] = items[src_idx];
     }
     try ctx.stack.push(.{ .array = result });
+    // The keys are owned quotation outputs; drop them, and drop our ownership of
+    // items now that the pushed result array holds the elements.
+    container_backing.releaseValues(keys);
+    container_backing.releaseValues(items);
 }
 
 const SequenceIterator = sequence.SequenceIterator;
@@ -238,32 +267,38 @@ fn nativeLenString(ctx: *Context) anyerror!void {
 
 fn nativeLenArray(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
+    defer container_backing.releaseValue(val);
     try ctx.stack.push(.{ .fixnum = @intCast(val.array.len) });
 }
 
 fn nativeLenVector(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
-    try ctx.stack.push(.{ .fixnum = @intCast(val.vector.items.len) });
+    defer container_backing.releaseValue(val);
+    try ctx.stack.push(.{ .fixnum = @intCast(val.vector.list.items.len) });
 }
 
 fn nativeLenByteArray(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
+    defer container_backing.releaseValue(val);
     try ctx.stack.push(.{ .fixnum = @intCast(val.byte_array.slice().len) });
 }
 
 fn nativeLenSet(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
+    defer container_backing.releaseValue(val);
     try ctx.stack.push(.{ .fixnum = @intCast(val.set.count()) });
 }
 
 fn nativeLenHash(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
+    defer container_backing.releaseValue(val);
     try ctx.stack.push(.{ .fixnum = @intCast(val.hash.count()) });
 }
 
 fn nativeLenMutableMap(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
-    try ctx.stack.push(.{ .fixnum = @intCast(val.mutable_map.count()) });
+    defer container_backing.releaseValue(val);
+    try ctx.stack.push(.{ .fixnum = @intCast(val.mutable_map.map.count()) });
 }
 
 fn nativeLenModule(ctx: *Context) anyerror!void {
@@ -293,6 +328,7 @@ fn nativeNthString(ctx: *Context) anyerror!void {
 fn nativeNthArray(ctx: *Context) anyerror!void {
     const b = try ctx.stack.pop();
     const a = try ctx.stack.pop();
+    defer container_backing.releaseValue(a);
     const index = b.fixnum;
     if (index < 0) {
         setErrorContext(ctx, "negative index {d}", .{index});
@@ -310,6 +346,7 @@ fn nativeNthArray(ctx: *Context) anyerror!void {
 fn nativeNthVector(ctx: *Context) anyerror!void {
     const b = try ctx.stack.pop();
     const a = try ctx.stack.pop();
+    defer container_backing.releaseValue(a);
     const index = b.fixnum;
     if (index < 0) {
         setErrorContext(ctx, "negative index {d}", .{index});
@@ -317,16 +354,18 @@ fn nativeNthVector(ctx: *Context) anyerror!void {
     }
     const idx: usize = @intCast(index);
     const v = a.vector;
-    if (idx >= v.items.len) {
-        setErrorContext(ctx, "index {d} out of bounds for vector of length {d}", .{ idx, v.items.len });
+    if (idx >= v.list.items.len) {
+        const vec_len = v.list.items.len;
+        setErrorContext(ctx, "index {d} out of bounds for vector of length {d}", .{ idx, vec_len });
         return error.IndexOutOfBounds;
     }
-    try ctx.stack.push(v.items[idx]);
+    try ctx.stack.push(v.list.items[idx]);
 }
 
 fn nativeNthByteArray(ctx: *Context) anyerror!void {
     const b = try ctx.stack.pop();
     const a = try ctx.stack.pop();
+    defer container_backing.releaseValue(a);
     const index = b.fixnum;
     if (index < 0) {
         setErrorContext(ctx, "negative index {d}", .{index});
@@ -355,6 +394,7 @@ fn nativeFirstString(ctx: *Context) anyerror!void {
 
 fn nativeFirstArray(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
+    defer container_backing.releaseValue(val);
     const a = val.array;
     if (a.len == 0) {
         setErrorContext(ctx, "empty array", .{});
@@ -365,16 +405,18 @@ fn nativeFirstArray(ctx: *Context) anyerror!void {
 
 fn nativeFirstVector(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
+    defer container_backing.releaseValue(val);
     const v = val.vector;
-    if (v.items.len == 0) {
+    if (v.list.items.len == 0) {
         setErrorContext(ctx, "empty vector", .{});
         return error.EmptySequence;
     }
-    try ctx.stack.push(v.items[0]);
+    try ctx.stack.push(v.list.items[0]);
 }
 
 fn nativeFirstByteArray(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
+    defer container_backing.releaseValue(val);
     const b = val.byte_array;
     const bytes = b.slice();
     if (bytes.len == 0) {
@@ -400,6 +442,7 @@ fn nativeLastString(ctx: *Context) anyerror!void {
 
 fn nativeLastArray(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
+    defer container_backing.releaseValue(val);
     const a = val.array;
     if (a.len == 0) {
         setErrorContext(ctx, "empty array", .{});
@@ -410,16 +453,18 @@ fn nativeLastArray(ctx: *Context) anyerror!void {
 
 fn nativeLastVector(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
+    defer container_backing.releaseValue(val);
     const v = val.vector;
-    if (v.items.len == 0) {
+    if (v.list.items.len == 0) {
         setErrorContext(ctx, "empty vector", .{});
         return error.EmptySequence;
     }
-    try ctx.stack.push(v.items[v.items.len - 1]);
+    try ctx.stack.push(v.list.items[v.list.items.len - 1]);
 }
 
 fn nativeLastByteArray(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
+    defer container_backing.releaseValue(val);
     const b = val.byte_array;
     const bytes = b.slice();
     if (bytes.len == 0) {
@@ -603,11 +648,13 @@ fn nativeNthMut(ctx: *Context) anyerror!void {
         }
     }
 
-    var value = try ctx.stack.pop();
+    const value = try ctx.stack.pop();
     const index = try popFixnum(ctx);
     const seq = try ctx.stack.pop();
 
     if (index < 0) {
+        container_backing.releaseValue(value);
+        container_backing.releaseValue(seq);
         setErrorContext(ctx, "negative index {d}", .{index});
         return error.IndexOutOfBounds;
     }
@@ -615,41 +662,71 @@ fn nativeNthMut(ctx: *Context) anyerror!void {
 
     switch (seq) {
         .vector => |v| {
-            if (idx >= v.items.len) {
-                setErrorContext(ctx, "index {d} out of bounds for vector of length {d}", .{ idx, v.items.len });
+            v.header.lock();
+            if (idx >= v.list.items.len) {
+                const vec_len = v.list.items.len;
+                v.header.unlock();
+                container_backing.releaseValue(value);
+                container_backing.releaseValue(.{ .vector = v });
+                setErrorContext(ctx, "index {d} out of bounds for vector of length {d}", .{ idx, vec_len });
                 return error.IndexOutOfBounds;
             }
-            if (ctx.parent_context != null) value = tasks.deepCopyValue(value, ctx.containerAllocator()) catch return error.OutOfMemory;
-            v.items[idx] = value;
-            try ctx.stack.push(.{ .vector = v });
+            const prior = v.list.items[idx];
+            v.list.items[idx] = value;
+            v.header.unlock();
+            container_backing.releaseValue(prior);
+            ctx.stack.pushMoved(.{ .vector = v }) catch |err| {
+                container_backing.releaseValue(.{ .vector = v });
+                return err;
+            };
         },
         .byte_array => |b| {
+            b.header.lock();
             const bytes = b.slice();
             if (idx >= bytes.len) {
-                setErrorContext(ctx, "index {d} out of bounds for byte-array of length {d}", .{ idx, bytes.len });
+                const ba_len = bytes.len;
+                b.header.unlock();
+                container_backing.releaseValue(value);
+                container_backing.releaseValue(seq);
+                setErrorContext(ctx, "index {d} out of bounds for byte-array of length {d}", .{ idx, ba_len });
                 return error.IndexOutOfBounds;
             }
             const byte_val: u8 = switch (value) {
                 .fixnum => |i| blk: {
                     if (i < 0 or i > 255) {
+                        b.header.unlock();
+                        container_backing.releaseValue(value);
+                        container_backing.releaseValue(seq);
                         setErrorContext(ctx, "#nth! byte value {d} out of range 0-255", .{i});
                         return error.FixnumOverflow;
                     }
                     break :blk @intCast(i);
                 },
                 else => {
+                    b.header.unlock();
+                    container_backing.releaseValue(value);
+                    container_backing.releaseValue(seq);
                     setErrorContext(ctx, "#nth! on byte-array requires fixnum value 0-255, got {s}", .{valueTypeName(value)});
                     return error.TypeMismatch;
                 },
             };
             bytes[idx] = byte_val;
-            try ctx.stack.push(.{ .byte_array = b });
+            b.header.unlock();
+            container_backing.releaseValue(value);
+            ctx.stack.pushMoved(.{ .byte_array = b }) catch |err| {
+                container_backing.releaseValue(.{ .byte_array = b });
+                return err;
+            };
         },
         .array, .string => {
+            container_backing.releaseValue(value);
+            container_backing.releaseValue(seq);
             setErrorContext(ctx, "cannot mutate immutable {s}", .{valueTypeName(seq)});
             return error.TypeMismatch;
         },
         else => {
+            container_backing.releaseValue(value);
+            container_backing.releaseValue(seq);
             setErrorContext(ctx, "expected mutable sequence, got {s}", .{valueTypeName(seq)});
             return error.TypeMismatch;
         },
@@ -684,6 +761,9 @@ pub fn nativeLast(ctx: *Context) anyerror!void {
 pub fn nativeEach(ctx: *Context) anyerror!void {
     const quot = try popQuotation(ctx);
     const raw_seq = try ctx.stack.pop();
+    // The iterator below borrows the container and is fully consumed before
+    // this scope exits, so releasing the source on exit is safe.
+    defer container_backing.releaseValue(raw_seq);
     const alloc = ctx.quotationAllocator();
     const seq = unwrapBaseType(raw_seq);
 
@@ -691,6 +771,9 @@ pub fn nativeEach(ctx: *Context) anyerror!void {
         while (try seq.iterator.next(ctx)) |elem| {
             try ctx.stack.push(elem);
             try ctx.executeQuotationWithFrame(quot);
+            // The iterator yield is owned; the quotation consumed the pushed
+            // copy, so drop the yield's reference here.
+            container_backing.releaseValue(elem);
         }
         return;
     }
@@ -709,6 +792,7 @@ pub fn nativeEach(ctx: *Context) anyerror!void {
 pub fn nativeEachIndex(ctx: *Context) anyerror!void {
     const quot = try popQuotation(ctx);
     const raw_seq = try ctx.stack.pop();
+    defer container_backing.releaseValue(raw_seq);
     const alloc = ctx.quotationAllocator();
     const seq = unwrapBaseType(raw_seq);
     var idx: i64 = 0;
@@ -718,6 +802,7 @@ pub fn nativeEachIndex(ctx: *Context) anyerror!void {
             try ctx.stack.push(elem);
             try ctx.stack.push(.{ .fixnum = idx });
             try ctx.executeQuotationWithFrame(quot);
+            container_backing.releaseValue(elem);
             idx += 1;
         }
         return;
@@ -742,6 +827,10 @@ pub fn nativeEachIndex(ctx: *Context) anyerror!void {
 pub fn nativeMap(ctx: *Context) anyerror!void {
     const quot = try popQuotation(ctx);
     const seq = try ctx.stack.pop();
+    // Pushing the wrapper iterator retains the materialized backing through
+    // `retainIteratorBacking`, so releasing the source here transfers its
+    // element ownership to the iterator value rather than dropping it.
+    defer container_backing.releaseValue(seq);
     const alloc = ctx.quotationAllocator();
 
     const inner = if (seq == .iterator)
@@ -764,6 +853,10 @@ pub fn nativeMap(ctx: *Context) anyerror!void {
 pub fn nativeFilter(ctx: *Context) anyerror!void {
     const quot = try popQuotation(ctx);
     const seq = try ctx.stack.pop();
+    // Pushing the wrapper iterator retains the materialized backing through
+    // `retainIteratorBacking`, so releasing the source here transfers its
+    // element ownership to the iterator value rather than dropping it.
+    defer container_backing.releaseValue(seq);
     const alloc = ctx.quotationAllocator();
 
     const inner = if (seq == .iterator)
@@ -784,6 +877,7 @@ pub fn nativeReduce(ctx: *Context) anyerror!void {
     const quot = try popQuotation(ctx);
     var acc = try ctx.stack.pop(); // initial accumulator
     const raw_seq = try ctx.stack.pop();
+    defer container_backing.releaseValue(raw_seq);
     const alloc = ctx.quotationAllocator();
     const seq = unwrapBaseType(raw_seq);
 
@@ -792,9 +886,15 @@ pub fn nativeReduce(ctx: *Context) anyerror!void {
             try ctx.stack.push(acc);
             try ctx.stack.push(elem);
             try ctx.executeQuotationWithFrame(quot);
-            acc = try ctx.stack.pop();
+            const new_acc = try ctx.stack.pop();
+            // The quotation consumed the pushed copies; drop the owning
+            // references held by our locals before adopting the new accumulator.
+            container_backing.releaseValue(acc);
+            container_backing.releaseValue(elem);
+            acc = new_acc;
         }
         try ctx.stack.push(acc);
+        container_backing.releaseValue(acc);
         return;
     }
 
@@ -806,9 +906,14 @@ pub fn nativeReduce(ctx: *Context) anyerror!void {
         try ctx.stack.push(acc);
         try ctx.stack.push(elem);
         try ctx.executeQuotationWithFrame(quot);
-        acc = try ctx.stack.pop();
+        const new_acc = try ctx.stack.pop();
+        // SequenceIterator yields borrowed elements, so only the accumulator's
+        // owning reference is dropped here.
+        container_backing.releaseValue(acc);
+        acc = new_acc;
     }
     try ctx.stack.push(acc);
+    container_backing.releaseValue(acc);
 }
 
 /// #reduce-index ( seq init quot -- result ) - Fold sequence with accumulator and zero-based index
@@ -816,6 +921,7 @@ pub fn nativeReduceIndex(ctx: *Context) anyerror!void {
     const quot = try popQuotation(ctx);
     var acc = try ctx.stack.pop();
     const raw_seq = try ctx.stack.pop();
+    defer container_backing.releaseValue(raw_seq);
     const alloc = ctx.quotationAllocator();
     const seq = unwrapBaseType(raw_seq);
     var idx: i64 = 0;
@@ -826,10 +932,14 @@ pub fn nativeReduceIndex(ctx: *Context) anyerror!void {
             try ctx.stack.push(elem);
             try ctx.stack.push(.{ .fixnum = idx });
             try ctx.executeQuotationWithFrame(quot);
-            acc = try ctx.stack.pop();
+            const new_acc = try ctx.stack.pop();
+            container_backing.releaseValue(acc);
+            container_backing.releaseValue(elem);
+            acc = new_acc;
             idx += 1;
         }
         try ctx.stack.push(acc);
+        container_backing.releaseValue(acc);
         return;
     }
 
@@ -842,10 +952,13 @@ pub fn nativeReduceIndex(ctx: *Context) anyerror!void {
         try ctx.stack.push(elem);
         try ctx.stack.push(.{ .fixnum = idx });
         try ctx.executeQuotationWithFrame(quot);
-        acc = try ctx.stack.pop();
+        const new_acc = try ctx.stack.pop();
+        container_backing.releaseValue(acc);
+        acc = new_acc;
         idx += 1;
     }
     try ctx.stack.push(acc);
+    container_backing.releaseValue(acc);
 }
 
 /// #slice ( seq start end -- subseq ) - Extract subsequence [start, end)
@@ -853,6 +966,7 @@ pub fn nativeSlice(ctx: *Context) anyerror!void {
     const end_val = try popFixnum(ctx);
     const start_val = try popFixnum(ctx);
     const seq = try ctx.stack.pop();
+    defer container_backing.releaseValue(seq);
 
     if (start_val < 0) {
         setErrorContext(ctx, "negative start index {d}", .{start_val});
@@ -892,17 +1006,18 @@ pub fn nativeSlice(ctx: *Context) anyerror!void {
             try ctx.stack.push(.{ .string = s[bounds.start_byte..bounds.end_byte] });
         },
         .vector => |v| {
-            if (end > v.items.len) {
-                setErrorContext(ctx, "slice [{}:{}] out of bounds for vector of length {}", .{ start, end, v.items.len });
+            if (end > v.list.items.len) {
+                setErrorContext(ctx, "slice [{}:{}] out of bounds for vector of length {}", .{ start, end, v.list.items.len });
                 return error.IndexOutOfBounds;
             }
             const slice_len = end - start;
-            const result_vec = alloc.create(Vector) catch return error.OutOfMemory;
-            result_vec.* = Vector{};
-            result_vec.ensureTotalCapacity(alloc, slice_len) catch return error.OutOfMemory;
-            for (v.items[start..end]) |elem| {
-                result_vec.appendAssumeCapacity(elem);
+            const result_vec = Vector.create(alloc) catch return error.OutOfMemory;
+            result_vec.list.ensureTotalCapacity(alloc, slice_len) catch return error.OutOfMemory;
+            for (v.list.items[start..end]) |elem| {
+                result_vec.list.appendAssumeCapacity(elem);
             }
+            // Each element copied into the new vector is a new owning reference.
+            container_backing.retainValues(result_vec.list.items);
             try ctx.stack.push(.{ .vector = result_vec });
         },
         .byte_array => |b| {
@@ -912,8 +1027,7 @@ pub fn nativeSlice(ctx: *Context) anyerror!void {
                 return error.IndexOutOfBounds;
             }
             const slice_len = end - start;
-            const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
-            result_ba.* = ByteArray{};
+            const result_ba = ByteArray.create(alloc) catch return error.OutOfMemory;
             result_ba.ensureTotalCapacity(alloc, slice_len) catch return error.OutOfMemory;
             for (bytes[start..end]) |byte| {
                 result_ba.appendAssumeCapacity(byte);
@@ -932,7 +1046,9 @@ pub fn nativeSlice(ctx: *Context) anyerror!void {
 /// seq1 determines the result type. seq2 elements are converted/iterated into seq1's type.
 pub fn nativeAppend(ctx: *Context) anyerror!void {
     const seq2 = try ctx.stack.pop();
+    defer container_backing.releaseValue(seq2);
     const seq1 = try ctx.stack.pop();
+    defer container_backing.releaseValue(seq1);
 
     const alloc = ctx.quotationAllocator();
 
@@ -946,15 +1062,16 @@ pub fn nativeAppend(ctx: *Context) anyerror!void {
         },
         .vector => |vec1| {
             const items2 = try sequenceToValues(seq2, alloc);
-            const new_vec = alloc.create(Vector) catch return error.OutOfMemory;
-            new_vec.* = Vector{};
-            new_vec.ensureTotalCapacity(alloc, vec1.items.len + items2.len) catch return error.OutOfMemory;
-            for (vec1.items) |item| {
-                new_vec.appendAssumeCapacity(item);
+            const new_vec = Vector.create(alloc) catch return error.OutOfMemory;
+            new_vec.list.ensureTotalCapacity(alloc, vec1.list.items.len + items2.len) catch return error.OutOfMemory;
+            for (vec1.list.items) |item| {
+                new_vec.list.appendAssumeCapacity(item);
             }
             for (items2) |item| {
-                new_vec.appendAssumeCapacity(item);
+                new_vec.list.appendAssumeCapacity(item);
             }
+            // Each element copied into the new vector is a new owning reference.
+            container_backing.retainValues(new_vec.list.items);
             try ctx.stack.push(.{ .vector = new_vec });
         },
         .string => |s1| {
@@ -1017,8 +1134,7 @@ pub fn nativeAppend(ctx: *Context) anyerror!void {
                     },
                 }
             }
-            const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
-            result_ba.* = ByteArray{};
+            const result_ba = ByteArray.create(alloc) catch return error.OutOfMemory;
             const bytes1 = b1.slice();
             result_ba.ensureTotalCapacity(alloc, bytes1.len + extra_len) catch return error.OutOfMemory;
             for (bytes1) |byte| {
@@ -1075,17 +1191,38 @@ pub fn nativeAppendMut(ctx: *Context) anyerror!void {
     }
 
     const seq = try ctx.stack.pop();
-    const vec = try popVector(ctx);
-    const alloc = ctx.containerAllocator();
-    const in_task = ctx.parent_context != null;
+    const vec = popVector(ctx) catch |err| {
+        container_backing.releaseValue(seq);
+        return err;
+    };
 
-    const items = try sequenceToValues(seq, alloc);
-    for (items) |elem| {
-        const stored = if (in_task) tasks.deepCopyValue(elem, alloc) catch return error.OutOfMemory else elem;
-        vec.append(alloc, stored) catch return error.OutOfMemory;
+    const items = sequenceToValues(seq, ctx.quotationAllocator()) catch |err| {
+        container_backing.releaseValue(seq);
+        container_backing.releaseValue(.{ .vector = vec });
+        return err;
+    };
+
+    vec.header.lock();
+    var appended: usize = 0;
+    while (appended < items.len) : (appended += 1) {
+        const elem = items[appended];
+        container_backing.retainValue(elem);
+        vec.list.append(vec.header.allocator, elem) catch |err| {
+            container_backing.releaseValue(elem);
+            vec.header.unlock();
+            container_backing.releaseValue(seq);
+            container_backing.releaseValue(.{ .vector = vec });
+            return err;
+        };
     }
+    vec.header.unlock();
 
-    try ctx.stack.push(.{ .vector = vec });
+    container_backing.releaseValue(seq);
+
+    ctx.stack.pushMoved(.{ .vector = vec }) catch |err| {
+        container_backing.releaseValue(.{ .vector = vec });
+        return err;
+    };
 }
 
 /// #prepend ( seq1 seq2 -- seq ) - Prepend seq2's elements to seq1, returns new sequence of type seq1
@@ -1093,7 +1230,9 @@ pub fn nativeAppendMut(ctx: *Context) anyerror!void {
 /// Result contains seq2's elements followed by seq1's elements, with type of seq1.
 pub fn nativePrepend(ctx: *Context) anyerror!void {
     const seq2 = try ctx.stack.pop();
+    defer container_backing.releaseValue(seq2);
     const seq1 = try ctx.stack.pop();
+    defer container_backing.releaseValue(seq1);
 
     const alloc = ctx.quotationAllocator();
 
@@ -1107,15 +1246,16 @@ pub fn nativePrepend(ctx: *Context) anyerror!void {
         },
         .vector => |vec1| {
             const items2 = try sequenceToValues(seq2, alloc);
-            const new_vec = alloc.create(Vector) catch return error.OutOfMemory;
-            new_vec.* = Vector{};
-            new_vec.ensureTotalCapacity(alloc, items2.len + vec1.items.len) catch return error.OutOfMemory;
+            const new_vec = Vector.create(alloc) catch return error.OutOfMemory;
+            new_vec.list.ensureTotalCapacity(alloc, items2.len + vec1.list.items.len) catch return error.OutOfMemory;
             for (items2) |item| {
-                new_vec.appendAssumeCapacity(item);
+                new_vec.list.appendAssumeCapacity(item);
             }
-            for (vec1.items) |item| {
-                new_vec.appendAssumeCapacity(item);
+            for (vec1.list.items) |item| {
+                new_vec.list.appendAssumeCapacity(item);
             }
+            // Each element copied into the new vector is a new owning reference.
+            container_backing.retainValues(new_vec.list.items);
             try ctx.stack.push(.{ .vector = new_vec });
         },
         .string => |s1| {
@@ -1181,8 +1321,7 @@ pub fn nativePrepend(ctx: *Context) anyerror!void {
                 }
             }
 
-            const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
-            result_ba.* = ByteArray{};
+            const result_ba = ByteArray.create(alloc) catch return error.OutOfMemory;
             const bytes1 = b1.slice();
             result_ba.ensureTotalCapacity(alloc, extra_len + bytes1.len) catch return error.OutOfMemory;
             for (items2) |item| {
@@ -1216,6 +1355,7 @@ pub fn nativePrepend(ctx: *Context) anyerror!void {
 fn nativePush(ctx: *Context) anyerror!void {
     const elem = try ctx.stack.pop();
     const seq = try ctx.stack.pop();
+    defer container_backing.releaseValue(seq);
     const alloc = ctx.quotationAllocator();
 
     switch (seq) {
@@ -1226,13 +1366,13 @@ fn nativePush(ctx: *Context) anyerror!void {
             try ctx.stack.push(.{ .array = result });
         },
         .vector => |vec| {
-            const new_vec = alloc.create(Vector) catch return error.OutOfMemory;
-            new_vec.* = Vector{};
-            new_vec.ensureTotalCapacity(alloc, vec.items.len + 1) catch return error.OutOfMemory;
-            for (vec.items) |item| {
-                new_vec.appendAssumeCapacity(item);
+            const new_vec = Vector.create(alloc) catch return error.OutOfMemory;
+            new_vec.list.ensureTotalCapacity(alloc, vec.list.items.len + 1) catch return error.OutOfMemory;
+            container_backing.retainValues(vec.list.items);
+            for (vec.list.items) |item| {
+                new_vec.list.appendAssumeCapacity(item);
             }
-            new_vec.appendAssumeCapacity(elem);
+            new_vec.list.appendAssumeCapacity(elem);
             try ctx.stack.push(.{ .vector = new_vec });
         },
         .string => |s| {
@@ -1240,6 +1380,7 @@ fn nativePush(ctx: *Context) anyerror!void {
             const elem_str = switch (elem) {
                 .string => |es| es,
                 else => {
+                    container_backing.releaseValue(elem);
                     setErrorContext(ctx, "#push on string requires string element, got {s}", .{valueTypeName(elem)});
                     return error.TypeMismatch;
                 },
@@ -1247,6 +1388,7 @@ fn nativePush(ctx: *Context) anyerror!void {
             const result = alloc.alloc(u8, s.len + elem_str.len) catch return error.OutOfMemory;
             @memcpy(result[0..s.len], s);
             @memcpy(result[s.len..], elem_str);
+            container_backing.releaseValue(elem);
             try ctx.stack.push(.{ .string = result });
         },
         .byte_array => |b| {
@@ -1260,21 +1402,23 @@ fn nativePush(ctx: *Context) anyerror!void {
                     break :blk @intCast(i);
                 },
                 else => {
+                    container_backing.releaseValue(elem);
                     setErrorContext(ctx, "#push on byte-array requires fixnum element, got {s}", .{valueTypeName(elem)});
                     return error.TypeMismatch;
                 },
             };
-            const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
-            result_ba.* = ByteArray{};
+            const result_ba = ByteArray.create(alloc) catch return error.OutOfMemory;
             const bytes = b.slice();
             result_ba.ensureTotalCapacity(alloc, bytes.len + 1) catch return error.OutOfMemory;
             for (bytes) |byte| {
                 result_ba.appendAssumeCapacity(byte);
             }
             result_ba.appendAssumeCapacity(byte_val);
+            container_backing.releaseValue(elem);
             try ctx.stack.push(.{ .byte_array = result_ba });
         },
         else => {
+            container_backing.releaseValue(elem);
             setErrorContext(ctx, "expected sequence, got {s}", .{valueTypeName(seq)});
             return error.TypeMismatch;
         },
@@ -1284,6 +1428,7 @@ fn nativePush(ctx: *Context) anyerror!void {
 /// #pop ( seq -- seq' elem ) - Remove last element, return both sequence and element
 fn nativePop(ctx: *Context) anyerror!void {
     const seq = try ctx.stack.pop();
+    defer container_backing.releaseValue(seq);
     const alloc = ctx.quotationAllocator();
 
     switch (seq) {
@@ -1298,18 +1443,19 @@ fn nativePop(ctx: *Context) anyerror!void {
             try ctx.stack.push(arr[arr.len - 1]);
         },
         .vector => |vec| {
-            if (vec.items.len == 0) {
+            if (vec.list.items.len == 0) {
                 setErrorContext(ctx, "cannot #pop from empty vector", .{});
                 return error.EmptySequence;
             }
-            const new_vec = alloc.create(Vector) catch return error.OutOfMemory;
-            new_vec.* = Vector{};
-            new_vec.ensureTotalCapacity(alloc, vec.items.len - 1) catch return error.OutOfMemory;
-            for (vec.items[0 .. vec.items.len - 1]) |item| {
-                new_vec.appendAssumeCapacity(item);
+            const new_vec = Vector.create(alloc) catch return error.OutOfMemory;
+            new_vec.list.ensureTotalCapacity(alloc, vec.list.items.len - 1) catch return error.OutOfMemory;
+            const kept = vec.list.items[0 .. vec.list.items.len - 1];
+            container_backing.retainValues(kept);
+            for (kept) |item| {
+                new_vec.list.appendAssumeCapacity(item);
             }
             try ctx.stack.push(.{ .vector = new_vec });
-            try ctx.stack.push(vec.items[vec.items.len - 1]);
+            try ctx.stack.push(vec.list.items[vec.list.items.len - 1]);
         },
         .string => |s| {
             const cp_count = std.unicode.utf8CountCodepoints(s) catch {
@@ -1334,8 +1480,7 @@ fn nativePop(ctx: *Context) anyerror!void {
                 return error.EmptySequence;
             }
             const last_byte = bytes[bytes.len - 1];
-            const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
-            result_ba.* = ByteArray{};
+            const result_ba = ByteArray.create(alloc) catch return error.OutOfMemory;
             result_ba.ensureTotalCapacity(alloc, bytes.len - 1) catch return error.OutOfMemory;
             for (bytes[0 .. bytes.len - 1]) |byte| {
                 result_ba.appendAssumeCapacity(byte);
@@ -1354,6 +1499,7 @@ fn nativePop(ctx: *Context) anyerror!void {
 fn nativeUnshift(ctx: *Context) anyerror!void {
     const elem = try ctx.stack.pop();
     const seq = try ctx.stack.pop();
+    defer container_backing.releaseValue(seq);
     const alloc = ctx.quotationAllocator();
 
     switch (seq) {
@@ -1364,12 +1510,12 @@ fn nativeUnshift(ctx: *Context) anyerror!void {
             try ctx.stack.push(.{ .array = result });
         },
         .vector => |vec| {
-            const new_vec = alloc.create(Vector) catch return error.OutOfMemory;
-            new_vec.* = Vector{};
-            new_vec.ensureTotalCapacity(alloc, vec.items.len + 1) catch return error.OutOfMemory;
-            new_vec.appendAssumeCapacity(elem);
-            for (vec.items) |item| {
-                new_vec.appendAssumeCapacity(item);
+            const new_vec = Vector.create(alloc) catch return error.OutOfMemory;
+            new_vec.list.ensureTotalCapacity(alloc, vec.list.items.len + 1) catch return error.OutOfMemory;
+            new_vec.list.appendAssumeCapacity(elem);
+            container_backing.retainValues(vec.list.items);
+            for (vec.list.items) |item| {
+                new_vec.list.appendAssumeCapacity(item);
             }
             try ctx.stack.push(.{ .vector = new_vec });
         },
@@ -1377,6 +1523,7 @@ fn nativeUnshift(ctx: *Context) anyerror!void {
             const elem_str = switch (elem) {
                 .string => |es| es,
                 else => {
+                    container_backing.releaseValue(elem);
                     setErrorContext(ctx, "#unshift on string requires string element, got {s}", .{valueTypeName(elem)});
                     return error.TypeMismatch;
                 },
@@ -1384,6 +1531,7 @@ fn nativeUnshift(ctx: *Context) anyerror!void {
             const result = alloc.alloc(u8, elem_str.len + s.len) catch return error.OutOfMemory;
             @memcpy(result[0..elem_str.len], elem_str);
             @memcpy(result[elem_str.len..], s);
+            container_backing.releaseValue(elem);
             try ctx.stack.push(.{ .string = result });
         },
         .byte_array => |b| {
@@ -1396,21 +1544,23 @@ fn nativeUnshift(ctx: *Context) anyerror!void {
                     break :blk @intCast(i);
                 },
                 else => {
+                    container_backing.releaseValue(elem);
                     setErrorContext(ctx, "#unshift on byte-array requires fixnum element, got {s}", .{valueTypeName(elem)});
                     return error.TypeMismatch;
                 },
             };
-            const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
-            result_ba.* = ByteArray{};
+            const result_ba = ByteArray.create(alloc) catch return error.OutOfMemory;
             const bytes = b.slice();
             result_ba.ensureTotalCapacity(alloc, bytes.len + 1) catch return error.OutOfMemory;
             result_ba.appendAssumeCapacity(byte_val);
             for (bytes) |byte| {
                 result_ba.appendAssumeCapacity(byte);
             }
+            container_backing.releaseValue(elem);
             try ctx.stack.push(.{ .byte_array = result_ba });
         },
         else => {
+            container_backing.releaseValue(elem);
             setErrorContext(ctx, "expected sequence, got {s}", .{valueTypeName(seq)});
             return error.TypeMismatch;
         },
@@ -1420,6 +1570,7 @@ fn nativeUnshift(ctx: *Context) anyerror!void {
 /// #shift ( seq -- seq' elem ) - Remove first element, return both truncated sequence and element
 fn nativeShift(ctx: *Context) anyerror!void {
     const seq = try ctx.stack.pop();
+    defer container_backing.releaseValue(seq);
     const alloc = ctx.quotationAllocator();
 
     switch (seq) {
@@ -1434,18 +1585,19 @@ fn nativeShift(ctx: *Context) anyerror!void {
             try ctx.stack.push(arr[0]);
         },
         .vector => |vec| {
-            if (vec.items.len == 0) {
+            if (vec.list.items.len == 0) {
                 setErrorContext(ctx, "cannot #shift from empty vector", .{});
                 return error.EmptySequence;
             }
-            const new_vec = alloc.create(Vector) catch return error.OutOfMemory;
-            new_vec.* = Vector{};
-            new_vec.ensureTotalCapacity(alloc, vec.items.len - 1) catch return error.OutOfMemory;
-            for (vec.items[1..]) |item| {
-                new_vec.appendAssumeCapacity(item);
+            const new_vec = Vector.create(alloc) catch return error.OutOfMemory;
+            new_vec.list.ensureTotalCapacity(alloc, vec.list.items.len - 1) catch return error.OutOfMemory;
+            const kept = vec.list.items[1..];
+            container_backing.retainValues(kept);
+            for (kept) |item| {
+                new_vec.list.appendAssumeCapacity(item);
             }
             try ctx.stack.push(.{ .vector = new_vec });
-            try ctx.stack.push(vec.items[0]);
+            try ctx.stack.push(vec.list.items[0]);
         },
         .string => |s| {
             const cp_count = std.unicode.utf8CountCodepoints(s) catch {
@@ -1470,8 +1622,7 @@ fn nativeShift(ctx: *Context) anyerror!void {
                 return error.EmptySequence;
             }
             const first_byte = bytes[0];
-            const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
-            result_ba.* = ByteArray{};
+            const result_ba = ByteArray.create(alloc) catch return error.OutOfMemory;
             result_ba.ensureTotalCapacity(alloc, bytes.len - 1) catch return error.OutOfMemory;
             for (bytes[1..]) |byte| {
                 result_ba.appendAssumeCapacity(byte);
@@ -1514,13 +1665,25 @@ fn nativePushMut(ctx: *Context) anyerror!void {
         }
     }
 
-    var elem = try ctx.stack.pop();
-    const vec = try popVector(ctx);
+    const elem = try ctx.stack.pop();
+    const vec = popVector(ctx) catch |err| {
+        container_backing.releaseValue(elem);
+        return err;
+    };
 
-    const alloc = ctx.containerAllocator();
-    if (ctx.parent_context != null) elem = tasks.deepCopyValue(elem, alloc) catch return error.OutOfMemory;
-    vec.append(alloc, elem) catch return error.OutOfMemory;
-    try ctx.stack.push(.{ .vector = vec });
+    vec.header.lock();
+    const append_result = vec.list.append(vec.header.allocator, elem);
+    vec.header.unlock();
+    append_result catch |err| {
+        container_backing.releaseValue(elem);
+        container_backing.releaseValue(.{ .vector = vec });
+        return err;
+    };
+
+    ctx.stack.pushMoved(.{ .vector = vec }) catch |err| {
+        container_backing.releaseValue(.{ .vector = vec });
+        return err;
+    };
 }
 
 /// #pop! ( vec -- vec elem ) - Mutate vec to remove last element from vector
@@ -1552,14 +1715,26 @@ fn nativePopMut(ctx: *Context) anyerror!void {
     }
 
     const vec = try popVector(ctx);
-    if (vec.items.len == 0) {
+
+    vec.header.lock();
+    if (vec.list.items.len == 0) {
+        vec.header.unlock();
+        container_backing.releaseValue(.{ .vector = vec });
         setErrorContext(ctx, "cannot #pop! from empty vector", .{});
         return error.EmptySequence;
     }
+    const elem = vec.list.pop().?;
+    vec.header.unlock();
 
-    const elem = vec.pop().?;
-    try ctx.stack.push(.{ .vector = vec });
-    try ctx.stack.push(elem);
+    ctx.stack.pushMoved(.{ .vector = vec }) catch |err| {
+        container_backing.releaseValue(.{ .vector = vec });
+        container_backing.releaseValue(elem);
+        return err;
+    };
+    ctx.stack.pushMoved(elem) catch |err| {
+        container_backing.releaseValue(elem);
+        return err;
+    };
 }
 
 /// #unshift! ( vec elem -- vec ) - Mutate vec to add element to start of vector
@@ -1590,13 +1765,25 @@ fn nativeUnshiftMut(ctx: *Context) anyerror!void {
         }
     }
 
-    var elem = try ctx.stack.pop();
-    const vec = try popVector(ctx);
-    const alloc = ctx.containerAllocator();
+    const elem = try ctx.stack.pop();
+    const vec = popVector(ctx) catch |err| {
+        container_backing.releaseValue(elem);
+        return err;
+    };
 
-    if (ctx.parent_context != null) elem = tasks.deepCopyValue(elem, alloc) catch return error.OutOfMemory;
-    vec.insert(alloc, 0, elem) catch return error.OutOfMemory;
-    try ctx.stack.push(.{ .vector = vec });
+    vec.header.lock();
+    const insert_result = vec.list.insert(vec.header.allocator, 0, elem);
+    vec.header.unlock();
+    insert_result catch |err| {
+        container_backing.releaseValue(elem);
+        container_backing.releaseValue(.{ .vector = vec });
+        return err;
+    };
+
+    ctx.stack.pushMoved(.{ .vector = vec }) catch |err| {
+        container_backing.releaseValue(.{ .vector = vec });
+        return err;
+    };
 }
 
 /// #shift! ( vec -- vec elem ) - Mutate vec to remove first element
@@ -1628,19 +1815,32 @@ fn nativeShiftMut(ctx: *Context) anyerror!void {
     }
 
     const vec = try popVector(ctx);
-    if (vec.items.len == 0) {
+
+    vec.header.lock();
+    if (vec.list.items.len == 0) {
+        vec.header.unlock();
+        container_backing.releaseValue(.{ .vector = vec });
         setErrorContext(ctx, "cannot #shift! from empty vector", .{});
         return error.EmptySequence;
     }
+    const elem = vec.list.orderedRemove(0);
+    vec.header.unlock();
 
-    const elem = vec.orderedRemove(0);
-    try ctx.stack.push(.{ .vector = vec });
-    try ctx.stack.push(elem);
+    ctx.stack.pushMoved(.{ .vector = vec }) catch |err| {
+        container_backing.releaseValue(.{ .vector = vec });
+        container_backing.releaseValue(elem);
+        return err;
+    };
+    ctx.stack.pushMoved(elem) catch |err| {
+        container_backing.releaseValue(elem);
+        return err;
+    };
 }
 
 /// #empty? ( seq -- ? ) - Is sequence empty?
 fn nativeEmpty(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
+    defer container_backing.releaseValue(val);
     const len = sequenceLength(val) orelse {
         setErrorContext(ctx, "expected sequence, got {s}", .{valueTypeName(val)});
         return error.TypeMismatch;
@@ -1652,6 +1852,8 @@ fn nativeEmpty(ctx: *Context) anyerror!void {
 fn nativeStartsWith(ctx: *Context) anyerror!void {
     const prefix = try ctx.stack.pop();
     const seq = try ctx.stack.pop();
+    defer container_backing.releaseValue(prefix);
+    defer container_backing.releaseValue(seq);
     const alloc = ctx.quotationAllocator();
 
     switch (seq) {
@@ -1681,12 +1883,12 @@ fn nativeStartsWith(ctx: *Context) anyerror!void {
         },
         .vector => |vec| {
             const prefix_items = try sequenceToValues(prefix, alloc);
-            if (prefix_items.len > vec.items.len) {
+            if (prefix_items.len > vec.list.items.len) {
                 try ctx.stack.push(.{ .boolean = false });
                 return;
             }
             for (prefix_items, 0..) |p, i| {
-                if (!vec.items[i].eql(p)) {
+                if (!vec.list.items[i].eql(p)) {
                     try ctx.stack.push(.{ .boolean = false });
                     return;
                 }
@@ -1723,6 +1925,8 @@ fn nativeStartsWith(ctx: *Context) anyerror!void {
 fn nativeEndsWith(ctx: *Context) anyerror!void {
     const suffix = try ctx.stack.pop();
     const seq = try ctx.stack.pop();
+    defer container_backing.releaseValue(suffix);
+    defer container_backing.releaseValue(seq);
     const alloc = ctx.quotationAllocator();
 
     switch (seq) {
@@ -1753,13 +1957,13 @@ fn nativeEndsWith(ctx: *Context) anyerror!void {
         },
         .vector => |vec| {
             const suffix_items = try sequenceToValues(suffix, alloc);
-            if (suffix_items.len > vec.items.len) {
+            if (suffix_items.len > vec.list.items.len) {
                 try ctx.stack.push(.{ .boolean = false });
                 return;
             }
-            const start = vec.items.len - suffix_items.len;
+            const start = vec.list.items.len - suffix_items.len;
             for (suffix_items, 0..) |s, i| {
-                if (!vec.items[start + i].eql(s)) {
+                if (!vec.list.items[start + i].eql(s)) {
                     try ctx.stack.push(.{ .boolean = false });
                     return;
                 }
@@ -1797,6 +2001,8 @@ fn nativeEndsWith(ctx: *Context) anyerror!void {
 fn nativeIn(ctx: *Context) anyerror!void {
     const elem = try ctx.stack.pop();
     const seq = try ctx.stack.pop();
+    defer container_backing.releaseValue(elem);
+    defer container_backing.releaseValue(seq);
     const alloc = ctx.quotationAllocator();
 
     switch (seq) {
@@ -1822,7 +2028,7 @@ fn nativeIn(ctx: *Context) anyerror!void {
             try ctx.stack.push(.{ .boolean = false });
         },
         .vector => |vec| {
-            for (vec.items) |item| {
+            for (vec.list.items) |item| {
                 if (item.eql(elem)) {
                     try ctx.stack.push(.{ .boolean = true });
                     return;
@@ -1873,6 +2079,8 @@ fn nativeIn(ctx: *Context) anyerror!void {
 fn nativeIndexOf(ctx: *Context) anyerror!void {
     const elem = try ctx.stack.pop();
     const seq = try ctx.stack.pop();
+    defer container_backing.releaseValue(elem);
+    defer container_backing.releaseValue(seq);
 
     switch (seq) {
         .string => |s| {
@@ -1900,7 +2108,7 @@ fn nativeIndexOf(ctx: *Context) anyerror!void {
             try ctx.stack.push(.{ .boolean = false });
         },
         .vector => |vec| {
-            for (vec.items, 0..) |item, idx| {
+            for (vec.list.items, 0..) |item, idx| {
                 if (item.eql(elem)) {
                     try ctx.stack.push(.{ .fixnum = @intCast(idx) });
                     return;
@@ -1940,6 +2148,9 @@ fn nativeIndexOfFrom(ctx: *Context) anyerror!void {
     const start_val = try ctx.stack.pop();
     const elem = try ctx.stack.pop();
     const seq = try ctx.stack.pop();
+    defer container_backing.releaseValue(start_val);
+    defer container_backing.releaseValue(elem);
+    defer container_backing.releaseValue(seq);
 
     const start_fixnum = switch (start_val) {
         .fixnum => |i| i,
@@ -2007,6 +2218,7 @@ pub fn nativeTake(ctx: *Context) anyerror!void {
     const seq = try ctx.stack.pop();
 
     if (n_val < 0) {
+        container_backing.releaseValue(seq);
         setErrorContext(ctx, "negative count {d}", .{n_val});
         return error.IndexOutOfBounds;
     }
@@ -2019,6 +2231,7 @@ pub fn nativeTake(ctx: *Context) anyerror!void {
         try ctx.stack.push(.{ .iterator = iter });
         return;
     }
+    defer container_backing.releaseValue(seq);
 
     switch (seq) {
         .string => |s| {
@@ -2041,20 +2254,20 @@ pub fn nativeTake(ctx: *Context) anyerror!void {
             try ctx.stack.push(.{ .array = result });
         },
         .vector => |vec| {
-            const take_count = @min(n, vec.items.len);
-            const new_vec = alloc.create(Vector) catch return error.OutOfMemory;
-            new_vec.* = Vector{};
-            new_vec.ensureTotalCapacity(alloc, take_count) catch return error.OutOfMemory;
-            for (vec.items[0..take_count]) |item| {
-                new_vec.appendAssumeCapacity(item);
+            const take_count = @min(n, vec.list.items.len);
+            const new_vec = Vector.create(alloc) catch return error.OutOfMemory;
+            new_vec.list.ensureTotalCapacity(alloc, take_count) catch return error.OutOfMemory;
+            const taken = vec.list.items[0..take_count];
+            container_backing.retainValues(taken);
+            for (taken) |item| {
+                new_vec.list.appendAssumeCapacity(item);
             }
             try ctx.stack.push(.{ .vector = new_vec });
         },
         .byte_array => |b| {
             const bytes = b.slice();
             const take_count = @min(n, bytes.len);
-            const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
-            result_ba.* = ByteArray{};
+            const result_ba = ByteArray.create(alloc) catch return error.OutOfMemory;
             result_ba.ensureTotalCapacity(alloc, take_count) catch return error.OutOfMemory;
             for (bytes[0..take_count]) |byte| {
                 result_ba.appendAssumeCapacity(byte);
@@ -2074,6 +2287,7 @@ pub fn nativeDrop(ctx: *Context) anyerror!void {
     const seq = try ctx.stack.pop();
 
     if (n_val < 0) {
+        container_backing.releaseValue(seq);
         setErrorContext(ctx, "negative count {d}", .{n_val});
         return error.IndexOutOfBounds;
     }
@@ -2086,6 +2300,7 @@ pub fn nativeDrop(ctx: *Context) anyerror!void {
         try ctx.stack.push(.{ .iterator = iter });
         return;
     }
+    defer container_backing.releaseValue(seq);
 
     switch (seq) {
         .string => |s| {
@@ -2110,30 +2325,28 @@ pub fn nativeDrop(ctx: *Context) anyerror!void {
             try ctx.stack.push(.{ .array = result });
         },
         .vector => |vec| {
-            if (n >= vec.items.len) {
-                const new_vec = alloc.create(Vector) catch return error.OutOfMemory;
-                new_vec.* = Vector{};
+            if (n >= vec.list.items.len) {
+                const new_vec = Vector.create(alloc) catch return error.OutOfMemory;
                 try ctx.stack.push(.{ .vector = new_vec });
                 return;
             }
-            const new_vec = alloc.create(Vector) catch return error.OutOfMemory;
-            new_vec.* = Vector{};
-            new_vec.ensureTotalCapacity(alloc, vec.items.len - n) catch return error.OutOfMemory;
-            for (vec.items[n..]) |item| {
-                new_vec.appendAssumeCapacity(item);
+            const new_vec = Vector.create(alloc) catch return error.OutOfMemory;
+            new_vec.list.ensureTotalCapacity(alloc, vec.list.items.len - n) catch return error.OutOfMemory;
+            const kept = vec.list.items[n..];
+            container_backing.retainValues(kept);
+            for (kept) |item| {
+                new_vec.list.appendAssumeCapacity(item);
             }
             try ctx.stack.push(.{ .vector = new_vec });
         },
         .byte_array => |b| {
             const bytes = b.slice();
             if (n >= bytes.len) {
-                const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
-                result_ba.* = ByteArray{};
+                const result_ba = ByteArray.create(alloc) catch return error.OutOfMemory;
                 try ctx.stack.push(.{ .byte_array = result_ba });
                 return;
             }
-            const result_ba = alloc.create(ByteArray) catch return error.OutOfMemory;
-            result_ba.* = ByteArray{};
+            const result_ba = ByteArray.create(alloc) catch return error.OutOfMemory;
             result_ba.ensureTotalCapacity(alloc, bytes.len - n) catch return error.OutOfMemory;
             for (bytes[n..]) |byte| {
                 result_ba.appendAssumeCapacity(byte);
@@ -2163,15 +2376,15 @@ fn nativeBytesAlloc(ctx: *Context) anyerror!void {
         return error.IndexOutOfBounds;
     }
     const n: usize = @intCast(n_val);
-    const alloc = ctx.containerAllocator();
-    const ba = alloc.create(ByteArray) catch return error.OutOfMemory;
-    ba.* = ByteArray{};
+    const ba = ByteArray.create(ctx.allocator) catch return error.OutOfMemory;
+    errdefer container_backing.releaseValue(.{ .byte_array = ba });
+    const alloc = ba.header.allocator;
     if (n > 0) {
         ba.ensureTotalCapacity(alloc, n) catch return error.OutOfMemory;
         ba.items.len = n;
         @memset(ba.items[0..n], 0);
     }
-    try ctx.stack.push(.{ .byte_array = ba });
+    try ctx.stack.pushMoved(.{ .byte_array = ba });
 }
 
 /// #shrink! ( seq n -- seq ) - Truncate a mutable sequence to n elements.
@@ -2182,6 +2395,7 @@ fn nativeShrinkMut(ctx: *Context) anyerror!void {
     const seq = try ctx.stack.pop();
 
     if (n_val < 0) {
+        container_backing.releaseValue(seq);
         setErrorContext(ctx, "#shrink! count must be non-negative, got {d}", .{n_val});
         return error.IndexOutOfBounds;
     }
@@ -2189,9 +2403,13 @@ fn nativeShrinkMut(ctx: *Context) anyerror!void {
 
     switch (seq) {
         .byte_array => |ba| {
+            ba.header.lock();
             const bytes = ba.slice();
             if (n > bytes.len) {
-                setErrorContext(ctx, "#shrink! count {d} exceeds byte-array length {d}", .{ n_val, bytes.len });
+                const ba_len = bytes.len;
+                ba.header.unlock();
+                container_backing.releaseValue(seq);
+                setErrorContext(ctx, "#shrink! count {d} exceeds byte-array length {d}", .{ n_val, ba_len });
                 return error.IndexOutOfBounds;
             }
             switch (ba.storage) {
@@ -2200,21 +2418,40 @@ fn nativeShrinkMut(ctx: *Context) anyerror!void {
                     ba.syncOwnedView();
                 },
                 .borrowed => {
+                    ba.header.unlock();
+                    container_backing.releaseValue(seq);
                     setErrorContext(ctx, "#shrink! cannot resize borrowed byte-array", .{});
                     return error.InvalidArgument;
                 },
             }
-            try ctx.stack.push(.{ .byte_array = ba });
+            ba.header.unlock();
+            ctx.stack.pushMoved(.{ .byte_array = ba }) catch |err| {
+                container_backing.releaseValue(.{ .byte_array = ba });
+                return err;
+            };
         },
         .vector => |vec| {
-            if (n > vec.items.len) {
-                setErrorContext(ctx, "#shrink! count {d} exceeds vector length {d}", .{ n_val, vec.items.len });
+            vec.header.lock();
+            if (n > vec.list.items.len) {
+                const vec_len = vec.list.items.len;
+                vec.header.unlock();
+                container_backing.releaseValue(.{ .vector = vec });
+                setErrorContext(ctx, "#shrink! count {d} exceeds vector length {d}", .{ n_val, vec_len });
                 return error.IndexOutOfBounds;
             }
-            vec.items.len = n;
-            try ctx.stack.push(.{ .vector = vec });
+            // Release truncated elements before discarding their slots.
+            for (vec.list.items[n..]) |dropped| {
+                container_backing.releaseValue(dropped);
+            }
+            vec.list.items.len = n;
+            vec.header.unlock();
+            ctx.stack.pushMoved(.{ .vector = vec }) catch |err| {
+                container_backing.releaseValue(.{ .vector = vec });
+                return err;
+            };
         },
         else => {
+            container_backing.releaseValue(seq);
             setErrorContext(ctx, "#shrink! expected byte-array or vector, got {s}", .{valueTypeName(seq)});
             return error.TypeMismatch;
         },
@@ -2230,6 +2467,8 @@ fn nativeGrowMut(ctx: *Context) anyerror!void {
     const seq = try ctx.stack.pop();
 
     if (n_val < 0) {
+        container_backing.releaseValue(fill);
+        container_backing.releaseValue(seq);
         setErrorContext(ctx, "#grow! count must be non-negative, got {d}", .{n_val});
         return error.IndexOutOfBounds;
     }
@@ -2237,54 +2476,105 @@ fn nativeGrowMut(ctx: *Context) anyerror!void {
 
     switch (seq) {
         .byte_array => |ba| {
+            ba.header.lock();
             const bytes = ba.slice();
             if (n < bytes.len) {
-                setErrorContext(ctx, "#grow! count {d} is less than byte-array length {d}", .{ n_val, bytes.len });
+                const ba_len = bytes.len;
+                ba.header.unlock();
+                container_backing.releaseValue(fill);
+                container_backing.releaseValue(seq);
+                setErrorContext(ctx, "#grow! count {d} is less than byte-array length {d}", .{ n_val, ba_len });
                 return error.IndexOutOfBounds;
             }
             const fill_byte: u8 = switch (fill) {
                 .fixnum => |i| blk: {
                     if (i < 0 or i > 255) {
+                        ba.header.unlock();
+                        container_backing.releaseValue(fill);
+                        container_backing.releaseValue(seq);
                         setErrorContext(ctx, "#grow! fill byte {d} out of range 0-255", .{i});
                         return error.FixnumOverflow;
                     }
                     break :blk @intCast(i);
                 },
                 else => {
+                    ba.header.unlock();
+                    container_backing.releaseValue(fill);
+                    container_backing.releaseValue(seq);
                     setErrorContext(ctx, "#grow! on byte-array requires fixnum fill, got {s}", .{valueTypeName(fill)});
                     return error.TypeMismatch;
                 },
             };
             switch (ba.storage) {
                 .owned => {
-                    const alloc = ctx.containerAllocator();
+                    const alloc = ba.header.allocator;
                     const old_len = ba.items.len;
-                    ba.ensureTotalCapacity(alloc, n) catch return error.OutOfMemory;
+                    ba.ensureTotalCapacity(alloc, n) catch {
+                        ba.header.unlock();
+                        container_backing.releaseValue(fill);
+                        container_backing.releaseValue(seq);
+                        return error.OutOfMemory;
+                    };
                     ba.items.len = n;
                     ba.syncOwnedView();
                     @memset(ba.items[old_len..n], fill_byte);
                 },
                 .borrowed => {
+                    ba.header.unlock();
+                    container_backing.releaseValue(fill);
+                    container_backing.releaseValue(seq);
                     setErrorContext(ctx, "#grow! cannot resize borrowed byte-array", .{});
                     return error.InvalidArgument;
                 },
             }
-            try ctx.stack.push(.{ .byte_array = ba });
+            ba.header.unlock();
+            container_backing.releaseValue(fill);
+            ctx.stack.pushMoved(.{ .byte_array = ba }) catch |err| {
+                container_backing.releaseValue(.{ .byte_array = ba });
+                return err;
+            };
         },
         .vector => |vec| {
-            if (n < vec.items.len) {
-                setErrorContext(ctx, "#grow! count {d} is less than vector length {d}", .{ n_val, vec.items.len });
+            vec.header.lock();
+            if (n < vec.list.items.len) {
+                const vec_len = vec.list.items.len;
+                vec.header.unlock();
+                container_backing.releaseValue(fill);
+                container_backing.releaseValue(.{ .vector = vec });
+                setErrorContext(ctx, "#grow! count {d} is less than vector length {d}", .{ n_val, vec_len });
                 return error.IndexOutOfBounds;
             }
-            const alloc = ctx.containerAllocator();
-            const old_len = vec.items.len;
-            vec.ensureTotalCapacity(alloc, n) catch return error.OutOfMemory;
-            vec.items.len = n;
-            const stored_fill = if (ctx.parent_context != null) tasks.deepCopyValue(fill, alloc) catch return error.OutOfMemory else fill;
-            @memset(vec.items[old_len..n], stored_fill);
-            try ctx.stack.push(.{ .vector = vec });
+            const old_len = vec.list.items.len;
+            vec.list.ensureTotalCapacity(vec.header.allocator, n) catch |err| {
+                vec.header.unlock();
+                container_backing.releaseValue(fill);
+                container_backing.releaseValue(.{ .vector = vec });
+                return err;
+            };
+            vec.list.items.len = n;
+            // Each new slot becomes a new owner of `fill`; retain (n - old_len - 1)
+            // extra times, since C-local `fill` already owns one reference that
+            // transfers into the last slot.
+            const new_slots = n - old_len;
+            if (new_slots > 0) {
+                var i: usize = 0;
+                while (i < new_slots - 1) : (i += 1) {
+                    container_backing.retainValue(fill);
+                }
+                @memset(vec.list.items[old_len..n], fill);
+            } else {
+                // n == old_len: no new slots. C-local fill ownership needs to be released.
+                container_backing.releaseValue(fill);
+            }
+            vec.header.unlock();
+            ctx.stack.pushMoved(.{ .vector = vec }) catch |err| {
+                container_backing.releaseValue(.{ .vector = vec });
+                return err;
+            };
         },
         else => {
+            container_backing.releaseValue(fill);
+            container_backing.releaseValue(seq);
             setErrorContext(ctx, "#grow! expected byte-array or vector, got {s}", .{valueTypeName(seq)});
             return error.TypeMismatch;
         },
@@ -2296,10 +2586,14 @@ fn nativeFreeze(ctx: *Context) anyerror!void {
     if (try dispatch_helpers.tryDispatchUnary(ctx, "freeze")) return;
 
     const val = try ctx.stack.pop();
+    defer container_backing.releaseValue(val);
     switch (val) {
         .vector => |vec| {
             const alloc = ctx.quotationAllocator();
-            const items = try alloc.dupe(Value, vec.items);
+            const items = try alloc.dupe(Value, vec.list.items);
+            // Pushing the array retains each element through `retainValue`;
+            // that retain happens before the deferred source release below, so
+            // the snapshot keeps its own reference without an extra retain here.
             try ctx.stack.push(.{ .array = items });
         },
         else => {
@@ -2312,14 +2606,19 @@ fn nativeFreeze(ctx: *Context) anyerror!void {
 /// >array ( vector -- array ) - Snapshot vector items into an immutable array
 fn nativeToArrayVector(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
+    defer container_backing.releaseValue(val);
     const alloc = ctx.quotationAllocator();
-    const items = try alloc.dupe(Value, val.vector.items);
+    const items = try alloc.dupe(Value, val.vector.list.items);
+    // Pushing the array retains each element through `retainValue`; that retain
+    // happens before the deferred source release below, so the snapshot keeps
+    // its own reference without an extra retain here.
     try ctx.stack.push(.{ .array = items });
 }
 
 /// >array ( byte-array -- array ) - Convert each byte to a fixnum element
 fn nativeToArrayByteArray(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
+    defer container_backing.releaseValue(val);
     const alloc = ctx.quotationAllocator();
     const items = try sequenceToValues(val, alloc);
     try ctx.stack.push(.{ .array = items });
@@ -2347,16 +2646,17 @@ fn nativeToArray(ctx: *Context) anyerror!void {
 }
 
 fn copyByteArrayToOwned(alloc: Allocator, src: *ByteArray) !*ByteArray {
-    const dst = try alloc.create(ByteArray);
-    dst.* = ByteArray{};
+    const dst = try ByteArray.create(alloc);
     try dst.ensureTotalCapacity(alloc, src.slice().len);
     dst.items.len = src.slice().len;
     @memcpy(dst.items, src.slice());
     return dst;
 }
 
-fn clonePackedToOwned(ctx: *Context, tagged: TaggedPayload) !void {
+fn clonePackedToOwned(ctx: *Context, val: Value) !void {
+    const tagged = val.tagged;
     if (!std.mem.startsWith(u8, tagged.tag.name, "packed-")) {
+        container_backing.releaseValue(val);
         setErrorContext(ctx, ">byte-array expected byte-array or packed value, got {s}", .{tagged.tag.name});
         return error.TypeMismatch;
     }
@@ -2364,26 +2664,42 @@ fn clonePackedToOwned(ctx: *Context, tagged: TaggedPayload) !void {
     const inner_ba = switch (tagged.inner.*) {
         .byte_array => |ba| ba,
         else => {
+            container_backing.releaseValue(val);
             setErrorContext(ctx, ">byte-array expected packed value backed by byte-array", .{});
             return error.TypeMismatch;
         },
     };
 
     if (!inner_ba.isBorrowed()) {
-        try ctx.stack.push(.{ .tagged = tagged });
+        // Already owned; transfer the popped reference back unchanged.
+        ctx.stack.pushMoved(val) catch |err| {
+            container_backing.releaseValue(val);
+            return err;
+        };
         return;
     }
 
-    const alloc = ctx.containerAllocator();
-    const owned_ba = try copyByteArrayToOwned(alloc, inner_ba);
-    const new_inner = try alloc.create(Value);
+    const owned_ba = copyByteArrayToOwned(ctx.allocator, inner_ba) catch |err| {
+        container_backing.releaseValue(val);
+        return err;
+    };
+    const new_inner = ctx.quotationAllocator().create(Value) catch {
+        container_backing.releaseValue(.{ .byte_array = owned_ba });
+        container_backing.releaseValue(val);
+        return error.OutOfMemory;
+    };
     new_inner.* = .{ .byte_array = owned_ba };
-    try ctx.stack.push(.{
+    // The original borrowed packed value is consumed.
+    container_backing.releaseValue(val);
+    ctx.stack.pushMoved(.{
         .tagged = .{
             .tag = tagged.tag,
             .inner = new_inner,
         },
-    });
+    }) catch |err| {
+        container_backing.releaseValue(.{ .tagged = .{ .tag = tagged.tag, .inner = new_inner } });
+        return err;
+    };
 }
 
 /// >byte-array ( value -- value ) - Ensure byte-array backing storage is owned
@@ -2392,14 +2708,27 @@ fn nativeToByteArray(ctx: *Context) anyerror!void {
     switch (val) {
         .byte_array => |ba| {
             if (!ba.isBorrowed()) {
-                try ctx.stack.push(val);
+                // Already owned; transfer the popped reference straight back.
+                ctx.stack.pushMoved(val) catch |err| {
+                    container_backing.releaseValue(val);
+                    return err;
+                };
                 return;
             }
 
-            try ctx.stack.push(.{ .byte_array = try copyByteArrayToOwned(ctx.containerAllocator(), ba) });
+            const owned = copyByteArrayToOwned(ctx.allocator, ba) catch |err| {
+                container_backing.releaseValue(val);
+                return err;
+            };
+            container_backing.releaseValue(val);
+            ctx.stack.pushMoved(.{ .byte_array = owned }) catch |err| {
+                container_backing.releaseValue(.{ .byte_array = owned });
+                return err;
+            };
         },
-        .tagged => |tagged| try clonePackedToOwned(ctx, tagged),
+        .tagged => try clonePackedToOwned(ctx, val),
         else => {
+            container_backing.releaseValue(val);
             setErrorContext(ctx, ">byte-array expected byte-array or packed value, got {s}", .{valueTypeName(val)});
             return error.TypeMismatch;
         },
@@ -2409,13 +2738,18 @@ fn nativeToByteArray(ctx: *Context) anyerror!void {
 /// >hash ( mutable-map -- hash ) - Snapshot mutable-map into an immutable hash
 fn nativeToHashMutableMap(ctx: *Context) anyerror!void {
     const val = try ctx.stack.pop();
+    defer container_backing.releaseValue(val);
     const m = val.mutable_map;
     const alloc = ctx.quotationAllocator();
     const new_hash = alloc.create(HashTable) catch return error.OutOfMemory;
     new_hash.* = HashTable{};
-    var iter = m.iterator();
+    var iter = m.map.iterator();
     while (iter.next()) |entry| {
         const key_copy = alloc.dupe(u8, entry.key_ptr.*) catch return error.OutOfMemory;
+        // The hash becomes a fresh owner of each value; retain before the
+        // mutable-map is released below so destroying it does not drop the last
+        // reference to a refcounted value the hash still points at.
+        container_backing.retainValue(entry.value_ptr.*);
         new_hash.put(alloc, key_copy, entry.value_ptr.*) catch return error.OutOfMemory;
     }
     try ctx.stack.push(.{ .hash = new_hash });
@@ -2452,9 +2786,9 @@ fn nativePeekByteArray(ctx: *Context) anyerror!void {
     const width_val = try popFixnum(ctx);
     const offset_val = try popFixnum(ctx);
     const ba_val = try ctx.stack.pop();
+    defer container_backing.releaseValue(ba_val);
 
     const ba = ba_val.byte_array;
-    const bytes = ba.slice();
 
     _ = try validateWidth(ctx, width_val);
     const width: usize = @intCast(width_val);
@@ -2464,6 +2798,10 @@ fn nativePeekByteArray(ctx: *Context) anyerror!void {
         return error.IndexOutOfBounds;
     }
     const offset: usize = @intCast(offset_val);
+
+    ba.header.lock();
+    defer ba.header.unlock();
+    const bytes = ba.slice();
 
     if (offset + width > bytes.len) {
         setErrorContext(ctx, "offset {d} + width {d} exceeds byte-array length {d}", .{ offset, width, bytes.len });
@@ -2503,19 +2841,31 @@ fn nativePokeByteArray(ctx: *Context) anyerror!void {
     const ba_val = try ctx.stack.pop();
 
     const ba = ba_val.byte_array;
-    const bytes = ba.slice();
 
-    _ = try validateWidth(ctx, width_val);
+    _ = validateWidth(ctx, width_val) catch |err| {
+        container_backing.releaseValue(value);
+        container_backing.releaseValue(ba_val);
+        return err;
+    };
     const width: usize = @intCast(width_val);
 
     if (offset_val < 0) {
+        container_backing.releaseValue(value);
+        container_backing.releaseValue(ba_val);
         setErrorContext(ctx, "negative offset {d}", .{offset_val});
         return error.IndexOutOfBounds;
     }
     const offset: usize = @intCast(offset_val);
 
+    ba.header.lock();
+    const bytes = ba.slice();
+
     if (offset + width > bytes.len) {
-        setErrorContext(ctx, "offset {d} + width {d} exceeds byte-array length {d}", .{ offset, width, bytes.len });
+        const ba_len = bytes.len;
+        ba.header.unlock();
+        container_backing.releaseValue(value);
+        container_backing.releaseValue(ba_val);
+        setErrorContext(ctx, "offset {d} + width {d} exceeds byte-array length {d}", .{ offset, width, ba_len });
         return error.IndexOutOfBounds;
     }
 
@@ -2525,11 +2875,17 @@ fn nativePokeByteArray(ctx: *Context) anyerror!void {
     const bits: u64 = switch (value) {
         .fixnum => |i| blk: {
             if (i < 0) {
+                ba.header.unlock();
+                container_backing.releaseValue(value);
+                container_backing.releaseValue(ba_val);
                 setErrorContext(ctx, "#poke! value must be non-negative, got {d}", .{i});
                 return error.FixnumOverflow;
             }
             const u: u64 = @intCast(i);
             if (u > max_val) {
+                ba.header.unlock();
+                container_backing.releaseValue(value);
+                container_backing.releaseValue(ba_val);
                 setErrorContext(ctx, "#poke! value {d} exceeds range for width {d} (max {d})", .{ u, width, max_val });
                 return error.FixnumOverflow;
             }
@@ -2537,17 +2893,26 @@ fn nativePokeByteArray(ctx: *Context) anyerror!void {
         },
         .bignum => |b| blk: {
             if (!b.fits(u64)) {
+                ba.header.unlock();
+                container_backing.releaseValue(value);
+                container_backing.releaseValue(ba_val);
                 setErrorContext(ctx, "#poke! value exceeds range for width {d}", .{width});
                 return error.FixnumOverflow;
             }
             const u = b.toInt(u64) catch unreachable;
             if (u > max_val) {
+                ba.header.unlock();
+                container_backing.releaseValue(value);
+                container_backing.releaseValue(ba_val);
                 setErrorContext(ctx, "#poke! value {d} exceeds range for width {d} (max {d})", .{ u, width, max_val });
                 return error.FixnumOverflow;
             }
             break :blk u;
         },
         else => {
+            ba.header.unlock();
+            container_backing.releaseValue(value);
+            container_backing.releaseValue(ba_val);
             setErrorContext(ctx, "#poke! expected fixnum or bignum value, got {s}", .{valueTypeName(value)});
             return error.TypeMismatch;
         },
@@ -2561,8 +2926,13 @@ fn nativePokeByteArray(ctx: *Context) anyerror!void {
         8 => std.mem.writeInt(u64, slice[0..8], bits, native_endian),
         else => unreachable,
     }
+    ba.header.unlock();
+    container_backing.releaseValue(value);
 
-    try ctx.stack.push(.{ .byte_array = ba });
+    ctx.stack.pushMoved(.{ .byte_array = ba }) catch |err| {
+        container_backing.releaseValue(.{ .byte_array = ba });
+        return err;
+    };
 }
 
 /// #peek ( byte-array offset width -- fixnum ) - Entry point with dispatch
@@ -2650,12 +3020,10 @@ test "borrowed byte-array #nth! allows element writes" {
     defer ctx.deinit();
 
     var backing = [_]u8{ 10, 20, 30 };
-    var ba = ByteArray{
-        .items = backing[0..],
-        .storage = .{ .borrowed = backing[0..] },
-    };
+    const ba = try value_mod.makeBorrowedByteArray(std.testing.allocator, backing[0..]);
+    defer container_backing.releaseValue(.{ .byte_array = ba });
 
-    try ctx.stack.push(.{ .byte_array = &ba });
+    try ctx.stack.push(.{ .byte_array = ba });
     try ctx.stack.push(.{ .fixnum = 1 });
     try ctx.stack.push(.{ .fixnum = 99 });
 
@@ -2664,8 +3032,9 @@ test "borrowed byte-array #nth! allows element writes" {
     try std.testing.expectEqual(@as(u8, 99), backing[1]);
     try std.testing.expectEqual(@as(usize, 1), ctx.stack.depth());
     const result = try ctx.stack.pop();
+    defer container_backing.releaseValue(result);
     try std.testing.expect(result == .byte_array);
-    try std.testing.expect(result.byte_array == &ba);
+    try std.testing.expect(result.byte_array == ba);
 }
 
 test "borrowed byte-array #poke! allows element writes" {
@@ -2673,12 +3042,10 @@ test "borrowed byte-array #poke! allows element writes" {
     defer ctx.deinit();
 
     var backing = [_]u8{ 0x00, 0x00, 0x00, 0x00 };
-    var ba = ByteArray{
-        .items = backing[0..],
-        .storage = .{ .borrowed = backing[0..] },
-    };
+    const ba = try value_mod.makeBorrowedByteArray(std.testing.allocator, backing[0..]);
+    defer container_backing.releaseValue(.{ .byte_array = ba });
 
-    try ctx.stack.push(.{ .byte_array = &ba });
+    try ctx.stack.push(.{ .byte_array = ba });
     try ctx.stack.push(.{ .fixnum = 1 });
     try ctx.stack.push(.{ .fixnum = 0xABCD });
     try ctx.stack.push(.{ .fixnum = 2 });
@@ -2689,8 +3056,9 @@ test "borrowed byte-array #poke! allows element writes" {
     try std.testing.expectEqual(@as(u8, 0xAB), backing[2]);
     try std.testing.expectEqual(@as(usize, 1), ctx.stack.depth());
     const result = try ctx.stack.pop();
+    defer container_backing.releaseValue(result);
     try std.testing.expect(result == .byte_array);
-    try std.testing.expect(result.byte_array == &ba);
+    try std.testing.expect(result.byte_array == ba);
 }
 
 test "borrowed byte-array structural mutations are rejected" {
@@ -2698,18 +3066,16 @@ test "borrowed byte-array structural mutations are rejected" {
     defer ctx.deinit();
 
     var backing = [_]u8{ 1, 2, 3 };
-    var ba = ByteArray{
-        .items = backing[0..],
-        .storage = .{ .borrowed = backing[0..] },
-    };
+    const ba = try value_mod.makeBorrowedByteArray(std.testing.allocator, backing[0..]);
+    defer container_backing.releaseValue(.{ .byte_array = ba });
 
-    try ctx.stack.push(.{ .byte_array = &ba });
+    try ctx.stack.push(.{ .byte_array = ba });
     try ctx.stack.push(.{ .fixnum = 2 });
     try std.testing.expectError(error.InvalidArgument, nativeShrinkMut(&ctx));
     try std.testing.expectEqual(@as(usize, 0), ctx.stack.depth());
     try std.testing.expectEqual(@as(usize, 3), backing.len);
 
-    try ctx.stack.push(.{ .byte_array = &ba });
+    try ctx.stack.push(.{ .byte_array = ba });
     try ctx.stack.push(.{ .fixnum = 5 });
     try ctx.stack.push(.{ .fixnum = 0 });
     try std.testing.expectError(error.InvalidArgument, nativeGrowMut(&ctx));
@@ -2721,19 +3087,19 @@ test ">byte-array on owned byte-array is a no-op" {
     var ctx = Context.init(std.testing.allocator);
     defer ctx.deinit();
 
-    var items = [_]u8{ 1, 2, 3 };
-    var ba = ByteArray{
-        .items = items[0..],
-        .owned_items = .{ .items = items[0..], .capacity = items.len },
-        .storage = .owned,
-    };
+    const items = [_]u8{ 1, 2, 3 };
+    const ba = try ByteArray.create(std.testing.allocator);
+    defer container_backing.releaseValue(.{ .byte_array = ba });
+    try ba.ensureTotalCapacity(std.testing.allocator, items.len);
+    ba.appendSliceAssumeCapacity(items[0..]);
 
-    try ctx.stack.push(.{ .byte_array = &ba });
+    try ctx.stack.push(.{ .byte_array = ba });
     try nativeToByteArray(&ctx);
 
     const result = try ctx.stack.pop();
+    defer container_backing.releaseValue(result);
     try std.testing.expect(result == .byte_array);
-    try std.testing.expect(result.byte_array == &ba);
+    try std.testing.expect(result.byte_array == ba);
 }
 
 test ">byte-array copies borrowed byte-array to owned storage" {
@@ -2741,17 +3107,16 @@ test ">byte-array copies borrowed byte-array to owned storage" {
     defer ctx.deinit();
 
     var items = [_]u8{ 9, 8, 7 };
-    var ba = ByteArray{
-        .items = items[0..],
-        .storage = .{ .borrowed = items[0..] },
-    };
+    const ba = try value_mod.makeBorrowedByteArray(std.testing.allocator, items[0..]);
+    defer container_backing.releaseValue(.{ .byte_array = ba });
 
-    try ctx.stack.push(.{ .byte_array = &ba });
+    try ctx.stack.push(.{ .byte_array = ba });
     try nativeToByteArray(&ctx);
 
     const result = try ctx.stack.pop();
+    defer container_backing.releaseValue(result);
     try std.testing.expect(result == .byte_array);
-    try std.testing.expect(result.byte_array != &ba);
+    try std.testing.expect(result.byte_array != ba);
     try std.testing.expect(!result.byte_array.isBorrowed());
     try std.testing.expectEqualSlices(u8, items[0..], result.byte_array.slice());
 }
@@ -2761,11 +3126,9 @@ test ">byte-array copies borrowed packed backing and preserves tag" {
     defer ctx.deinit();
 
     var items = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD };
-    var ba = ByteArray{
-        .items = items[0..],
-        .storage = .{ .borrowed = items[0..] },
-    };
-    const inner = Value{ .byte_array = &ba };
+    const ba = try value_mod.makeBorrowedByteArray(std.testing.allocator, items[0..]);
+    defer container_backing.releaseValue(.{ .byte_array = ba });
+    const inner = Value{ .byte_array = ba };
     const packed_type = value_mod.VirtualType{
         .name = "packed-u8",
         .inner_type = "byte-array",
@@ -2780,6 +3143,7 @@ test ">byte-array copies borrowed packed backing and preserves tag" {
     try nativeToByteArray(&ctx);
 
     const result = try ctx.stack.pop();
+    defer container_backing.releaseValue(result);
     try std.testing.expect(result == .tagged);
     try std.testing.expect(result.tagged.tag == &packed_type);
     try std.testing.expect(result.tagged.inner.* == .byte_array);

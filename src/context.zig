@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 
 const Stack = @import("stack.zig").Stack;
 const Dictionary = @import("dictionary.zig").Dictionary;
+const container_backing = @import("container_backing.zig");
 
 const value_mod = @import("value.zig");
 const Instruction = value_mod.Instruction;
@@ -247,10 +248,13 @@ pub const Context = struct {
     stack: Stack,
     dictionary: Dictionary,
     arena: std.heap.ArenaAllocator,
-    /// Shared arena for mutable container backing storage. Owned by the root
-    /// context and shared by pointer to all child task contexts so that
-    /// container allocations outlive any individual task's arena.
-    container_arena: *std.heap.ArenaAllocator,
+    /// Instruction slices belonging to quotations the parser or `curry`
+    /// allocated on this context's `arena`, recorded so the captured
+    /// container literals can be released before the arena tears down.
+    /// Only quotations whose body contains at least one container
+    /// `push_literal` are recorded; the scan happens once at
+    /// construction.
+    container_release_list: std.ArrayListUnmanaged([]const Instruction) = .{},
     allocator: Allocator,
     call_stack: std.ArrayListUnmanaged(CallFrame),
     error_details: std.ArrayListUnmanaged(ErrorDetail),
@@ -602,16 +606,10 @@ pub const Context = struct {
     /// Initialize a new interpreter context with an empty stack and primitives.
     /// Note: This does NOT load the prelude. Call loadPrelude() separately.
     pub fn init(allocator: Allocator) Context {
-        const ca = allocator.create(std.heap.ArenaAllocator) catch |err| {
-            std.debug.panic("Failed to allocate container arena: {any}", .{err});
-        };
-        ca.* = std.heap.ArenaAllocator.init(allocator);
-
         var ctx = Context{
             .stack = Stack.init(allocator),
             .dictionary = Dictionary.init(allocator),
             .arena = std.heap.ArenaAllocator.init(allocator),
-            .container_arena = ca,
             .allocator = allocator,
             .call_stack = .{},
             .error_details = .{},
@@ -633,14 +631,16 @@ pub const Context = struct {
         };
         ctx.lock_order_tracker.* = .{};
 
-        // Allocate the module cache M{} on the arena.
-        ctx.module_cache_value = ctx.arena.allocator().create(value_mod.MutableMap) catch |err| {
+        // Allocate the module cache M{} via the refcounted container path so
+        // it survives cross-worker mutation and is freed deterministically
+        // during root-context teardown.
+        ctx.module_cache_value = value_mod.MutableMap.create(allocator) catch |err| {
             std.debug.panic("Failed to allocate module cache: {any}", .{err});
         };
-        ctx.module_cache_value.* = .{};
 
-        // Allocate the shared hook registry on the container arena.
-        ctx.hook_registry = ca.allocator().create(HookRegistry) catch |err| {
+        // Allocate the shared hook registry on the long-lived allocator; the
+        // root context frees it in deinit.
+        ctx.hook_registry = allocator.create(HookRegistry) catch |err| {
             std.debug.panic("Failed to allocate hook registry: {any}", .{err});
         };
         ctx.hook_registry.* = .{};
@@ -700,7 +700,6 @@ pub const Context = struct {
             .stack = Stack.init(allocator),
             .dictionary = Dictionary.init(allocator),
             .arena = std.heap.ArenaAllocator.init(allocator),
-            .container_arena = parent.container_arena,
             .allocator = allocator,
             .call_stack = .{},
             .error_details = .{},
@@ -750,6 +749,9 @@ pub const Context = struct {
             var cloned_frame = ParameterFrame{};
             var iter = parent_frame.iterator();
             while (iter.next()) |entry| {
+                // The cloned task context co-owns the shared container backing,
+                // so it takes its own owning reference.
+                container_backing.retainValue(entry.value_ptr.*);
                 try cloned_frame.put(allocator, entry.key_ptr.*, entry.value_ptr.*);
             }
             try ctx.parameter_env.append(allocator, cloned_frame);
@@ -863,7 +865,7 @@ pub const Context = struct {
     /// Free all resources used by the context.
     pub fn deinit(self: *Context) void {
         for (self.parameter_env.items) |*frame| {
-            frame.deinit(self.allocator);
+            self.deinitParameterFrame(frame);
         }
         self.parameter_env.deinit(self.allocator);
         for (self.local_frames.items) |*frame| {
@@ -904,16 +906,36 @@ pub const Context = struct {
         self.pic_cache.deinit(self.allocator);
         // thrown_error, error_value boxes, bignum boxes (header and limbs),
         // and task error_obj boxes are all arena-allocated; they are
-        // reclaimed by arena.deinit.
+        // reclaimed by arena.deinit. The refcounted backing carried in an
+        // unrecovered error's `data` field is not arena-owned, so release it
+        // here before discarding the stash.
+        if (self.thrown_error) |thrown| {
+            if (thrown.data) |data| container_backing.releaseValue(data.*);
+        }
         self.thrown_error = null;
+
+        // Drop owning references in lifecycle order: residual stack
+        // slots first, then captured container literals in word bodies
+        // (dictionary) and arena-owned quotations. All releases must
+        // happen before the arena that owns the quotation instructions
+        // is torn down.
+        self.stack.clear();
+        self.dictionary.walkContainerReleaseList();
+        self.walkContainerReleaseList();
+        self.container_release_list.deinit(self.allocator);
+
         self.arena.deinit();
+        self.dictionary.deinit();
         if (self.parent_context == null) {
+            // Release the refcounted module cache before tearing down the
+            // root-owned allocators it sits in front of. Child contexts share
+            // the parent's pointer without retaining and skip this branch.
+            container_backing.releaseValue(.{ .mutable_map = self.module_cache_value });
+            self.hook_registry.deinit(self.allocator);
+            self.allocator.destroy(self.hook_registry);
             self.allocator.destroy(self.lock_order_tracker);
             self.allocator.destroy(self.shared_lock);
-            self.container_arena.deinit();
-            self.allocator.destroy(self.container_arena);
         }
-        self.dictionary.deinit();
         self.stack.deinit();
     }
 
@@ -922,10 +944,41 @@ pub const Context = struct {
         return self.arena.allocator();
     }
 
-    /// Allocator for mutable container backing storage. Shared across all
-    /// task contexts so that container data outlives any individual task's arena.
-    pub fn containerAllocator(self: *Context) Allocator {
-        return self.container_arena.allocator();
+    /// If `instructions` contains any container-variant `push_literal`,
+    /// record the slice on this context's release list. The walk at
+    /// `deinit` invokes `releaseInstructionsContainerLiterals` on every
+    /// recorded slice before the arena that owns the instructions is
+    /// torn down, keeping captured container backings alive until the
+    /// quotation that captured them is freed.
+    pub fn registerQuotationContainerLiterals(self: *Context, instructions: []const Instruction) !void {
+        if (!container_backing.instructionsHaveContainerLiteral(instructions)) return;
+        try self.container_release_list.append(self.allocator, instructions);
+    }
+
+    /// Release the container literals captured by every quotation
+    /// registered on this context. Idempotent across calls because the
+    /// list is cleared after walking.
+    pub fn walkContainerReleaseList(self: *Context) void {
+        for (self.container_release_list.items) |instrs| {
+            container_backing.releaseInstructionsContainerLiterals(instrs);
+        }
+        self.container_release_list.clearRetainingCapacity();
+    }
+
+    /// Remove every entry from this context's release list whose slice
+    /// pointer matches `instructions`. Called by `defineWord` when a
+    /// parsed quotation is about to become a word body so the dictionary
+    /// becomes the sole owner of the release callback and we don't
+    /// double-release at teardown.
+    pub fn unregisterQuotationContainerLiterals(self: *Context, instructions: []const Instruction) void {
+        var i: usize = 0;
+        while (i < self.container_release_list.items.len) {
+            if (self.container_release_list.items[i].ptr == instructions.ptr) {
+                _ = self.container_release_list.swapRemove(i);
+            } else {
+                i += 1;
+            }
+        }
     }
 
     /// Clear all error details and call stack.
@@ -979,11 +1032,22 @@ pub const Context = struct {
         try self.parameter_env.append(self.allocator, ParameterFrame{});
     }
 
+    /// Release the owning reference each binding in a parameter frame holds
+    /// over its container value, then free the frame's storage. A frame slot
+    /// is an owning reference, so tearing the frame down drops those refs.
+    fn deinitParameterFrame(self: *Context, frame: *ParameterFrame) void {
+        var iter = frame.iterator();
+        while (iter.next()) |entry| {
+            container_backing.releaseValue(entry.value_ptr.*);
+        }
+        frame.deinit(self.allocator);
+    }
+
     /// Pop the top parameter frame from the environment stack.
     pub fn popParameterFrame(self: *Context) void {
         if (self.parameter_env.items.len > 0) {
             const last_idx = self.parameter_env.items.len - 1;
-            self.parameter_env.items[last_idx].deinit(self.allocator);
+            self.deinitParameterFrame(&self.parameter_env.items[last_idx]);
             self.parameter_env.items.len -= 1;
         }
     }
@@ -995,7 +1059,14 @@ pub const Context = struct {
             return error.OutOfMemory; // Should never happen if pushParameterFrame was called
         }
         const top_index = self.parameter_env.items.len - 1;
-        try self.parameter_env.items[top_index].put(self.allocator, name, value);
+        // The frame slot takes an owning reference; release any value it
+        // displaces so a rebinding within the same frame does not leak.
+        const gop = try self.parameter_env.items[top_index].getOrPut(self.allocator, name);
+        if (gop.found_existing) {
+            container_backing.releaseValue(gop.value_ptr.*);
+        }
+        container_backing.retainValue(value);
+        gop.value_ptr.* = value;
     }
 
     // =========================================================================
@@ -1293,6 +1364,20 @@ pub const Context = struct {
             try self.local_frames.items[top_index].put(self.allocator, name, def);
         } else {
             try self.dictionary.put(name, def);
+        }
+
+        // Compound bodies that capture container literals must be
+        // tracked so the captured backings can be released when the
+        // dictionary tears down. A parsed quotation literal already sits
+        // on the context's release list; transfer ownership by removing
+        // it there before re-registering on the dictionary so teardown
+        // doesn't double-release.
+        switch (def.action) {
+            .compound => |instrs| {
+                self.unregisterQuotationContainerLiterals(instrs);
+                try self.dictionary.registerCompoundBody(instrs);
+            },
+            .native, .host_callback => {},
         }
     }
 
@@ -4317,6 +4402,56 @@ test "quotation allocator frees on deinit" {
         .name = "test-word",
         .action = .{ .compound = instrs },
     });
+}
+
+test "registerQuotationContainerLiterals: skips scalar-only quotations" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const instrs = try ctx.quotationAllocator().alloc(Instruction, 2);
+    instrs[0] = .{ .op = .{ .push_literal = .{ .fixnum = 1 } }, .line = 0 };
+    instrs[1] = .{ .op = .{ .call_word = "drop" }, .line = 0 };
+
+    try ctx.registerQuotationContainerLiterals(instrs);
+    try std.testing.expectEqual(@as(usize, 0), ctx.container_release_list.items.len);
+}
+
+test "registerQuotationContainerLiterals: records quotations with container literals" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const dummy_vec = try value_mod.Vector.create(std.testing.allocator);
+    // Two registrations of the same instrs slice means the walk will
+    // release the embedded vector twice. Bump refcount once so total
+    // refs after create+retain (=2) match the two walk-releases.
+    dummy_vec.header.retain();
+    const instrs = try ctx.quotationAllocator().alloc(Instruction, 2);
+    instrs[0] = .{ .op = .{ .push_literal = .{ .fixnum = 7 } }, .line = 0 };
+    instrs[1] = .{ .op = .{ .push_literal = .{ .vector = dummy_vec } }, .line = 0 };
+
+    try ctx.registerQuotationContainerLiterals(instrs);
+    try ctx.registerQuotationContainerLiterals(instrs);
+    try std.testing.expectEqual(@as(usize, 2), ctx.container_release_list.items.len);
+
+    ctx.walkContainerReleaseList();
+    try std.testing.expectEqual(@as(usize, 0), ctx.container_release_list.items.len);
+    // walkContainerReleaseList consumed both refs and destroyed dummy_vec.
+}
+
+test "Context.deinit walks release list before arena teardown" {
+    // Asserts the wiring does not crash and the testing allocator does
+    // not flag a leak through the release-list storage itself.
+    var ctx = Context.init(std.testing.allocator);
+
+    const dummy_vec = try value_mod.Vector.create(std.testing.allocator);
+    // One registration of the slice; the deinit walk releases the
+    // embedded vector once. The create's rc=1 balances that single
+    // release, so the vec is destroyed cleanly by deinit.
+    const instrs = try ctx.quotationAllocator().alloc(Instruction, 1);
+    instrs[0] = .{ .op = .{ .push_literal = .{ .vector = dummy_vec } }, .line = 0 };
+    try ctx.registerQuotationContainerLiterals(instrs);
+
+    ctx.deinit();
 }
 
 test "call stack captured on error, calling an unknown word" {

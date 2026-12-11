@@ -16,6 +16,7 @@ const StructInstance = value_mod.StructInstance;
 const Task = @import("../task.zig").Task;
 const Channel = @import("../channel.zig").Channel;
 const dispatch_mod = @import("../dispatch.zig");
+const container_backing = @import("../container_backing.zig");
 
 const stack_effect_mod = @import("../stack_effect.zig");
 const StackEffect = stack_effect_mod.StackEffect;
@@ -292,10 +293,10 @@ pub fn formatValueBrief(allocator: Allocator, val: Value, max_len: usize) ![]con
         .array => |items| std.fmt.allocPrint(allocator, "array[{d}]", .{items.len}),
         .quotation => |q| std.fmt.allocPrint(allocator, "quotation[{d}]", .{q.instructions.len}),
         .hash => |h| std.fmt.allocPrint(allocator, "hash[{d}]", .{h.count()}),
-        .vector => |v| std.fmt.allocPrint(allocator, "vector[{d}]", .{v.items.len}),
+        .vector => |v| std.fmt.allocPrint(allocator, "vector[{d}]", .{v.list.items.len}),
         .byte_array => |b| std.fmt.allocPrint(allocator, "byte-array[{d}]", .{b.slice().len}),
         .set => |s| std.fmt.allocPrint(allocator, "set[{d}]", .{s.count()}),
-        .mutable_map => |m| std.fmt.allocPrint(allocator, "mutable-map[{d}]", .{m.count()}),
+        .mutable_map => |m| std.fmt.allocPrint(allocator, "mutable-map[{d}]", .{m.map.count()}),
         .stream => allocator.dupe(u8, "<stream>"),
         .resource => |r| std.fmt.allocPrint(allocator, "<resource:{s}>", .{r.type_name}),
         .parameter => |p| std.fmt.allocPrint(allocator, "<parameter {s}>", .{p.name}),
@@ -363,6 +364,7 @@ pub fn popAs(comptime tag: std.meta.Tag(Value), ctx: *Context) !std.meta.TagPayl
         tag => |payload| return payload,
         else => {
             setTypeMismatchError(ctx, comptime tagDisplayName(tag), val);
+            container_backing.releaseValue(val);
             return error.TypeMismatch;
         },
     }
@@ -388,6 +390,7 @@ pub fn popFixnum(ctx: *Context) !i64 {
 /// Only the explicit false value is false. All other values are true.
 pub fn popBoolean(ctx: *Context) !bool {
     const val = try ctx.stack.pop();
+    defer container_backing.releaseValue(val);
     return switch (val) {
         .boolean => |b| b,
         else => true,

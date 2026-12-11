@@ -499,7 +499,11 @@ pub fn parseTopLevel(allocator: Allocator, tokenizer: *Tokenizer, ctx: ?*Context
         }
     }
 
-    return instructions.toOwnedSlice(allocator) catch return ParseError.OutOfMemory;
+    const instrs = instructions.toOwnedSlice(allocator) catch return ParseError.OutOfMemory;
+    if (ctx) |c| {
+        c.registerQuotationContainerLiterals(instrs) catch return ParseError.OutOfMemory;
+    }
+    return instrs;
 }
 
 /// Parse a quotation. If ctx is provided, parse-time words will be executed.
@@ -536,6 +540,9 @@ pub fn parseQuotationUntil(allocator: Allocator, tokenizer: *Tokenizer, ctx: ?*C
         const column = tok.column;
         if (std.mem.eql(u8, token, close_delim)) {
             const instrs = instructions.toOwnedSlice(allocator) catch return ParseError.OutOfMemory;
+            if (ctx) |c| {
+                c.registerQuotationContainerLiterals(instrs) catch return ParseError.OutOfMemory;
+            }
             return Quotation{ .instructions = instrs, .effect = quotation_effect };
         } else if (std.mem.eql(u8, token, "[")) {
             is_first_token = false;

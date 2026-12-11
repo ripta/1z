@@ -14,6 +14,7 @@ const dispatch_helpers = @import("dispatch_helpers.zig");
 const dispatch_mod = @import("../dispatch.zig");
 const Primitive = @import("types.zig").Primitive;
 const tasks = @import("tasks.zig");
+const container_backing = @import("../container_backing.zig");
 
 const popQuotation = helpers.popQuotation;
 
@@ -49,6 +50,7 @@ pub fn nativeMakeHash(ctx: *Context) anyerror!void {
     // Create a new hash table
     const hash = ctx.quotationAllocator().create(HashTable) catch return error.OutOfMemory;
     hash.* = HashTable{};
+    errdefer container_backing.releaseValue(.{ .hash = hash });
 
     // Parse instructions as key: value pairs
     var i: usize = 0;
@@ -82,9 +84,15 @@ pub fn nativeMakeHash(ctx: *Context) anyerror!void {
         i += 1;
 
         while (i < instrs.len and instrs[i].op == .call_word) : (i += 1) {}
-        const val = if (i - val_start == 1 and instrs[val_start].op == .push_literal)
-            instrs[val_start].op.push_literal
-        else blk: {
+        // push_literal values are borrowed from the instruction stream, so a
+        // hash slot becomes a new owner and must retain. call_word values were
+        // popped from the stack into a transient C-local, so the slot inherits
+        // ownership without an additional retain.
+        const val = if (i - val_start == 1 and instrs[val_start].op == .push_literal) blk: {
+            const v = instrs[val_start].op.push_literal;
+            container_backing.retainValue(v);
+            break :blk v;
+        } else blk: {
             try ctx.executeQuotation(.{ .instructions = instrs[val_start..i] });
             break :blk ctx.stack.pop() catch {
                 helpers.setErrorContext(ctx, "value for key '{s}' produced no result", .{key});
@@ -92,12 +100,17 @@ pub fn nativeMakeHash(ctx: *Context) anyerror!void {
             };
         };
 
-        // Copy key to arena for persistence
-        const key_copy = ctx.quotationAllocator().dupe(u8, key) catch return error.OutOfMemory;
-        hash.put(ctx.quotationAllocator(), key_copy, val) catch return error.OutOfMemory;
+        const key_copy = ctx.quotationAllocator().dupe(u8, key) catch {
+            container_backing.releaseValue(val);
+            return error.OutOfMemory;
+        };
+        hash.put(ctx.quotationAllocator(), key_copy, val) catch {
+            container_backing.releaseValue(val);
+            return error.OutOfMemory;
+        };
     }
 
-    try ctx.stack.push(.{ .hash = hash });
+    try ctx.stack.pushMoved(.{ .hash = hash });
 }
 
 /// make-vector ( quotation -- vector ) - Create a vector from values in quotation
@@ -106,27 +119,32 @@ pub fn nativeMakeVector(ctx: *Context) anyerror!void {
     const quot = try popQuotation(ctx);
     const instrs = quot.instructions;
 
-    const alloc = ctx.containerAllocator();
-    const in_task = ctx.parent_context != null;
+    const vec = Vector.create(ctx.allocator) catch return error.OutOfMemory;
+    errdefer container_backing.releaseValue(.{ .vector = vec });
 
-    const vec = alloc.create(Vector) catch return error.OutOfMemory;
-    vec.* = Vector{};
-
-    // Execute each instruction and collect values
+    // Execute each instruction and collect values. push_literal values
+    // are borrowed from the instruction stream, so a vec slot becomes a
+    // new owner and must retain. call_word values were popped from the
+    // stack into a transient C-local, so the slot inherits ownership
+    // without an additional retain.
     for (instrs) |instr| {
-        var val = switch (instr.op) {
-            .push_literal => |v| v,
+        const val = switch (instr.op) {
+            .push_literal => |v| blk: {
+                container_backing.retainValue(v);
+                break :blk v;
+            },
             .call_word => blk: {
-                // Execute the word to get the value
                 try ctx.executeQuotation(.{ .instructions = @as(*const [1]Instruction, &instr) });
                 break :blk ctx.stack.pop() catch return error.OutOfMemory;
             },
         };
-        if (in_task) val = tasks.deepCopyValue(val, alloc) catch return error.OutOfMemory;
-        vec.append(alloc, val) catch return error.OutOfMemory;
+        vec.list.append(vec.header.allocator, val) catch |err| {
+            container_backing.releaseValue(val);
+            return err;
+        };
     }
 
-    try ctx.stack.push(.{ .vector = vec });
+    try ctx.stack.pushMoved(.{ .vector = vec });
 }
 
 /// make-byte-array ( quotation -- byte-array ) - Create a byte array from values in quotation
@@ -135,13 +153,16 @@ pub fn nativeMakeVector(ctx: *Context) anyerror!void {
 pub fn nativeMakeByteArray(ctx: *Context) anyerror!void {
     const quot = try popQuotation(ctx);
     const instrs = quot.instructions;
-    const alloc = ctx.containerAllocator();
 
-    // Create a new byte array
-    const ba = alloc.create(ByteArray) catch return error.OutOfMemory;
-    ba.* = ByteArray{};
+    // Create a new byte array on the thread-safe heap so the backing
+    // participates in the refcounted cross-worker lifecycle.
+    const ba = ByteArray.create(ctx.allocator) catch return error.OutOfMemory;
+    errdefer container_backing.releaseValue(.{ .byte_array = ba });
+    const alloc = ba.header.allocator;
 
-    // Execute each instruction and collect byte values
+    // Execute each instruction and collect byte values. Byte values are
+    // always fixnums, so the popped `call_word` results carry no refcounted
+    // backing and need no release.
     for (instrs) |instr| {
         const val = switch (instr.op) {
             .push_literal => |v| v,
@@ -165,7 +186,7 @@ pub fn nativeMakeByteArray(ctx: *Context) anyerror!void {
         }
     }
 
-    try ctx.stack.push(.{ .byte_array = ba });
+    try ctx.stack.pushMoved(.{ .byte_array = ba });
 }
 
 /// make-set ( quotation -- set ) - Create a set from unique values in quotation
@@ -178,11 +199,18 @@ pub fn nativeMakeSet(ctx: *Context) anyerror!void {
     // Create a new set
     const set = alloc.create(Set) catch return error.OutOfMemory;
     set.* = Set{};
+    errdefer container_backing.releaseValue(.{ .set = set });
 
-    // Execute each instruction and collect unique values
+    // Execute each instruction and collect unique values. push_literal values
+    // are borrowed from the instruction stream, so a set slot becomes a new
+    // owner and must retain. call_word values were popped from the stack into
+    // a transient C-local, so the slot inherits ownership without a retain.
     for (instrs) |instr| {
         const val = switch (instr.op) {
-            .push_literal => |v| v,
+            .push_literal => |v| blk: {
+                container_backing.retainValue(v);
+                break :blk v;
+            },
             .call_word => blk: {
                 // Execute the word to get the value
                 try ctx.executeQuotation(.{ .instructions = @as(*const [1]Instruction, &instr) });
@@ -190,10 +218,18 @@ pub fn nativeMakeSet(ctx: *Context) anyerror!void {
             },
         };
 
-        set.put(alloc, val, {}) catch return error.OutOfMemory;
+        // A duplicate key already present in the set keeps its existing owning
+        // reference; release the redundant one this iteration produced.
+        const gop = set.getOrPut(alloc, val) catch {
+            container_backing.releaseValue(val);
+            return error.OutOfMemory;
+        };
+        if (gop.found_existing) {
+            container_backing.releaseValue(val);
+        }
     }
 
-    try ctx.stack.push(.{ .set = set });
+    try ctx.stack.pushMoved(.{ .set = set });
 }
 
 /// make-mutable-map ( quotation -- mmap ) - Create a mutable map from key: value pairs
@@ -201,12 +237,10 @@ pub fn nativeMakeSet(ctx: *Context) anyerror!void {
 pub fn nativeMakeMutableMap(ctx: *Context) anyerror!void {
     const quot = try popQuotation(ctx);
     const instrs = quot.instructions;
-    const alloc = ctx.containerAllocator();
-    const in_task = ctx.parent_context != null;
 
-    // Create a new mutable map
-    const mmap = alloc.create(MutableMap) catch return error.OutOfMemory;
-    mmap.* = MutableMap{};
+    const mmap = MutableMap.create(ctx.allocator) catch return error.OutOfMemory;
+    errdefer container_backing.releaseValue(.{ .mutable_map = mmap });
+    const alloc = mmap.header.allocator;
 
     // Parse instructions as key: value pairs (same as make-hash)
     var i: usize = 0;
@@ -240,9 +274,15 @@ pub fn nativeMakeMutableMap(ctx: *Context) anyerror!void {
         const val_start = i;
         i += 1;
         while (i < instrs.len and instrs[i].op == .call_word) : (i += 1) {}
-        const val = if (i - val_start == 1 and instrs[val_start].op == .push_literal)
-            instrs[val_start].op.push_literal
-        else blk: {
+        // push_literal values are borrowed from the instruction stream, so a
+        // map slot becomes a new owner and must retain. call_word values were
+        // popped from the stack into a transient C-local, so the slot inherits
+        // ownership without an additional retain.
+        const stored_val = if (i - val_start == 1 and instrs[val_start].op == .push_literal) blk: {
+            const v = instrs[val_start].op.push_literal;
+            container_backing.retainValue(v);
+            break :blk v;
+        } else blk: {
             try ctx.executeQuotation(.{ .instructions = instrs[val_start..i] });
             break :blk ctx.stack.pop() catch {
                 helpers.setErrorContext(ctx, "value for key '{s}' produced no result", .{key});
@@ -250,13 +290,18 @@ pub fn nativeMakeMutableMap(ctx: *Context) anyerror!void {
             };
         };
 
-        // Copy key to arena for persistence
-        const key_copy = alloc.dupe(u8, key) catch return error.OutOfMemory;
-        const stored_val = if (in_task) tasks.deepCopyValue(val, alloc) catch return error.OutOfMemory else val;
-        mmap.put(alloc, key_copy, stored_val) catch return error.OutOfMemory;
+        const key_copy = alloc.dupe(u8, key) catch {
+            container_backing.releaseValue(stored_val);
+            return error.OutOfMemory;
+        };
+        mmap.map.put(alloc, key_copy, stored_val) catch |err| {
+            alloc.free(key_copy);
+            container_backing.releaseValue(stored_val);
+            return err;
+        };
     }
 
-    try ctx.stack.push(.{ .mutable_map = mmap });
+    try ctx.stack.pushMoved(.{ .mutable_map = mmap });
 }
 
 /// @set! ( mmap key value -- mmap ) - Set value in mutable map, mutate in place
@@ -295,25 +340,44 @@ pub fn nativeAtSetMut(ctx: *Context) anyerror!void {
 
     switch (obj) {
         .mutable_map => |m| {
-            const alloc = ctx.containerAllocator();
-            const stored_value = if (ctx.parent_context != null)
-                tasks.deepCopyValue(new_value, alloc) catch return error.OutOfMemory
-            else
-                new_value;
+            const alloc = m.header.allocator;
 
-            // Check if key already exists
-            if (m.get(key_str) != null) {
-                // Update existing key in place (use the same key pointer)
-                m.putAssumeCapacity(key_str, stored_value);
+            // `new_value` and `obj` were popped into C locals with ownership
+            // transferred from their stack slots. The map slot below takes
+            // over `new_value`'s reference; `obj` flows into the result slot
+            // via `pushMoved`. No extra retains are needed in either path.
+            m.header.lock();
+            const existing_entry = m.map.getEntry(key_str);
+            if (existing_entry) |entry| {
+                const displaced = entry.value_ptr.*;
+                entry.value_ptr.* = new_value;
+                m.header.unlock();
+                container_backing.releaseValue(displaced);
             } else {
-                // New key - need to copy it
-                const key_copy = alloc.dupe(u8, key_str) catch return error.OutOfMemory;
-                m.put(alloc, key_copy, stored_value) catch return error.OutOfMemory;
+                const key_copy = alloc.dupe(u8, key_str) catch {
+                    m.header.unlock();
+                    container_backing.releaseValue(new_value);
+                    container_backing.releaseValue(.{ .mutable_map = m });
+                    return error.OutOfMemory;
+                };
+                m.map.put(alloc, key_copy, new_value) catch |err| {
+                    m.header.unlock();
+                    alloc.free(key_copy);
+                    container_backing.releaseValue(new_value);
+                    container_backing.releaseValue(.{ .mutable_map = m });
+                    return err;
+                };
+                m.header.unlock();
             }
 
-            try ctx.stack.push(.{ .mutable_map = m });
+            ctx.stack.pushMoved(.{ .mutable_map = m }) catch |err| {
+                container_backing.releaseValue(.{ .mutable_map = m });
+                return err;
+            };
         },
         else => {
+            container_backing.releaseValue(new_value);
+            container_backing.releaseValue(obj);
             helpers.setTypeMismatchError(ctx, "mutable-map", obj);
             return error.TypeMismatch;
         },
@@ -349,16 +413,27 @@ pub fn nativeAtRemoveMut(ctx: *Context) anyerror!void {
     }
 
     const key = try ctx.stack.pop();
+    defer container_backing.releaseValue(key);
     const obj = try ctx.stack.pop();
 
     const key_str = try extractKeyString(ctx, key);
 
     switch (obj) {
         .mutable_map => |m| {
-            _ = m.remove(key_str);
-            try ctx.stack.push(.{ .mutable_map = m });
+            m.header.lock();
+            const removed = m.map.fetchRemove(key_str);
+            m.header.unlock();
+            if (removed) |kv| {
+                m.header.allocator.free(kv.key);
+                container_backing.releaseValue(kv.value);
+            }
+            ctx.stack.pushMoved(.{ .mutable_map = m }) catch |err| {
+                container_backing.releaseValue(.{ .mutable_map = m });
+                return err;
+            };
         },
         else => {
+            container_backing.releaseValue(obj);
             helpers.setTypeMismatchError(ctx, "mutable-map", obj);
             return error.TypeMismatch;
         },
