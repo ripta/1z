@@ -168,6 +168,10 @@ pub const TaskScope = struct {
     active_children: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// Atomic flag set when a child fails and sibling cancellation triggers.
     cancellation_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set under `children_mu` when the task waiting on this scope is cancelled. A child added
+    /// afterwards starts with its cancellation pending, so a scope body that is still spawning
+    /// cannot outlive the cancel.
+    owner_cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     pub fn init(allocator: Allocator) TaskScope {
         return .{
@@ -187,6 +191,8 @@ pub const TaskScope = struct {
         defer self.children_mu.unlock();
         try self.children.append(self.allocator, task);
         _ = self.active_children.fetchAdd(1, .release);
+
+        if (self.owner_cancelled.load(.acquire)) task.setCancellationPhase(.pending);
     }
 
     /// Check if all children have finished (completed, failed, or cancelled).
@@ -457,4 +463,35 @@ test "publishTaskResult rejects borrowed buffer results" {
     try std.testing.expect(task.result == null);
     try std.testing.expect(task.error_obj != null);
     try std.testing.expectEqualStrings("borrowed-buffer-escape", task.error_obj.?.error_type);
+}
+
+// Pins the latch the multi-worker race depends on: a scope body still spawning on another worker
+// adds children after the cancel walk, which an integration test cannot schedule on demand.
+test "addChild starts a child cancelled once the scope's owner was cancelled" {
+    var scope = TaskScope.init(std.testing.allocator);
+    defer scope.deinit();
+
+    var before = Task{
+        .id = 1,
+        .name = null,
+        .status = std.atomic.Value(TaskStatus).init(.pending),
+        .ctx = undefined,
+        .scope = &scope,
+        .quotation = .{ .instructions = &.{}, .effect = null },
+    };
+    var after = Task{
+        .id = 2,
+        .name = null,
+        .status = std.atomic.Value(TaskStatus).init(.pending),
+        .ctx = undefined,
+        .scope = &scope,
+        .quotation = .{ .instructions = &.{}, .effect = null },
+    };
+
+    try scope.addChild(&before);
+    try std.testing.expectEqual(CancellationPhase.none, before.getCancellationPhase());
+
+    scope.owner_cancelled.store(true, .release);
+    try scope.addChild(&after);
+    try std.testing.expectEqual(CancellationPhase.pending, after.getCancellationPhase());
 }

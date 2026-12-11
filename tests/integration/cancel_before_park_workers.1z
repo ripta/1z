@@ -1,0 +1,26 @@
+use "testing" ;
+use "time" ;
+
+\ Regression: cancelling a task that has not yet parked on its nested scope must
+\ still reach every child of that scope, including children the scope body
+\ spawns after the cancel arrives and children pinned to other workers. Each
+\ round cancels its outer task as soon as it is spawned, so the cancel races the
+\ outer task's start and its scope body's spawns.
+
+cancel-early-round: ( -- ) [
+  [
+    [
+      [
+        8 [ [ 100 seconds sleep ] spawn drop ] times
+      ] task-scope
+    ] spawn
+    cancel-task
+  ] task-scope
+] ;
+
+"an early cancel drains a nested scope across workers" test-section
+
+25 [ cancel-early-round ] times
+t "every round drained" assert-true
+
+"done" print-line

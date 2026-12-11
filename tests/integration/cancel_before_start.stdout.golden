@@ -1,0 +1,12 @@
+=== a task cancelled before it starts drains its nested scope ===
+Stack: [ ]
+Stack: [ ]
+PASS: nested scope drained
+Stack: [ ]
+=== a task cancelled before it starts drains a channel receive ===
+Stack: [ ]
+Stack: [ ]
+PASS: channel receiver drained
+Stack: [ ]
+done
+Stack: [ ]
