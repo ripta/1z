@@ -30,3 +30,8 @@ steps:
         make run ARGS=./examples/showcase.1z
 
 timeout: 7200s
+
+# The test step scales with cores. On the same commit, 8 vCPUs finish in 9.5 minutes against 60 on
+# the default 2-vCPU worker, which also makes each build cheaper despite the higher per-minute price.
+options:
+  machineType: 'E2_HIGHCPU_8'
