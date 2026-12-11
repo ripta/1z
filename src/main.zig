@@ -31,6 +31,7 @@ const trace_mod = @import("trace.zig");
 const call_graph = @import("call_graph.zig");
 const effect_inference = @import("effect_inference.zig");
 const aot_freeze = @import("aot_freeze.zig");
+const markers_mod = @import("primitives/markers.zig");
 const aot_image = @import("aot_image.zig");
 const aot_image_emit = @import("aot_image_emit.zig");
 const ir_codegen = @import("ir_codegen.zig");
@@ -636,10 +637,31 @@ fn printInspectHelp() void {
     var stdout_buf: [4096]u8 = undefined;
     var stdout = stdout_file.writerStreaming(&stdout_buf);
     const w = &stdout.interface;
-    w.writeAll("Usage: 1z inspect <binary>\n\n") catch {};
-    w.writeAll("Report metadata embedded in a 1z AOT binary, including target,\n") catch {};
-    w.writeAll("build mode, interpreter linkage and fallback policy, runtime\n") catch {};
-    w.writeAll("image presence, 1z version, and prelude content hash.\n") catch {};
+    w.writeAll("Usage: 1z inspect <binary>\n") catch {};
+    w.writeAll("       1z inspect --reach FEATURE <source.1z>\n\n") catch {};
+    w.writeAll("Without --reach: report metadata embedded in a 1z AOT binary,\n") catch {};
+    w.writeAll("including target, build mode, artifact class, interpreter linkage\n") catch {};
+    w.writeAll("and fallback policy, runtime image presence, dynamic-feature\n") catch {};
+    w.writeAll("touchpoints, 1z version, and prelude content hash.\n\n") catch {};
+    w.writeAll("With --reach FEATURE: freeze the source file with the interpreter\n") catch {};
+    w.writeAll("artifact class (no bans) and report every compound word that\n") catch {};
+    w.writeAll("transitively calls a native carrying the named dynamic-capability\n") catch {};
+    w.writeAll("marker, with the full call chain to the native.\n\n") catch {};
+    w.writeAll("FEATURE is one of: eval, load, compile, quotation-construction\n") catch {};
+    w.writeAll("The 'dynamic-' prefix is also accepted (e.g. dynamic-eval).\n\n") catch {};
+    w.writeAll("Artifact classes:\n") catch {};
+    w.writeAll("  interpreter          binary links the full interpreter; dynamic\n") catch {};
+    w.writeAll("                       runtime code features (eval-string, runtime\n") catch {};
+    w.writeAll("                       load, compile!) are available.\n") catch {};
+    w.writeAll("  runtime-image-aot    AOT binary with no interpreter but a\n") catch {};
+    w.writeAll("                       runtime program image; may rehydrate the\n") catch {};
+    w.writeAll("                       dictionary but cannot evaluate new source.\n") catch {};
+    w.writeAll("  interpreter-free-aot AOT binary with neither the interpreter nor\n") catch {};
+    w.writeAll("                       a runtime image; executes only the frozen\n") catch {};
+    w.writeAll("                       compiled graph.\n\n") catch {};
+    w.writeAll("Classification rule: interpreter-linked binaries are reported as\n") catch {};
+    w.writeAll("`interpreter` even when a runtime image is also present; the class\n") catch {};
+    w.writeAll("reflects the binary's maximum runtime capability.\n") catch {};
     w.flush() catch {};
 }
 
@@ -1726,9 +1748,38 @@ fn printQuotationStats(
     err_writer.flush() catch {};
 }
 
+/// Derive the freeze-time artifact class from the build's CLI flags.
+///
+/// `--interpreter-fallback=true` definitely links the interpreter, so the
+/// binary will have full runtime capability and freeze can apply the
+/// permissive `interpreter` policy. For `.false` and `.auto` the artifact
+/// might still end up interpreter-linked (codegen may emit fallback
+/// calls), but freeze stays conservative and picks the strictest
+/// applicable class: `runtime_image_aot` when the runtime image is
+/// emitted, otherwise `interpreter_free_aot`. `lock_interpreter_setting`
+/// is intentionally not consulted here: it only governs whether codegen
+/// fallback is rejected, which is a downstream concern.
+fn inferFreezeArtifactClass(
+    interpreter_fallback: ir_codegen.InterpreterFallbackMode,
+    emit_runtime_image: bool,
+) ir_codegen.ArtifactClass {
+    if (interpreter_fallback == .true) return .interpreter;
+    if (emit_runtime_image) return .runtime_image_aot;
+    return .interpreter_free_aot;
+}
+
+fn unresolvedReasonLabel(reason: aot_freeze.UnresolvedReason) []const u8 {
+    return switch (reason) {
+        .not_in_dictionary => "absent from the freeze-time dictionary",
+        .skipped_parse_time_only => "marked parse-time-only",
+        .skipped_no_stack_effect => "discovered without a stack effect",
+    };
+}
+
 fn printInterpreterLinkSummary(
     interpreter_fallback: ir_codegen.InterpreterFallbackMode,
     lock_interpreter_setting: bool,
+    emit_runtime_image: bool,
     diagnostics: *const ir_codegen.CodegenDiagnostics,
     err_writer: anytype,
 ) void {
@@ -1737,6 +1788,18 @@ fn printInterpreterLinkSummary(
         .false => lock_interpreter_setting,
         .auto => !diagnostics.has_interpreter_callbacks,
     };
+    // Build summary mirrors the artifact-class decision in
+    // `emitProgramC`. `diagnostics.image_stats` is set for both the
+    // full runtime image and the metadata-only image; only `--emit-runtime-image`
+    // produces the full image, so the build flag is the disambiguator.
+    const image_kind: ir_codegen.ImageKind = if (diagnostics.image_stats == null)
+        .none
+    else if (emit_runtime_image)
+        .full_runtime
+    else
+        .metadata_only;
+    const artifact_class = ir_codegen.classifyArtifact(!interpreter_free, image_kind);
+    err_writer.print("artifact: {s}\n", .{artifact_class.label()}) catch {};
     const status: []const u8 = if (interpreter_free) "not linked" else "linked";
     const reason: []const u8 = switch (interpreter_fallback) {
         .true => "--interpreter-fallback=true",
@@ -1750,6 +1813,8 @@ fn printInterpreterLinkSummary(
             "auto: compiled code calls interpreter",
     };
     err_writer.print("interpreter: {s} ({s})\n", .{ status, reason }) catch {};
+    const jic_status: []const u8 = if (diagnostics.jit_interpreted_call_linked) "linked" else "not linked";
+    err_writer.print("jitInterpretedCall: {s}\n", .{jic_status}) catch {};
     err_writer.flush() catch {};
 }
 
@@ -1764,6 +1829,178 @@ fn printPicStats(
         stats.sites_attempted,
     }) catch {};
     err_writer.flush() catch {};
+}
+
+fn printAotFallbackReport(
+    report: *const ir_codegen.AotFallbackReport,
+    err_writer: anytype,
+) void {
+    if (report.total() == 0) return;
+    err_writer.print("AOT interpreter fallbacks: {d} total\n", .{report.total()}) catch {};
+    inline for (@typeInfo(ir_codegen.AotFallbackCategory).@"enum".fields) |field| {
+        const cat: ir_codegen.AotFallbackCategory = @enumFromInt(field.value);
+        const count = report.totals[field.value];
+        if (count != 0) {
+            err_writer.print("  {s}: {d}\n", .{ cat.label(), count }) catch {};
+        }
+    }
+    const max_sites: usize = 16;
+    const shown = @min(report.sites.len, max_sites);
+    if (shown > 0) {
+        err_writer.writeAll("  sites:\n") catch {};
+        for (report.sites[0..shown]) |site| {
+            err_writer.print("    {s}: {s} -> {s} (line {d})\n", .{
+                site.category.label(),
+                site.caller_word,
+                site.callee_word,
+                site.line,
+            }) catch {};
+        }
+        if (report.sites.len > shown) {
+            err_writer.print("    ... {d} more\n", .{report.sites.len - shown}) catch {};
+        }
+    }
+    printAotFallbackStaticCheck(&report.static_check, err_writer);
+    err_writer.flush() catch {};
+}
+
+/// One-line per-category roll-up plus static-check parity. Emitted on
+/// every successful AOT build when the report has any sites; the
+/// verbose `printAotFallbackReport` is reserved for `--compilation-stats`
+/// and the locked-fallback error path. This is the "AOT build report
+/// line summarizing remaining fallbacks per category" called out by
+/// 255.2.
+fn printAotFallbackSummary(
+    report: *const ir_codegen.AotFallbackReport,
+    err_writer: anytype,
+) void {
+    if (report.total() == 0) {
+        // Skip emitting anything for builds that never reached the
+        // interpreter. The static-check parity is also implicitly zero
+        // and would only add noise to clean builds. A mismatch will
+        // still surface through `warnAotFallbackMismatch`.
+        return;
+    }
+    err_writer.print("AOT interpreter fallbacks: {d} total (", .{report.total()}) catch {};
+    var emitted: u32 = 0;
+    inline for (@typeInfo(ir_codegen.AotFallbackCategory).@"enum".fields) |field| {
+        const cat: ir_codegen.AotFallbackCategory = @enumFromInt(field.value);
+        const count = report.totals[field.value];
+        if (count != 0) {
+            if (emitted > 0) err_writer.writeAll(" ") catch {};
+            err_writer.print("{s}={d}", .{ cat.label(), count }) catch {};
+            emitted += 1;
+        }
+    }
+    err_writer.writeAll(")\n") catch {};
+    printAotFallbackStaticCheck(&report.static_check, err_writer);
+    err_writer.flush() catch {};
+}
+
+fn printAotFallbackStaticCheck(
+    check: *const ir_codegen.AotFallbackStaticCheck,
+    err_writer: anytype,
+) void {
+    if (!check.populated) return;
+    err_writer.print(
+        "  static-check: jitInterpretedCall={d}/{d} jitNativeWordCall={d}/{d} jitCallQuotation={d}/{d} ({s})\n",
+        .{
+            check.observed_jit_interpreted_calls,
+            check.expected_jit_interpreted_calls,
+            check.observed_jit_native_word_calls,
+            check.expected_jit_native_word_calls,
+            check.observed_jit_call_quotation,
+            check.expected_jit_call_quotation,
+            if (check.matches()) "matches build-time inventory" else "MISMATCH",
+        },
+    ) catch {};
+}
+
+/// Emit a warning line when the static cross-check disagrees with the
+/// build-time inventory. The build still succeeds: the goal at this
+/// stage is observability so codegen drift surfaces in normal builds
+/// without breaking unrelated work.
+fn warnAotFallbackMismatch(
+    check: *const ir_codegen.AotFallbackStaticCheck,
+    err_writer: anytype,
+) void {
+    if (!check.populated or check.matches()) return;
+    err_writer.print(
+        "Warning: AOT fallback inventory mismatch: " ++
+            "jitInterpretedCall observed={d} expected={d}, " ++
+            "jitNativeWordCall observed={d} expected={d}, " ++
+            "jitCallQuotation observed={d} expected={d}; " ++
+            "a codegen path is emitting an interpreter callback without classifying it.\n",
+        .{
+            check.observed_jit_interpreted_calls,
+            check.expected_jit_interpreted_calls,
+            check.observed_jit_native_word_calls,
+            check.expected_jit_native_word_calls,
+            check.observed_jit_call_quotation,
+            check.expected_jit_call_quotation,
+        },
+    ) catch {};
+}
+
+/// Render the strict-AOT compound-fallback build error. Lists every
+/// `compound_uncompiled` site with its caller, callee, line, and the
+/// callee's `NotCompilableReason` (when known) so the build report names
+/// exactly which compound words still need to compile before strict AOT
+/// can succeed. Native and quotation fallbacks are still surfaced by the
+/// summary line that the tail of the error handler emits.
+fn printCompoundFallbackRequiredError(
+    report: *const ir_codegen.AotFallbackReport,
+    err_writer: anytype,
+) void {
+    const total = report.totals[@intFromEnum(ir_codegen.AotFallbackCategory.compound_uncompiled)];
+    err_writer.print(
+        "Error: --interpreter-fallback=false rejects compound-fallback dispatch; " ++
+            "{d} call site{s} still route through the interpreter\n",
+        .{ total, if (total == 1) @as([]const u8, "") else "s" },
+    ) catch {};
+    for (report.sites) |site| {
+        if (site.category != .compound_uncompiled) continue;
+        err_writer.print("  '{s}' -> '{s}' (line {d})\n", .{
+            site.caller_word,
+            site.callee_word,
+            site.line,
+        }) catch {};
+        if (site.callee_reason) |reason| {
+            err_writer.print("      callee uncompiled: {s}: {s}\n", .{
+                reason.code(),
+                reason.message(),
+            }) catch {};
+            if (reason.hint()) |h| {
+                err_writer.print("      hint: {s}\n", .{h}) catch {};
+            }
+        } else if (site.callee_is_native) {
+            err_writer.writeAll(
+                "      callee is a native primitive without compiled AOT dispatch\n" ++
+                    "      hint: blocked until the AOT resolver provides a compiled native entry for this word\n",
+            ) catch {};
+        } else {
+            err_writer.writeAll("      callee uncompiled: NC.?: reason not categorized\n") catch {};
+        }
+    }
+}
+
+/// Render the `JitInterpretedCallLeaked` build error. The classifier
+/// said no `compound_uncompiled` site was emitted, so the binary should
+/// have zero `jitInterpretedCall(` references; the assembled C disagrees.
+/// The static cross-check counts give the user enough to spot the
+/// mismatch, and the message names the most likely cause so the codegen
+/// path can be fixed.
+fn printJitInterpretedCallLeakedError(
+    report: *const ir_codegen.AotFallbackReport,
+    err_writer: anytype,
+) void {
+    const observed = report.static_check.observed_jit_interpreted_calls;
+    err_writer.print(
+        "Error: generated AOT C contains {d} jitInterpretedCall reference{s} " ++
+            "but no compound-fallback sites were recorded; a codegen path emitted " ++
+            "a call without calling noteAotFallbackEmission.\n",
+        .{ observed, if (observed == 1) @as([]const u8, "") else "s" },
+    ) catch {};
 }
 
 fn handleHighlight(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
@@ -2026,7 +2263,7 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
     var freeze_diagnostics: aot_freeze.FreezeDiagnostics = .{};
     var freeze_result = aot_freeze.freezeModuleGraphOpts(ctx, source, &freeze_diagnostics, allocator, .{
         .compile_all_prelude = compile_all_prelude,
-        .runtime_image = emit_runtime_image_flag,
+        .artifact_class = inferFreezeArtifactClass(interpreter_fallback, emit_runtime_image_flag),
     }) catch |err| {
         if (err == error.MissingStackEffects) {
             for (freeze_diagnostics.missing_stack_effects) |name| {
@@ -2038,19 +2275,39 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
             allocator.free(freeze_diagnostics.missing_stack_effects);
         } else if (err == error.DisallowedDynamicFeature) {
             if (freeze_diagnostics.fatal_dynamic_feature) |feature_use| {
-                if (emit_runtime_image_flag and std.mem.eql(u8, feature_use.feature_name, "compile!")) {
+                if (std.mem.eql(u8, feature_use.feature_name, "compile!")) {
                     err_writer.print(
-                        "Error: 'compile!' is not yet supported in runtime-image AOT (in '{s}'); compiling new code at runtime requires growing the dispatch table, which is not yet implemented for runtime-image builds\n",
+                        "Error: 'compile!' in '{s}' is not available in AOT builds; runtime code compilation is incompatible with every AOT artifact class. Run under the interpreter if your program needs 'compile!'.\n",
+                        .{feature_use.caller_name},
+                    ) catch {};
+                } else if (std.mem.eql(u8, feature_use.feature_name, ">quotation")) {
+                    err_writer.print(
+                        "Error: '>quotation' in '{s}' is not available in interpreter-free AOT; runtime-constructed quotations require dictionary lookup machinery that interpreter-free binaries omit. If the word name is known at compile time, use a literal quotation '[ word-name ]' instead. Otherwise build with --emit-runtime-image to produce a runtime-image AOT binary, or run under the interpreter.\n",
                         .{feature_use.caller_name},
                     ) catch {};
                 } else {
                     err_writer.print(
-                        "Error: AOT build disallows dynamic feature '{s}' in '{s}'\n",
-                        .{ feature_use.feature_name, feature_use.caller_name },
+                        "Error: dynamic feature '{s}' in '{s}' is not available in interpreter-free AOT; this feature requires runtime code-loading machinery that interpreter-free binaries omit. Build with --emit-runtime-image to produce a runtime-image AOT binary, or run under the interpreter, if you need '{s}'.\n",
+                        .{ feature_use.feature_name, feature_use.caller_name, feature_use.feature_name },
+                    ) catch {};
+                }
+                if (freeze_diagnostics.unresolved_callee_hint) |hint| {
+                    err_writer.print(
+                        "  hint: callee '{s}' was {s} at freeze time, so the call site has no concrete runtime word id; the marker fired because the parse-time definition was visible, but no runtime word backs this name.\n",
+                        .{ hint.callee_name, unresolvedReasonLabel(hint.reason) },
                     ) catch {};
                 }
             } else {
-                err_writer.writeAll("Error: AOT build disallows a dynamic feature\n") catch {};
+                err_writer.writeAll("Error: AOT build rejected an unidentified dynamic feature\n") catch {};
+            }
+        } else if (err == error.DisallowedNativeInterpreterDependency) {
+            if (freeze_diagnostics.fatal_native_interpreter_dependency) |feature_use| {
+                err_writer.print(
+                    "Error: native primitive '{s}' reachable from '{s}' carries the 'interpreter-dependent' marker; its runtime path uses interpreter machinery (dictionary lookup, instruction-array execution, or runtime parsing) that interpreter-free AOT does not provide. Build with --emit-runtime-image to produce a runtime-image AOT binary, or run under the interpreter.\n",
+                    .{ feature_use.feature_name, feature_use.caller_name },
+                ) catch {};
+            } else {
+                err_writer.writeAll("Error: AOT build rejected an unidentified interpreter-dependent native\n") catch {};
             }
         } else {
             err_writer.print("Error freezing module graph: {s}\n", .{@errorName(err)}) catch {};
@@ -2106,7 +2363,7 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
 
         var dump_buf: std.ArrayListUnmanaged(u8) = .{};
         defer dump_buf.deinit(allocator);
-        _ = aot_image_emit.emitImageC(&dump_buf, allocator, ctx, manifest, &image_word_lookup) catch {
+        _ = aot_image_emit.emitImageC(&dump_buf, allocator, ctx, manifest, &image_word_lookup, .{}) catch {
             err_writer.writeAll("Error: out of memory rendering image C\n") catch {};
             err_writer.flush() catch {};
             return 1;
@@ -2119,19 +2376,11 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
         return 0;
     }
 
-    if (freeze_result.warnings.len > 0) {
-        for (freeze_result.warnings) |warning| {
-            err_writer.print(
-                "Warning: AOT build may diverge at runtime: '{s}' in '{s}'\n",
-                .{ warning.feature_name, warning.caller_name },
-            ) catch {};
-        }
-        err_writer.flush() catch {};
-    }
-
     var codegen_diagnostics: ir_codegen.CodegenDiagnostics = .{};
     defer if (codegen_diagnostics.prelude_stats.uncompiled.len > 0)
         allocator.free(codegen_diagnostics.prelude_stats.uncompiled);
+    defer if (codegen_diagnostics.aot_fallback_report.sites.len > 0)
+        allocator.free(codegen_diagnostics.aot_fallback_report.sites);
 
     // Hash the embedded prelude source unconditionally: the build path's
     // `--prelude=` handling above passes the path string directly to
@@ -2155,6 +2404,9 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
     const cc_probe = probeCCompiler(allocator);
     defer cc_probe.deinit(allocator);
 
+    const touched_features = computeTouchedDynamicFeatures(&freeze_result, ctx, allocator) catch null;
+    defer if (touched_features) |tf| allocator.free(tf);
+
     const aot_metadata: ir_codegen.AotMetadata = .{
         .interpreter_fallback_mode = interpreter_fallback,
         .interpreter_setting_locked = lock_interpreter_setting,
@@ -2167,6 +2419,7 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
         .zig_version = zig_version_str,
         .c_compiler_id = cc_probe.id,
         .c_compiler_version = cc_probe.banner,
+        .dynamic_features = touched_features,
     };
 
     const c_source = ir_codegen.emitProgramC(
@@ -2184,10 +2437,13 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
         allocator,
     ) catch |err| {
         printQuotationFallbackWarnings(&codegen_diagnostics, allow_interpreter_fallback, err_writer, allocator);
+        const printed_full_report =
+            err == error.InterpreterRequiredButLocked or compilation_stats;
         if (compilation_stats) {
             printPreludeStats(&codegen_diagnostics.prelude_stats, err_writer);
             printQuotationStats(freeze_result.quotations, err_writer);
             printPicStats(&codegen_diagnostics, err_writer);
+            printAotFallbackReport(&codegen_diagnostics.aot_fallback_report, err_writer);
         }
         if (err == error.UncompiledWords) {
             const items = codegen_diagnostics.uncompiled_words;
@@ -2221,9 +2477,26 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
                     "      hint: drop --lock-interpreter-setting, switch to --interpreter-fallback=true, " ++
                     "or rewrite the offending words so they compile without fallback.\n",
             ) catch {};
+            if (!compilation_stats) {
+                printAotFallbackReport(&codegen_diagnostics.aot_fallback_report, err_writer);
+            }
+        } else if (err == error.CompoundFallbackRequired) {
+            printCompoundFallbackRequiredError(
+                &codegen_diagnostics.aot_fallback_report,
+                err_writer,
+            );
+        } else if (err == error.JitInterpretedCallLeaked) {
+            printJitInterpretedCallLeakedError(
+                &codegen_diagnostics.aot_fallback_report,
+                err_writer,
+            );
         } else {
             err_writer.print("Error generating C source: {s}\n", .{@errorName(err)}) catch {};
         }
+        if (!printed_full_report) {
+            printAotFallbackSummary(&codegen_diagnostics.aot_fallback_report, err_writer);
+        }
+        warnAotFallbackMismatch(&codegen_diagnostics.aot_fallback_report.static_check, err_writer);
         err_writer.flush() catch {};
         return 1;
     };
@@ -2233,7 +2506,11 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
         printPreludeStats(&codegen_diagnostics.prelude_stats, err_writer);
         printQuotationStats(freeze_result.quotations, err_writer);
         printPicStats(&codegen_diagnostics, err_writer);
+        printAotFallbackReport(&codegen_diagnostics.aot_fallback_report, err_writer);
+    } else {
+        printAotFallbackSummary(&codegen_diagnostics.aot_fallback_report, err_writer);
     }
+    warnAotFallbackMismatch(&codegen_diagnostics.aot_fallback_report.static_check, err_writer);
 
     printQuotationFallbackWarnings(&codegen_diagnostics, allow_interpreter_fallback, err_writer, allocator);
 
@@ -2266,7 +2543,7 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
         }
     }
 
-    printInterpreterLinkSummary(interpreter_fallback, lock_interpreter_setting, &codegen_diagnostics, err_writer);
+    printInterpreterLinkSummary(interpreter_fallback, lock_interpreter_setting, emit_runtime_image_flag, &codegen_diagnostics, err_writer);
 
     if (codegen_diagnostics.image_stats) |stats| {
         err_writer.print("runtime-image: words={d} stack-effects={d} typevalue-slots={d} blob-present={s}\n", .{
@@ -2545,8 +2822,27 @@ const AotInspectFields = struct {
     build_mode: []const u8,
     onez_version: []const u8,
     prelude_hash: []const u8,
-    // Runtime-image fields are populated only when the binary
-    // embeds a runtime program image; absent otherwise.
+    // Artifact class names the binary's maximum semantic capability
+    // (`interpreter`, `runtime-image-aot`, or `interpreter-free-aot`).
+    // Required at schema-version=2; absent on legacy v1 binaries, in
+    // which case the inspector derives the class from
+    // `interpreter_linked` and `runtime_image_present`.
+    artifact_class: ?[]const u8 = null,
+    // Per-callback linkage breakdown. Optional so binaries built
+    // before the field existed parse cleanly; absent values are
+    // omitted from the rendered report rather than printed as
+    // "unknown."
+    jit_interpreted_call_linked: ?[]const u8 = null,
+    // Metadata-image presence indicates an interpreter-free AOT
+    // binary that carries the read-only introspection surface
+    // (word metadata, no executable bodies). Absent on v1/v2 binaries;
+    // populated at schema-version=3+.
+    metadata_image_present: ?[]const u8 = null,
+    // Runtime-image fields are populated when the binary embeds an
+    // image -- either the full runtime image or the metadata-only
+    // image. Both shapes share the same on-disk format, so the
+    // format-version / blob-present / word-count fields apply to
+    // both. Absent when no image is embedded.
     runtime_image_format_version: ?[]const u8 = null,
     runtime_image_blob_present: ?[]const u8 = null,
     runtime_image_word_count: ?[]const u8 = null,
@@ -2556,6 +2852,10 @@ const AotInspectFields = struct {
     zig_version: ?[]const u8 = null,
     c_compiler_id: ?[]const u8 = null,
     c_compiler_version: ?[]const u8 = null,
+    // Comma-separated list of dynamic-* marker names reachable in the
+    // frozen call graph, or "none". Absent on binaries built before this
+    // field was added; present on current and future builds.
+    dynamic_features: ?[]const u8 = null,
 };
 
 const AotInspectError = error{
@@ -2591,6 +2891,9 @@ fn parseAotMetadata(
     var build_mode: ?[]const u8 = null;
     var onez_version: ?[]const u8 = null;
     var prelude_hash: ?[]const u8 = null;
+    var artifact_class: ?[]const u8 = null;
+    var jit_interpreted_call_linked: ?[]const u8 = null;
+    var metadata_image_present: ?[]const u8 = null;
     var runtime_image_format_version: ?[]const u8 = null;
     var runtime_image_blob_present: ?[]const u8 = null;
     var runtime_image_word_count: ?[]const u8 = null;
@@ -2598,6 +2901,7 @@ fn parseAotMetadata(
     var zig_version: ?[]const u8 = null;
     var c_compiler_id: ?[]const u8 = null;
     var c_compiler_version: ?[]const u8 = null;
+    var dynamic_features: ?[]const u8 = null;
 
     var line_it = std.mem.splitScalar(u8, payload, '\n');
     while (line_it.next()) |line| {
@@ -2609,12 +2913,18 @@ fn parseAotMetadata(
             schema_version = value;
         } else if (std.mem.eql(u8, key, "interpreter-linked")) {
             interpreter_linked = value;
+        } else if (std.mem.eql(u8, key, "artifact-class")) {
+            artifact_class = value;
+        } else if (std.mem.eql(u8, key, "jit-interpreted-call-linked")) {
+            jit_interpreted_call_linked = value;
         } else if (std.mem.eql(u8, key, "interpreter-fallback-mode")) {
             interpreter_fallback_mode = value;
         } else if (std.mem.eql(u8, key, "interpreter-setting-locked")) {
             interpreter_setting_locked = value;
         } else if (std.mem.eql(u8, key, "runtime-image-present")) {
             runtime_image_present = value;
+        } else if (std.mem.eql(u8, key, "metadata-image-present")) {
+            metadata_image_present = value;
         } else if (std.mem.eql(u8, key, "target-triple")) {
             target_triple = value;
         } else if (std.mem.eql(u8, key, "build-mode")) {
@@ -2637,8 +2947,10 @@ fn parseAotMetadata(
             c_compiler_id = value;
         } else if (std.mem.eql(u8, key, "c-compiler-version")) {
             c_compiler_version = value;
+        } else if (std.mem.eql(u8, key, "dynamic-features")) {
+            dynamic_features = value;
         }
-        // Unknown keys are ignored so the parser can read newer schema-1
+        // Unknown keys are ignored so the parser can read newer
         // binaries that add forward-compatible optional fields.
     }
 
@@ -2646,7 +2958,13 @@ fn parseAotMetadata(
         err_ctx.missing_field = "schema-version";
         return error.MissingField;
     };
-    if (!std.mem.eql(u8, sv, "1")) {
+    // Schema v1 omits `artifact-class`; the inspector derives it from
+    // the other fields. v2 adds `artifact-class` as a required key.
+    // v3 adds `metadata-image-present` for interpreter-free binaries
+    // that ship the read-only introspection surface.
+    const is_v2 = std.mem.eql(u8, sv, "2");
+    const is_v3 = std.mem.eql(u8, sv, "3");
+    if (!std.mem.eql(u8, sv, "1") and !is_v2 and !is_v3) {
         err_ctx.schema_version = sv;
         return error.UnsupportedSchemaVersion;
     }
@@ -2667,6 +2985,14 @@ fn parseAotMetadata(
             return error.MissingField;
         }
     }
+    if ((is_v2 or is_v3) and artifact_class == null) {
+        err_ctx.missing_field = "artifact-class";
+        return error.MissingField;
+    }
+    if (is_v3 and metadata_image_present == null) {
+        err_ctx.missing_field = "metadata-image-present";
+        return error.MissingField;
+    }
 
     return AotInspectFields{
         .schema_version = sv,
@@ -2678,6 +3004,9 @@ fn parseAotMetadata(
         .build_mode = build_mode.?,
         .onez_version = onez_version.?,
         .prelude_hash = prelude_hash.?,
+        .artifact_class = artifact_class,
+        .jit_interpreted_call_linked = jit_interpreted_call_linked,
+        .metadata_image_present = metadata_image_present,
         .runtime_image_format_version = runtime_image_format_version,
         .runtime_image_blob_present = runtime_image_blob_present,
         .runtime_image_word_count = runtime_image_word_count,
@@ -2685,10 +3014,118 @@ fn parseAotMetadata(
         .zig_version = zig_version,
         .c_compiler_id = c_compiler_id,
         .c_compiler_version = c_compiler_version,
+        .dynamic_features = dynamic_features,
     };
 }
 
-fn handleInspect(gpa: std.mem.Allocator, args: []const []const u8) u8 {
+/// Scan `freeze_result.call_targets` and return a comma-separated list of
+/// `dynamic-*` marker names reachable through resolved native calls, or
+/// `"none"`. The returned slice is allocated from `allocator`. The list
+/// preserves the order of `dynamic_marker_policy` (compile, eval, load,
+/// quotation-construction) and omits markers not touched.
+fn computeTouchedDynamicFeatures(
+    freeze_result: *const aot_freeze.FreezeResult,
+    ctx: *const Context,
+    allocator: std.mem.Allocator,
+) std.mem.Allocator.Error![]const u8 {
+    // Build word_id → name map for native words.
+    var id_to_name = std.AutoHashMapUnmanaged(u32, []const u8){};
+    defer id_to_name.deinit(allocator);
+    for (freeze_result.words) |w| {
+        if (w.is_native) try id_to_name.put(allocator, w.word_id, w.name);
+    }
+
+    // Track which dynamic markers are touched.
+    var touched = [4]bool{ false, false, false, false };
+    const policy = &[_]*const value_mod.Marker{
+        &markers_mod.dynamic_compile_marker,
+        &markers_mod.dynamic_eval_marker,
+        &markers_mod.dynamic_load_marker,
+        &markers_mod.dynamic_quotation_construction_marker,
+    };
+
+    for (freeze_result.call_targets) |entry| {
+        switch (entry.resolved) {
+            .native => |nid| {
+                const name = id_to_name.get(nid) orelse continue;
+                if (ctx.lookupWord(name)) |def| {
+                    for (def.markers) |mk| {
+                        for (policy, 0..) |pm, pi| {
+                            if (mk == pm) touched[pi] = true;
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    var out = std.ArrayListUnmanaged(u8){};
+    defer out.deinit(allocator);
+    const names = [4][]const u8{
+        "dynamic-compile",
+        "dynamic-eval",
+        "dynamic-load",
+        "dynamic-quotation-construction",
+    };
+    for (touched, names) |t, nm| {
+        if (!t) continue;
+        if (out.items.len > 0) try out.appendSlice(allocator, ",");
+        try out.appendSlice(allocator, nm);
+    }
+    if (out.items.len == 0) return try allocator.dupe(u8, "none");
+    return out.toOwnedSlice(allocator);
+}
+
+/// Resolve a feature name (short or full `dynamic-` prefix) to the
+/// corresponding well-known marker constant, or return null for unknown names.
+fn resolveReachFeature(name: []const u8) ?*const value_mod.Marker {
+    const n = if (std.mem.startsWith(u8, name, "dynamic-")) name["dynamic-".len..] else name;
+    if (std.mem.eql(u8, n, "eval")) return &markers_mod.dynamic_eval_marker;
+    if (std.mem.eql(u8, n, "load")) return &markers_mod.dynamic_load_marker;
+    if (std.mem.eql(u8, n, "compile")) return &markers_mod.dynamic_compile_marker;
+    if (std.mem.eql(u8, n, "quotation-construction")) return &markers_mod.dynamic_quotation_construction_marker;
+    return null;
+}
+
+/// Write the reachability report for a single feature to `w`.
+fn writeReachReport(
+    w: anytype,
+    feature_name: []const u8,
+    chains: []const aot_freeze.ReachChain,
+) !void {
+    try w.print("feature: dynamic-{s}\n\n", .{
+        if (std.mem.startsWith(u8, feature_name, "dynamic-"))
+            feature_name["dynamic-".len..]
+        else
+            feature_name,
+    });
+    if (chains.len == 0) {
+        try w.writeAll("  (none)\n");
+        return;
+    }
+    for (chains) |chain| {
+        try w.writeAll("  ");
+        for (chain.compound_chain, 0..) |word, i| {
+            if (i > 0) try w.writeAll(" \xe2\x86\x92 ");
+            try w.writeAll(word);
+        }
+        try w.writeAll(" \xe2\x86\x92 ");
+        try w.writeAll(chain.native_name);
+        try w.writeAll("\n");
+    }
+}
+
+/// Handle `1z inspect --reach FEATURE <source.1z>`: freeze the source file
+/// (with the most permissive artifact class so no bans fire), then walk the
+/// call-target map to find every compound word that transitively calls a
+/// native carrying the named dynamic-capability marker.
+fn handleInspectReach(
+    gpa: std.mem.Allocator,
+    global: *GlobalFlags,
+    feature_name: []const u8,
+    source_file: []const u8,
+) u8 {
     const stdout_file: File = .stdout();
     var stdout_buf: [4096]u8 = undefined;
     var stdout = stdout_file.writerStreaming(&stdout_buf);
@@ -2699,27 +3136,142 @@ fn handleInspect(gpa: std.mem.Allocator, args: []const []const u8) u8 {
     var stderr = stderr_file.writerStreaming(&stderr_buf);
     const err_writer = &stderr.interface;
 
+    const target_marker = resolveReachFeature(feature_name) orelse {
+        err_writer.print(
+            "Error: unknown feature '{s}'; valid names: eval, load, compile, quotation-construction\n",
+            .{feature_name},
+        ) catch {};
+        err_writer.flush() catch {};
+        return 1;
+    };
+
+    var mem_limit = MemoryLimitAllocator.init(gpa, global.max_memory_bytes);
+    const allocator = mem_limit.allocator();
+
+    var ctx_obj = Context.init(allocator);
+    defer ctx_obj.deinit();
+    const ctx = &ctx_obj;
+
+    var self_exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (std.fs.selfExeDirPath(&self_exe_buf)) |exe_dir| {
+        if (global.stdlib_path) |sp| {
+            ctx.stdlib_path = sp;
+        } else {
+            const lib_path = std.fs.path.join(allocator, &.{ exe_dir, "../lib" }) catch null;
+            if (lib_path) |lp| {
+                var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+                if (std.fs.cwd().realpath(lp, &real_buf)) |real| {
+                    ctx.stdlib_path = ctx.quotationAllocator().dupe(u8, real) catch null;
+                } else |_| {}
+                allocator.free(lp);
+            }
+        }
+    } else |_| {
+        if (global.stdlib_path) |sp| ctx.stdlib_path = sp;
+    }
+
+    for (global.load_paths.items) |lp| {
+        const duped = ctx.quotationAllocator().dupe(u8, lp) catch continue;
+        ctx.load_paths.append(allocator, duped) catch continue;
+    }
+
+    ctx.loadPrelude(global.prelude_path) catch |err| {
+        err_writer.print("Error loading prelude: {s}\n", .{@errorName(err)}) catch {};
+        err_writer.flush() catch {};
+        return 1;
+    };
+
+    var freeze_diagnostics: aot_freeze.FreezeDiagnostics = .{};
+    var freeze_result = aot_freeze.freezeModuleGraphOpts(ctx, source_file, &freeze_diagnostics, allocator, .{
+        .artifact_class = .interpreter,
+    }) catch |err| {
+        switch (err) {
+            error.FileNotFound => err_writer.print("Error: file not found: '{s}'\n", .{source_file}) catch {},
+            error.FileReadFailed => err_writer.print("Error: failed to read '{s}'\n", .{source_file}) catch {},
+            error.ExecutionFailed => err_writer.writeAll("Error: execution failed\n") catch {},
+            error.OutOfMemory => err_writer.writeAll("Error: out of memory\n") catch {},
+            else => err_writer.print("Error: {s}\n", .{@errorName(err)}) catch {},
+        }
+        err_writer.flush() catch {};
+        return 1;
+    };
+    defer freeze_result.deinit(allocator);
+
+    const chains = aot_freeze.computeReachabilityForMarker(
+        &freeze_result,
+        ctx,
+        target_marker,
+        allocator,
+    ) catch {
+        err_writer.writeAll("Error: out of memory computing reachability\n") catch {};
+        err_writer.flush() catch {};
+        return 1;
+    };
+    defer {
+        for (chains) |c| c.deinit(allocator);
+        allocator.free(chains);
+    }
+
+    writeReachReport(out_writer, feature_name, chains) catch {};
+    out_writer.flush() catch {};
+    return 0;
+}
+
+fn handleInspect(gpa: std.mem.Allocator, args: []const []const u8) u8 {
+    const stderr_file: File = .stderr();
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr = stderr_file.writerStreaming(&stderr_buf);
+    const err_writer = &stderr.interface;
+
     if (hasHelpFlag(args)) {
         printInspectHelp();
         return 0;
     }
 
-    var binary_path: ?[]const u8 = null;
-    for (args) |arg| {
+    // Parse flags. --reach requires a source file; all others take a binary.
+    var global = GlobalFlags{};
+    defer global.deinit(gpa);
+
+    var reach_feature: ?[]const u8 = null;
+    var path_arg: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        const g = parseGlobalFlag(arg, &global, gpa, err_writer) catch return 1;
+        if (g == .consumed) continue;
+        if (std.mem.eql(u8, arg, "--reach")) {
+            i += 1;
+            if (i >= args.len) {
+                err_writer.writeAll("Error: --reach requires a feature name argument\n") catch {};
+                err_writer.flush() catch {};
+                return 1;
+            }
+            reach_feature = args[i];
+            continue;
+        }
         if (arg.len > 0 and arg[0] == '-') {
             err_writer.print("Error: unknown flag '{s}'\n", .{arg}) catch {};
             err_writer.flush() catch {};
             return 1;
         }
-        if (binary_path != null) {
-            err_writer.writeAll("Error: 1z inspect takes exactly one binary path\n") catch {};
+        if (path_arg != null) {
+            err_writer.writeAll("Error: 1z inspect takes exactly one path\n") catch {};
             err_writer.flush() catch {};
             return 1;
         }
-        binary_path = arg;
+        path_arg = arg;
     }
 
-    const path = binary_path orelse {
+    if (reach_feature) |feature| {
+        const source = path_arg orelse {
+            err_writer.writeAll("Usage: 1z inspect --reach FEATURE <source.1z>\n") catch {};
+            err_writer.flush() catch {};
+            return 1;
+        };
+        return handleInspectReach(gpa, &global, feature, source);
+    }
+
+    const path = path_arg orelse {
         err_writer.writeAll("Usage: 1z inspect <binary>\n") catch {};
         err_writer.flush() catch {};
         return 1;
@@ -2768,19 +3320,41 @@ fn handleInspect(gpa: std.mem.Allocator, args: []const []const u8) u8 {
         },
     };
 
+    const stdout_file: File = .stdout();
+    var stdout_buf: [4096]u8 = undefined;
+    var stdout = stdout_file.writerStreaming(&stdout_buf);
+    const out_writer = &stdout.interface;
+
     writeInspectReport(out_writer, fields) catch {};
     out_writer.flush() catch {};
     return 0;
 }
 
+/// Resolve the artifact-class string for the inspect report. v2
+/// binaries embed the class directly; v1 binaries don't, so the
+/// inspector recomputes it from the boolean fields using the same
+/// "interpreter wins" rule the build uses.
+fn deriveArtifactClass(fields: AotInspectFields) []const u8 {
+    if (fields.artifact_class) |v| return v;
+    const interp_linked = std.mem.eql(u8, fields.interpreter_linked, "yes");
+    const image_present = std.mem.eql(u8, fields.runtime_image_present, "yes");
+    if (interp_linked) return "interpreter";
+    if (image_present) return "runtime-image-aot";
+    return "interpreter-free-aot";
+}
+
 fn writeInspectReport(w: anytype, fields: AotInspectFields) !void {
     try w.writeAll("kind: aot-binary\n");
+    try w.print("artifact: {s}\n", .{deriveArtifactClass(fields)});
     try w.print("target: {s}\n", .{fields.target_triple});
     try w.print("build-mode: {s}\n", .{fields.build_mode});
     try w.print(
         "interpreter: linked={s}, fallback={s}, locked={s}\n",
         .{ fields.interpreter_linked, fields.interpreter_fallback_mode, fields.interpreter_setting_locked },
     );
+    if (fields.jit_interpreted_call_linked) |v| {
+        try w.print("aot-callbacks: jit-interpreted-call={s}\n", .{v});
+    }
     if (std.mem.eql(u8, fields.runtime_image_present, "yes") and
         fields.runtime_image_format_version != null and
         fields.runtime_image_blob_present != null and
@@ -2796,6 +3370,9 @@ fn writeInspectReport(w: anytype, fields: AotInspectFields) !void {
         );
     } else {
         try w.print("runtime-image: present={s}\n", .{fields.runtime_image_present});
+    }
+    if (fields.dynamic_features) |v| {
+        try w.print("dynamic-features: {s}\n", .{v});
     }
     try w.print("1z-version: {s}\n", .{fields.onez_version});
     try w.print("prelude-hash: {s}\n", .{fields.prelude_hash});
@@ -3283,6 +3860,7 @@ test "parseAotMetadata happy path" {
     try std.testing.expectEqualStrings("ReleaseSafe", fields.build_mode);
     try std.testing.expectEqualStrings("0.1.0-dev", fields.onez_version);
     try std.testing.expectEqualStrings("0123456789abcdef" ** 4, fields.prelude_hash);
+    try std.testing.expectEqual(@as(?[]const u8, null), fields.artifact_class);
     try std.testing.expectEqual(@as(?[]const u8, null), fields.runtime_image_format_version);
     try std.testing.expectEqual(@as(?[]const u8, null), fields.runtime_image_blob_present);
     try std.testing.expectEqual(@as(?[]const u8, null), fields.runtime_image_word_count);
@@ -3366,12 +3944,122 @@ test "parseAotMetadata ignores unknown forward-compat keys" {
 test "parseAotMetadata reports unsupported schema version" {
     const sample =
         "<<1Z_AOT_META_V1\n" ++
-        "schema-version=2\n" ++
+        "schema-version=99\n" ++
         ">>\n";
     var err_ctx: AotInspectErrorContext = .{};
     const result = parseAotMetadata(sample, &err_ctx);
     try std.testing.expectError(error.UnsupportedSchemaVersion, result);
-    try std.testing.expectEqualStrings("2", err_ctx.schema_version);
+    try std.testing.expectEqualStrings("99", err_ctx.schema_version);
+}
+
+test "parseAotMetadata parses schema v2 with artifact-class" {
+    const sample =
+        "<<1Z_AOT_META_V1\n" ++
+        "schema-version=2\n" ++
+        "artifact-class=interpreter-free-aot\n" ++
+        "interpreter-linked=no\n" ++
+        "interpreter-fallback-mode=false\n" ++
+        "interpreter-setting-locked=yes\n" ++
+        "runtime-image-present=no\n" ++
+        "target-triple=aarch64-macos\n" ++
+        "build-mode=ReleaseSafe\n" ++
+        "onez-version=0.1.0-dev\n" ++
+        "prelude-hash=" ++ ("0123456789abcdef" ** 4) ++ "\n" ++
+        ">>\n";
+    var err_ctx: AotInspectErrorContext = .{};
+    const fields = try parseAotMetadata(sample, &err_ctx);
+    try std.testing.expectEqualStrings("2", fields.schema_version);
+    try std.testing.expectEqualStrings("interpreter-free-aot", fields.artifact_class.?);
+}
+
+test "parseAotMetadata reports missing artifact-class at schema v2" {
+    const sample =
+        "<<1Z_AOT_META_V1\n" ++
+        "schema-version=2\n" ++
+        "interpreter-linked=no\n" ++
+        "interpreter-fallback-mode=false\n" ++
+        "interpreter-setting-locked=yes\n" ++
+        "runtime-image-present=no\n" ++
+        "target-triple=aarch64-macos\n" ++
+        "build-mode=ReleaseSafe\n" ++
+        "onez-version=0.1.0-dev\n" ++
+        "prelude-hash=" ++ ("0123456789abcdef" ** 4) ++ "\n" ++
+        ">>\n";
+    var err_ctx: AotInspectErrorContext = .{};
+    const result = parseAotMetadata(sample, &err_ctx);
+    try std.testing.expectError(error.MissingField, result);
+    try std.testing.expectEqualStrings("artifact-class", err_ctx.missing_field);
+}
+
+test "parseAotMetadata parses schema v3 metadata-image-present" {
+    const sample =
+        "<<1Z_AOT_META_V1\n" ++
+        "schema-version=3\n" ++
+        "artifact-class=interpreter-free-aot\n" ++
+        "interpreter-linked=no\n" ++
+        "interpreter-fallback-mode=false\n" ++
+        "interpreter-setting-locked=yes\n" ++
+        "runtime-image-present=no\n" ++
+        "metadata-image-present=yes\n" ++
+        "target-triple=aarch64-macos\n" ++
+        "build-mode=ReleaseSafe\n" ++
+        "onez-version=0.1.0-dev\n" ++
+        "prelude-hash=" ++ ("0123456789abcdef" ** 4) ++ "\n" ++
+        ">>\n";
+    var err_ctx: AotInspectErrorContext = .{};
+    const fields = try parseAotMetadata(sample, &err_ctx);
+    try std.testing.expectEqualStrings("3", fields.schema_version);
+    try std.testing.expectEqualStrings("interpreter-free-aot", fields.artifact_class.?);
+    try std.testing.expectEqualStrings("no", fields.runtime_image_present);
+    try std.testing.expectEqualStrings("yes", fields.metadata_image_present.?);
+}
+
+test "parseAotMetadata reports missing metadata-image-present at schema v3" {
+    const sample =
+        "<<1Z_AOT_META_V1\n" ++
+        "schema-version=3\n" ++
+        "artifact-class=interpreter-free-aot\n" ++
+        "interpreter-linked=no\n" ++
+        "interpreter-fallback-mode=false\n" ++
+        "interpreter-setting-locked=yes\n" ++
+        "runtime-image-present=no\n" ++
+        "target-triple=aarch64-macos\n" ++
+        "build-mode=ReleaseSafe\n" ++
+        "onez-version=0.1.0-dev\n" ++
+        "prelude-hash=" ++ ("0123456789abcdef" ** 4) ++ "\n" ++
+        ">>\n";
+    var err_ctx: AotInspectErrorContext = .{};
+    const result = parseAotMetadata(sample, &err_ctx);
+    try std.testing.expectError(error.MissingField, result);
+    try std.testing.expectEqualStrings("metadata-image-present", err_ctx.missing_field);
+}
+
+test "writeInspectReport omits metadata-image-present line for interpreter-free with metadata image" {
+    var buf: [512]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+
+    const fields: AotInspectFields = .{
+        .schema_version = "3",
+        .artifact_class = "interpreter-free-aot",
+        .interpreter_linked = "no",
+        .interpreter_fallback_mode = "false",
+        .interpreter_setting_locked = "yes",
+        .runtime_image_present = "no",
+        .metadata_image_present = "yes",
+        .target_triple = "aarch64-macos",
+        .build_mode = "ReleaseSafe",
+        .onez_version = "0.1.0-dev",
+        .prelude_hash = test_prelude_hash,
+    };
+    try writeInspectReport(fbs.writer(), fields);
+
+    const written = fbs.getWritten();
+    // The metadata-image sub-flag stays in the binary metadata block
+    // (readable via raw parse) but is intentionally not echoed as a new
+    // inspect line; the `artifact:` line is the user-facing summary.
+    try std.testing.expect(std.mem.indexOf(u8, written, "metadata-image") == null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "artifact: interpreter-free-aot\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, written, "runtime-image: present=no\n") != null);
 }
 
 test "parseAotMetadata reports missing required field" {
@@ -3441,6 +4129,7 @@ test "writeInspectReport renders required fields with runtime-image absent" {
     var fbs = std.io.fixedBufferStream(&buf);
     try writeInspectReport(fbs.writer(), baseInspectFields());
     const expected = "kind: aot-binary\n" ++
+        "artifact: interpreter\n" ++
         "target: aarch64-macos\n" ++
         "build-mode: ReleaseSafe\n" ++
         "interpreter: linked=yes, fallback=auto, locked=no\n" ++
@@ -3462,6 +4151,7 @@ test "writeInspectReport renders runtime-image with blob present" {
     var fbs = std.io.fixedBufferStream(&buf);
     try writeInspectReport(fbs.writer(), fields);
     const expected = "kind: aot-binary\n" ++
+        "artifact: runtime-image-aot\n" ++
         "target: aarch64-macos\n" ++
         "build-mode: ReleaseSafe\n" ++
         "interpreter: linked=no, fallback=auto, locked=no\n" ++
@@ -3482,6 +4172,7 @@ test "writeInspectReport renders runtime-image without blob" {
     var fbs = std.io.fixedBufferStream(&buf);
     try writeInspectReport(fbs.writer(), fields);
     const expected = "kind: aot-binary\n" ++
+        "artifact: interpreter\n" ++
         "target: aarch64-macos\n" ++
         "build-mode: ReleaseSafe\n" ++
         "interpreter: linked=yes, fallback=auto, locked=no\n" ++
@@ -3502,6 +4193,7 @@ test "writeInspectReport renders optional toolchain provenance when present" {
     var fbs = std.io.fixedBufferStream(&buf);
     try writeInspectReport(fbs.writer(), fields);
     const expected = "kind: aot-binary\n" ++
+        "artifact: interpreter\n" ++
         "target: aarch64-macos\n" ++
         "build-mode: ReleaseSafe\n" ++
         "interpreter: linked=yes, fallback=auto, locked=no\n" ++
@@ -3524,6 +4216,7 @@ test "writeInspectReport falls back to short form when conditional fields missin
     var fbs = std.io.fixedBufferStream(&buf);
     try writeInspectReport(fbs.writer(), fields);
     const expected = "kind: aot-binary\n" ++
+        "artifact: interpreter\n" ++
         "target: aarch64-macos\n" ++
         "build-mode: ReleaseSafe\n" ++
         "interpreter: linked=yes, fallback=auto, locked=no\n" ++
@@ -3551,6 +4244,7 @@ test "writeInspectReport renders fields in the documented order" {
     var fbs = std.io.fixedBufferStream(&buf);
     try writeInspectReport(fbs.writer(), fields);
     const expected = "kind: aot-binary\n" ++
+        "artifact: runtime-image-aot\n" ++
         "target: aarch64-macos\n" ++
         "build-mode: ReleaseSafe\n" ++
         "interpreter: linked=no, fallback=false, locked=yes\n" ++
@@ -3562,4 +4256,28 @@ test "writeInspectReport renders fields in the documented order" {
         "c-compiler-id: zig clang\n" ++
         "c-compiler-version: Homebrew clang version 20.1.8\n";
     try std.testing.expectEqualStrings(expected, fbs.getWritten());
+}
+
+test "writeInspectReport prefers embedded artifact-class over derived" {
+    var fields = baseInspectFields();
+    fields.schema_version = "2";
+    fields.artifact_class = "interpreter-free-aot";
+    // Note: interpreter_linked=yes would normally derive to "interpreter",
+    // but the embedded class overrides the derivation.
+
+    var buf: [512]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try writeInspectReport(fbs.writer(), fields);
+    try std.testing.expect(std.mem.indexOf(u8, fbs.getWritten(), "artifact: interpreter-free-aot\n") != null);
+}
+
+test "writeInspectReport derives interpreter-free-aot when neither flag set" {
+    var fields = baseInspectFields();
+    fields.interpreter_linked = "no";
+    fields.runtime_image_present = "no";
+
+    var buf: [512]u8 = undefined;
+    var fbs = std.io.fixedBufferStream(&buf);
+    try writeInspectReport(fbs.writer(), fields);
+    try std.testing.expect(std.mem.indexOf(u8, fbs.getWritten(), "artifact: interpreter-free-aot\n") != null);
 }

@@ -55,6 +55,14 @@ pub const IrCodegenError = error{
     UncompiledWords,
     UncompiledQuotations,
     InterpreterRequiredButLocked,
+    CompoundFallbackRequired,
+    /// The generated C source contains `jitInterpretedCall(` references
+    /// even though the build classified the binary as not linking the
+    /// interpreter (no `compound_uncompiled` fallback sites). This is a
+    /// codegen-leak diagnostic: it means a path emitted a call without
+    /// going through `noteAotFallbackEmission`, so the inventory and the
+    /// final C disagree.
+    JitInterpretedCallLeaked,
     OutOfMemory,
 };
 
@@ -181,6 +189,237 @@ pub const PicStats = struct {
     sites_emitted: u32 = 0,
 };
 
+/// Classification of an AOT-mode interpreter-callback emission. Covers both
+/// `jitInterpretedCall` (native and compound fallback) and `jitCallQuotation`
+/// (quotation fallback). Each emission site supplies one of these so
+/// `--compilation-stats` and the locked-fallback error can show why the
+/// interpreter is still being reached at runtime, and so a follow-up static
+/// cross-check can confirm the inventory matches the generated C.
+///
+/// Strict-AOT policy (`--interpreter-fallback=false`):
+///
+///   category               | strict build       | runtime callback
+///   -----------------------+--------------------+----------------------
+///   native                 | allowed            | jitNativeWordCall
+///   per_op_native          | allowed            | jitNativeWordCall
+///   quotation              | allowed            | jitCallQuotation
+///   compound_uncompiled    | REJECTED at build  | jitInterpretedCall
+///   unexpected             | REJECTED at build  | (triage sentinel)
+///
+/// `native` and `per_op_native` were redirected to `jitNativeWordCall` by
+/// the work that closed the native fallback track, so neither category
+/// reaches `jitInterpretedCall` anymore. `quotation` remains allowed
+/// because removing `jitCallQuotation` is intentionally out of scope for
+/// the current removal effort. `compound_uncompiled` is the one
+/// strict-mode rejection enforced today; see
+/// `printCompoundFallbackRequiredError` in `main.zig`.
+///
+/// Emission sites in this file (kept in sync with
+/// `AotFallbackStaticCheck`); each one calls `noteAotFallbackEmission`
+/// once per emission:
+///
+///   category            | site
+///   --------------------+----------------------------------------------
+///   per_op_native       | polymorphic arithmetic/comparison cold path
+///   quotation           | emitIndirectQuotCall (raw quotation slot)
+///   quotation           | emitIfBranchDispatch (if branch on raw slot)
+///   quotation           | `<choose>` indirect dispatch
+///   quotation           | dynamic `call` inside a compiled word
+///   quotation           | with-parameter dispatch
+///   compound_uncompiled | row-variable failure -> emitAotWordCall
+///   compound_uncompiled | dispatch-table indirect cold path
+///   native              | emitNativeWordCall (AOT path)
+///   compound_uncompiled | emitAotWordCall uncompiled fallthrough
+///
+/// Symbolic-row machinery is consumed at:
+///
+///   - `fixupBranchMergeRowRegions` for branch merge,
+///   - the `call`-on-raw-slot path that inserts a fresh `row_region`
+///     after dispatch when the quotation's effect is unresolved,
+///   - `rewriteIndexedStackOp` for compile-time rewrite of indexed stack
+///     ops (`pick-n`, `<rot-n`, `rot-n>`, `nip-n`) whose literal depth
+///     lands on known slots above the row.
+///
+/// `dynamic_call_emitted` is a compilation abandon signal, not a
+/// fallback emission: the affected body returns early without emitting
+/// `jitInterpretedCall`.
+pub const AotFallbackCategory = enum {
+    /// Native word reached without an inline emitter applying.
+    native,
+    /// Per-operation polymorphic native fallback for arithmetic/comparison.
+    per_op_native,
+    /// Compound word whose body did not compile; AOT C dispatches through
+    /// the interpreter instead of emitting a direct call.
+    compound_uncompiled,
+    /// Quotation lacking a compiled `code_ptr`; AOT C falls back through
+    /// `jitCallQuotation`. Tracked alongside `jitInterpretedCall` because
+    /// both keep the interpreter linked and contribute to the
+    /// `aot_fallback_emit_count` decision.
+    quotation,
+    /// Sentinel for emission paths that have not been classified yet. A
+    /// non-zero count here means a new codegen path was added without a
+    /// category and should be triaged.
+    unexpected,
+
+    pub fn label(self: AotFallbackCategory) []const u8 {
+        return switch (self) {
+            .native => "native",
+            .per_op_native => "per-op-native",
+            .compound_uncompiled => "compound-uncompiled",
+            .quotation => "quotation",
+            .unexpected => "unexpected",
+        };
+    }
+};
+
+pub const aot_fallback_category_count: usize = @typeInfo(AotFallbackCategory).@"enum".fields.len;
+
+/// One AOT `jitInterpretedCall` emission, attributed back to the caller and
+/// callee that produced it. `callee_reason` and `callee_is_native` are
+/// filled by a post-pass once every word has been considered for
+/// compilation; they are unset at the emission site because the callee's
+/// classification may not be known yet. The strict-AOT compound-fallback
+/// diagnostic uses both fields to distinguish compound words that failed
+/// to compile (reason known) from native words that the AOT resolver
+/// cannot dispatch directly (native flag set).
+pub const AotFallbackSite = struct {
+    category: AotFallbackCategory,
+    caller_word: []const u8,
+    callee_word: []const u8,
+    callee_word_id: u32,
+    line: u32,
+    callee_reason: ?NotCompilableReason = null,
+    callee_is_native: bool = false,
+};
+
+/// Result of cross-checking the build-time fallback inventory against the
+/// assembled C source. `expected_*` mirrors the build-time totals from
+/// `AotFallbackReportBuilder`; `observed_*` comes from a single scan of
+/// the assembled C output. A mismatch indicates a codegen path that
+/// emits an interpreter callback without going through
+/// `noteAotFallbackEmission`, or vice versa.
+pub const AotFallbackStaticCheck = struct {
+    /// Whether the cross-check has been run. Default-initialized reports
+    /// (e.g. before `emitProgramC` finishes assembling output) carry an
+    /// unpopulated check that printers should skip.
+    populated: bool = false,
+    expected_jit_interpreted_calls: u32 = 0,
+    observed_jit_interpreted_calls: u32 = 0,
+    expected_jit_native_word_calls: u32 = 0,
+    observed_jit_native_word_calls: u32 = 0,
+    expected_jit_call_quotation: u32 = 0,
+    observed_jit_call_quotation: u32 = 0,
+
+    pub fn matches(self: AotFallbackStaticCheck) bool {
+        return self.expected_jit_interpreted_calls == self.observed_jit_interpreted_calls and
+            self.expected_jit_native_word_calls == self.observed_jit_native_word_calls and
+            self.expected_jit_call_quotation == self.observed_jit_call_quotation;
+    }
+};
+
+/// Count non-overlapping occurrences of `needle` in `haystack`.
+fn countOccurrences(haystack: []const u8, needle: []const u8) u32 {
+    if (needle.len == 0 or haystack.len < needle.len) return 0;
+    var count: u32 = 0;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) {
+        if (std.mem.eql(u8, haystack[i .. i + needle.len], needle)) {
+            count += 1;
+            i += needle.len;
+        } else {
+            i += 1;
+        }
+    }
+    return count;
+}
+
+/// Cross-check the build-time fallback inventory against the assembled C
+/// source. The `extern` declarations of `jitNativeWordCall(...)` and
+/// `jitCallQuotation(...)` are emitted unconditionally, so each of their
+/// observed call-site counts is the raw match count minus one when at
+/// least one occurrence appears. The `jitInterpretedCall(...)` extern is
+/// only emitted when at least one `compound_uncompiled` site needs it, so
+/// the caller passes `jit_interpreted_call_extern_emitted` to indicate
+/// whether the raw count needs the same minus-one adjustment.
+pub fn verifyAotFallbackInventory(
+    source: []const u8,
+    report: *const AotFallbackReport,
+    jit_interpreted_call_extern_emitted: bool,
+) AotFallbackStaticCheck {
+    const raw_jic = countOccurrences(source, "jitInterpretedCall(");
+    const raw_jnwc = countOccurrences(source, "jitNativeWordCall(");
+    const raw_jcq = countOccurrences(source, "jitCallQuotation(");
+    const observed_jic = if (jit_interpreted_call_extern_emitted)
+        (if (raw_jic > 0) raw_jic - 1 else 0)
+    else
+        raw_jic;
+    const observed_jnwc = if (raw_jnwc > 0) raw_jnwc - 1 else 0;
+    const observed_jcq = if (raw_jcq > 0) raw_jcq - 1 else 0;
+
+    const expected_jic = report.totals[@intFromEnum(AotFallbackCategory.compound_uncompiled)];
+    const expected_jnwc =
+        report.totals[@intFromEnum(AotFallbackCategory.native)] +
+        report.totals[@intFromEnum(AotFallbackCategory.per_op_native)];
+    const expected_jcq = report.totals[@intFromEnum(AotFallbackCategory.quotation)];
+
+    return .{
+        .populated = true,
+        .expected_jit_interpreted_calls = expected_jic,
+        .observed_jit_interpreted_calls = observed_jic,
+        .expected_jit_native_word_calls = expected_jnwc,
+        .observed_jit_native_word_calls = observed_jnwc,
+        .expected_jit_call_quotation = expected_jcq,
+        .observed_jit_call_quotation = observed_jcq,
+    };
+}
+
+/// Snapshot of all AOT fallback emissions for one program. Owned by
+/// `CodegenDiagnostics` once finalized.
+pub const AotFallbackReport = struct {
+    totals: [aot_fallback_category_count]u32 = [_]u32{0} ** aot_fallback_category_count,
+    sites: []const AotFallbackSite = &.{},
+    /// Populated by `emitProgramC` once the C output has been fully
+    /// assembled. Default-initialized reports leave this unpopulated.
+    static_check: AotFallbackStaticCheck = .{},
+
+    pub fn total(self: *const AotFallbackReport) u32 {
+        var sum: u32 = 0;
+        for (self.totals) |count| sum += count;
+        return sum;
+    }
+};
+
+/// Per-compilation builder that codegen pushes into. The finalized
+/// `AotFallbackReport` is built from this at the end of `emitProgramC`.
+pub const AotFallbackReportBuilder = struct {
+    totals: [aot_fallback_category_count]u32 = [_]u32{0} ** aot_fallback_category_count,
+    sites: std.ArrayListUnmanaged(AotFallbackSite) = .{},
+    allocator: std.mem.Allocator,
+
+    pub fn init(allocator: std.mem.Allocator) AotFallbackReportBuilder {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *AotFallbackReportBuilder) void {
+        self.sites.deinit(self.allocator);
+    }
+
+    pub fn record(self: *AotFallbackReportBuilder, site: AotFallbackSite) void {
+        self.totals[@intFromEnum(site.category)] += 1;
+        self.sites.append(self.allocator, site) catch {
+            // Memory pressure: drop the per-site detail but keep the
+            // total accurate so the locked-fallback error and stats line
+            // still surface the category breakdown.
+        };
+    }
+
+    pub fn snapshot(self: *const AotFallbackReportBuilder, allocator: std.mem.Allocator) !AotFallbackReport {
+        const sites_copy = try allocator.alloc(AotFallbackSite, self.sites.items.len);
+        @memcpy(sites_copy, self.sites.items);
+        return .{ .totals = self.totals, .sites = sites_copy };
+    }
+};
+
 pub const CodegenDiagnostics = struct {
     uncompiled_words: []const UncompiledWord = &.{},
     uncompiled_quotations: []const UncompiledQuotation = &.{},
@@ -189,10 +428,23 @@ pub const CodegenDiagnostics = struct {
     pic_stats: PicStats = .{},
     resolved_interpreter_fallback: ?InterpreterFallbackMode = null,
     has_interpreter_callbacks: bool = false,
+    /// Whether the generated C declares and references `jitInterpretedCall`.
+    /// True iff any `compound_uncompiled` fallback site was emitted, since
+    /// that is the only category that targets `jitInterpretedCall` after
+    /// native and per-op-native callbacks were redirected to
+    /// `jitNativeWordCall`. Drives the conditional extern emission, the
+    /// build-summary line, and the `jit-interpreted-call-linked` metadata
+    /// field surfaced by `1z inspect`.
+    jit_interpreted_call_linked: bool = false,
     /// Populated when `emit_runtime_image=true`. Drives the
     /// `runtime-image-*` metadata fields and lets tests confirm the
     /// emission wiring without inspecting the generated C source.
     image_stats: ?aot_image_emit_mod.ImageEmissionStats = null,
+    /// Per-category breakdown of AOT-mode `jitInterpretedCall` emissions.
+    /// Always populated for AOT builds so the locked-fallback error and
+    /// `--compilation-stats` output can attribute interpreter calls to the
+    /// site that produced them.
+    aot_fallback_report: AotFallbackReport = .{},
 };
 
 pub const CompiledWord = struct {
@@ -220,13 +472,16 @@ pub const AotWordDesc = struct {
     input_count: u8,
     output_count: u8,
     word_id: u32,
-    /// Prelude words are available in the AOT runtime dictionary and can
-    /// safely fall back to jitInterpretedCall if codegen fails.
+    /// Prelude words are available in the AOT runtime dictionary. In
+    /// permissive AOT a codegen failure here falls through to
+    /// `jitInterpretedCall`; strict AOT rejects the build via
+    /// `CompoundFallbackRequired` instead.
     is_prelude: bool = false,
-    /// Native words have no compound instructions and must always use
-    /// jitInterpretedCall at runtime. They are included in the resolver
-    /// so that non-prelude words calling them are not rejected, but they
-    /// must not enter compiled_names or be trial-compiled.
+    /// Native words have no compound instructions. At runtime they are
+    /// dispatched through `jitNativeWordCall`, not the interpreter. They
+    /// are included in the resolver so that non-prelude words calling them
+    /// are not rejected, but they must not enter compiled_names or be
+    /// trial-compiled.
     is_native: bool = false,
     /// Address of the native function for native generic words.
     /// Used by the AOT resolver to populate ResolvedWord.native_fn_ptr
@@ -287,7 +542,7 @@ fn isSupportedOp(name: []const u8) bool {
     return false;
 }
 
-/// Struct native ops that need jitInterpretedCall at runtime.
+/// Struct native ops dispatched through `jitNativeWordCall` in AOT mode.
 fn isStructNativeOp(name: []const u8) bool {
     return std.mem.eql(u8, name, "native.make-struct-instance") or
         std.mem.eql(u8, name, "native.struct-instance-destructure") or
@@ -592,6 +847,11 @@ pub const ResolvedWord = struct {
     word_id: u32,
     input_count: u8,
     output_count: u8,
+    /// True when the underlying word definition is a native primitive.
+    /// Drives routing between `emitNativeWordCall` and `emitAotWordCall`
+    /// in AOT mode; in JIT mode, native sites that participate in PIC
+    /// inline dispatch additionally set `native_fn_ptr`.
+    is_native: bool = false,
     native_fn_ptr: ?usize = null,
     stack_effect_ptr: ?usize = null,
     /// When non-null, the callee has row-variable quotation parameters.
@@ -964,7 +1224,7 @@ fn emitPerOperationFallback(
     };
 
     // Call the polymorphic native: use jitNativeCall when a function pointer
-    // is available (JIT mode), jitInterpretedCall with word_id otherwise (AOT).
+    // is available (JIT mode), jitNativeWordCall with word_id otherwise (AOT).
     if (!state.aot_mode and resolved.native_fn_ptr != null) {
         const fn_ptr_const = c.ir_const_addr(ctx, resolved.native_fn_ptr.?);
         const call_result = c._ir_CALL_2(ctx, c.IR_I32, state.native_call_fn, ctx_val, fn_ptr_const);
@@ -972,8 +1232,8 @@ fn emitPerOperationFallback(
     } else {
         const word_id_const = c.ir_const_addr(ctx, resolved.word_id);
         const line_const = c.ir_const_addr(ctx, line);
-        state.noteAotFallbackEmission();
-        const call_result = c._ir_CALL_3(ctx, c.IR_I32, state.interpreted_call_fn, ctx_val, word_id_const, line_const);
+        state.noteAotFallbackEmission(.per_op_native, op_name, resolved.word_id, line);
+        const call_result = c._ir_CALL_3(ctx, c.IR_I32, state.native_word_call_fn, ctx_val, word_id_const, line_const);
         emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
     }
 
@@ -985,9 +1245,9 @@ fn emitPerOperationFallback(
 
 /// Emit polymorphic binary arithmetic that handles both fixnum and float
 /// operands at runtime via tag-check branching. Non-numeric operands fall
-/// back to the polymorphic native via jitInterpretedCall for just that
-/// operation, then continue compiled execution. The result is written as a
-/// boxed Value at dest_slot.
+/// back to the polymorphic native via `jitNativeWordCall` (the
+/// `per_op_native` fallback category) for just that operation, then continue
+/// compiled execution. The result is written as a boxed Value at dest_slot.
 fn emitPolymorphicBinaryArith(
     state: *CompileState,
     slot_a: usize,
@@ -1467,6 +1727,10 @@ const CompileState = struct {
     iterator_fn: c.ir_ref = c.IR_UNUSED,
     native_call_fn: c.ir_ref = c.IR_UNUSED,
     interpreted_call_fn: c.ir_ref = c.IR_UNUSED,
+    /// Callback ref for `jitNativeWordCall`: dispatches a native word by
+    /// `word_id` using the cached `native_fn_ptr` on the JIT dispatch
+    /// entry. AOT-mode replaces `interpreted_call_fn` for native targets.
+    native_word_call_fn: c.ir_ref = c.IR_UNUSED,
     /// Reference to jitRefreshStack: re-LOADs ctx.stack.items.items.ptr and
     /// capacity into the JitContext after a callback may have reallocated
     /// the stack. Emitted from emitCallbackPostCheck on the hot-path continue
@@ -1486,6 +1750,16 @@ const CompileState = struct {
     /// call_quotation_fn. The substring scan that decides interpreter-free
     /// linking reads this counter instead of grepping the generated C.
     aot_fallback_emit_count: ?*u32 = null,
+    /// Optional per-compilation report builder. When set, every AOT-mode
+    /// `jitInterpretedCall` emission appends a classified site record so
+    /// build-time diagnostics can attribute interpreter calls to the
+    /// caller/callee/line that produced them.
+    aot_fallback_report: ?*AotFallbackReportBuilder = null,
+    /// Caller word name used for fallback report attribution. Always set
+    /// for AOT compilations regardless of whether the word has a
+    /// self-tail-call (`self_name` is only populated for the tail-call
+    /// optimization path).
+    caller_name_for_report: ?[]const u8 = null,
     error_propagate_status: c.ir_ref = c.IR_UNUSED,
     self_name: ?[]const u8 = null,
     loop_begin_ref: c.ir_ref = c.IR_UNUSED,
@@ -1500,7 +1774,8 @@ const CompileState = struct {
     aot_mode: bool = false,
     /// Set of compiled word names available in AOT mode. Used to decide whether
     /// a compound word call can be a direct function call or must fall through
-    /// to jitInterpretedCall.
+    /// to `jitInterpretedCall` (permissive AOT only; strict AOT rejects the
+    /// build at any such site).
     aot_compiled_names: ?*const std.StringHashMapUnmanaged(u32) = null,
     /// Prototype ref for 1-arg callbacks in AOT mode: (uintptr_t) -> int32_t.
     aot_proto_1arg: c.ir_ref = c.IR_UNUSED,
@@ -1565,9 +1840,34 @@ const CompileState = struct {
     /// call_quotation_fn. Only AOT-mode emissions produce textual
     /// `jitInterpretedCall` / `jitCallQuotation` references in the
     /// generated C; JIT mode bakes addresses instead.
-    fn noteAotFallbackEmission(state: *CompileState) void {
+    ///
+    /// `category` classifies the emission so build-time diagnostics can
+    /// show which kind of fallback the interpreter is being reached for.
+    /// The remaining parameters attribute the emission back to the
+    /// caller, callee, and source location.
+    fn noteAotFallbackEmission(
+        state: *CompileState,
+        category: AotFallbackCategory,
+        callee_word: []const u8,
+        callee_word_id: u32,
+        line: usize,
+    ) void {
         if (!state.aot_mode) return;
+        // The counter feeds the "interpreter linked" decision in
+        // `emitProgramC`. Native and per-op-native emissions now route
+        // through `jitNativeWordCall`, which does not require the
+        // interpreter, but they still increment the counter here to
+        // preserve the existing linkage behavior.
         if (state.aot_fallback_emit_count) |counter| counter.* += 1;
+        if (state.aot_fallback_report) |report| {
+            report.record(.{
+                .category = category,
+                .caller_word = state.caller_name_for_report orelse state.self_name orelse "<unknown>",
+                .callee_word = callee_word,
+                .callee_word_id = callee_word_id,
+                .line = @intCast(line),
+            });
+        }
     }
 };
 
@@ -2612,7 +2912,7 @@ fn emitResolvedNativeCallback(
         return IrCodegenError.NotCompilable;
     };
 
-    if (resolved.native_fn_ptr != null) {
+    if (resolved.is_native) {
         if (sp.* < resolved.input_count) return IrCodegenError.StackUnderflow;
 
         try materializeQuotations(state, stack, sp.*);
@@ -2624,25 +2924,6 @@ fn emitResolvedNativeCallback(
         }
 
         emitNativeWordCall(state, ctx_val, name, resolved, line);
-
-        if (exitFallsThrough(state.exit_kind)) {
-            sp.* = sp.* - resolved.input_count + resolved.output_count;
-            resetStackToPhysical(stack, sp.*);
-        }
-    } else if (state.aot_mode) {
-        // AOT mode: native_fn_ptr is unavailable; fall back to
-        // jitInterpretedCall via the AOT word call path.
-        if (sp.* < resolved.input_count) return IrCodegenError.StackUnderflow;
-
-        try materializeQuotations(state, stack, sp.*);
-        flushToPhysicalStack(state, stack, sp.*);
-        const ctx_val = emitCallbackPreamble(state, sp.*);
-
-        if (resolved.stack_effect_ptr) |eff_ptr| {
-            emitParamValidation(state, eff_ptr);
-        }
-
-        emitAotWordCall(state, ctx_val, name, resolved, line);
 
         if (exitFallsThrough(state.exit_kind)) {
             sp.* = sp.* - resolved.input_count + resolved.output_count;
@@ -2705,7 +2986,7 @@ fn emitStructNativeCall(
         return IrCodegenError.NotCompilable;
     };
 
-    emitAotWordCall(state, ctx_val, name, resolved, line);
+    emitNativeWordCall(state, ctx_val, name, resolved, line);
 
     if (exitFallsThrough(state.exit_kind)) {
         sp.* = sp.* - effective_in + effective_out;
@@ -2794,7 +3075,7 @@ fn emitIndirectQuotCall(
             state.call_quotation_fn
         else
             c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
-        state.noteAotFallbackEmission();
+        state.noteAotFallbackEmission(.quotation, "<quotation>", 0, line);
         const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
         emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, .{ .builtin = .{ .kind = .call, .line = line } });
     }
@@ -2866,7 +3147,7 @@ fn emitIfBranchDispatch(
             state.call_quotation_fn
         else
             c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
-        state.noteAotFallbackEmission();
+        state.noteAotFallbackEmission(.quotation, "<quotation>", 0, 0);
         const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
         emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, .none);
     }
@@ -3384,7 +3665,7 @@ fn emitChooseBuiltin(
             state.call_quotation_fn
         else
             c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
-        state.noteAotFallbackEmission();
+        state.noteAotFallbackEmission(.quotation, "<choose>", 0, 0);
         const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
         emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, .none);
     }
@@ -4054,7 +4335,7 @@ fn compileInstructions(
                                         state.call_quotation_fn
                                     else
                                         c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
-                                    state.noteAotFallbackEmission();
+                                    state.noteAotFallbackEmission(.quotation, "<quotation>", 0, instr.line);
                                     const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
                                     emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, .{ .builtin = .{ .kind = .call, .line = instr.line } });
                                 }
@@ -4368,7 +4649,7 @@ fn compileInstructions(
                                     state.call_quotation_fn
                                 else
                                     c.ir_const_addr(ctx, @intFromPtr(&jitCallQuotation));
-                                state.noteAotFallbackEmission();
+                                state.noteAotFallbackEmission(.quotation, "<quotation>", 0, instr.line);
                                 const fb_result = c._ir_CALL_1(ctx, c.IR_I32, call_quot_fn, ctx_val);
                                 emitCallbackPostCheck(state, fb_result, state.error_propagate_status, null, .none);
                             }
@@ -4749,10 +5030,26 @@ fn compileInstructions(
                             // Emit an interpreter call and insert a row_region so subsequent
                             // instructions above the region can continue compiling.
                             // Same model as quotation `call` with unresolved effects.
+                            //
+                            // The symbolic-row machinery used in the call sequel
+                            // (`reloadBaseAfterDynamicCall` + a fresh `row_region`) is what
+                            // lets compilation continue past this fallback. Strict-mode
+                            // rejection is intentionally handled out-of-line:
+                            // `emitNativeWordCall` and the uncompiled fallthrough in
+                            // `emitAotWordCall` register their emission via
+                            // `noteAotFallbackEmission`, and the compound-fallback
+                            // diagnostic in `main.zig` rejects the build when
+                            // `compound_uncompiled` is non-zero. The static cross-check in
+                            // `AotFallbackStaticCheck` guards the classification contract by
+                            // comparing the build-time inventory against the assembled C.
                             try materializeQuotations(state, stack, sp.*);
                             flushToPhysicalStack(state, stack, sp.*);
                             const ctx_val = emitCallbackPreamble(state, sp.*);
-                            emitAotWordCall(state, ctx_val, name, resolved, instr.line);
+                            if (resolved.is_native) {
+                                emitNativeWordCall(state, ctx_val, name, resolved, instr.line);
+                            } else {
+                                emitAotWordCall(state, ctx_val, name, resolved, instr.line);
+                            }
                             if (exitFallsThrough(state.exit_kind)) {
                                 reloadBaseAfterDynamicCall(state);
                                 sp.* = 1;
@@ -4766,7 +5063,7 @@ fn compileInstructions(
                         }
                     }
 
-                    if (resolved.native_fn_ptr != null) {
+                    if (resolved.is_native) {
                         // Generic native word callback
                         if (sp.* < effective_in) return IrCodegenError.StackUnderflow;
 
@@ -4867,7 +5164,7 @@ fn compileInstructions(
                             const ctx_val2 = c._ir_LOAD(ctx, c.IR_ADDR, ctx_addr);
                             const word_id_const = c.ir_const_addr(ctx, resolved.word_id);
                             const line_const = c.ir_const_addr(ctx, instr.line);
-                            state.noteAotFallbackEmission();
+                            state.noteAotFallbackEmission(.compound_uncompiled, name, resolved.word_id, instr.line);
                             const fb_result = c._ir_CALL_3(ctx, c.IR_I32, state.interpreted_call_fn, ctx_val2, word_id_const, line_const);
                             emitCallbackPostCheck(state, fb_result, state.error_propagate_status, if (resolved.never_returns) state.error_propagate_status else null, .none);
                         }
@@ -5078,7 +5375,7 @@ fn preScanInstructions(
                 } else if (!isSupportedOp(name) and !isStackOp(name)) {
                     if (resolver) |res| {
                         if (res.resolve(name, res.user_data)) |resolved| {
-                            if (resolved.native_fn_ptr != null) {
+                            if (resolved.is_native) {
                                 flags.needs_native_call = true;
                             } else {
                                 flags.needs_dispatch = true;
@@ -5226,6 +5523,11 @@ fn compileWordPass(
     else
         c.IR_UNUSED;
 
+    // JIT mode never emits jitNativeWordCall: native words use jitNativeCall
+    // with a baked function pointer instead. The CompileState field is
+    // present for parity with AOT mode but stays IR_UNUSED here.
+    const native_word_call_fn: c.ir_ref = c.IR_UNUSED;
+
     // Error-reporting callbacks: set jit_pending_error and return 2.
     const type_mismatch_error_fn = c.ir_const_addr(&ctx, @intFromPtr(&jitTypeMismatchError));
     const overflow_error_fn = c.ir_const_addr(&ctx, @intFromPtr(&jitOverflowError));
@@ -5350,6 +5652,7 @@ fn compileWordPass(
         .iterator_fn = iterator_fn,
         .native_call_fn = native_call_fn,
         .interpreted_call_fn = interpreted_call_fn,
+        .native_word_call_fn = native_word_call_fn,
         .refresh_stack_fn = refresh_stack_fn,
         .validate_params_fn = validate_params_fn,
         .interp_ctx = interp_ctx,
@@ -5653,8 +5956,9 @@ pub fn emitWordCAot(
     interp_ctx: ?*const Context,
     pic_stats_out: ?*PicStats,
     aot_fallback_emit_count_out: ?*u32,
+    aot_fallback_report_out: ?*AotFallbackReportBuilder,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
-    return emitWordCAotWithCName(instructions, input_count, output_count, name, null, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, reason_out, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out);
+    return emitWordCAotWithCName(instructions, input_count, output_count, name, null, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, reason_out, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out);
 }
 
 /// Like emitWordCAot but with a pre-mangled C function name override.
@@ -5680,15 +5984,16 @@ fn emitWordCAotWithCName(
     interp_ctx: ?*const Context,
     pic_stats_out: ?*PicStats,
     aot_fallback_emit_count_out: ?*u32,
+    aot_fallback_report_out: ?*AotFallbackReportBuilder,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
     var reason: ?NotCompilableReason = null;
-    const discovered = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, null, &reason, quotation_id_map, pic_table, interp_ctx, null, null) catch |err| {
+    const discovered = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, null, &reason, quotation_id_map, pic_table, interp_ctx, null, null, null) catch |err| {
         if (reason_out) |ro| ro.* = reason;
         return err;
     };
     if (discovered.body) |b| allocator.free(b);
     reason = null;
-    const result = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, discovered.peak_stack_depth, &reason, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out) catch |err| {
+    const result = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, discovered.peak_stack_depth, &reason, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out) catch |err| {
         if (reason_out) |ro| ro.* = reason;
         return err;
     };
@@ -5721,6 +6026,7 @@ fn emitWordCAotPass(
     interp_ctx_param: ?*const Context,
     pic_stats_out: ?*PicStats,
     aot_fallback_emit_count_out: ?*u32,
+    aot_fallback_report_out: ?*AotFallbackReportBuilder,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)!EmitWordCAotPassResult {
     ValueLayout.ensureInit();
 
@@ -5807,6 +6113,12 @@ fn emitWordCAotPass(
         c.ir_const_func(&ctx, c.ir_str(&ctx, "jitInterpretedCall"), proto_3arg)
     else
         c.IR_UNUSED;
+
+    // Always declare jitNativeWordCall as a named extern in AOT mode: the
+    // two-pass codegen may introduce native call sites that the pre-scan
+    // didn't predict, and an unset reference would let ir_emit_c emit a
+    // phantom LOAD that collides with vreg 0.
+    const native_word_call_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitNativeWordCall"), proto_3arg);
 
     const proto_4arg = c.ir_proto_4(&ctx, 0, c.IR_I32, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR);
     const pic_dispatch_fn = if (scan_flags.needs_native_call or interp_ctx_param != null)
@@ -5938,6 +6250,7 @@ fn emitWordCAotPass(
         .iterator_fn = iterator_fn,
         .native_call_fn = native_call_fn,
         .interpreted_call_fn = interpreted_call_fn,
+        .native_word_call_fn = native_word_call_fn,
         .pic_dispatch_fn = pic_dispatch_fn,
         .pic_match_fn = pic_match_fn,
         .refresh_stack_fn = refresh_stack_fn,
@@ -5945,6 +6258,8 @@ fn emitWordCAotPass(
         .pic_table = pic_table,
         .pic_stats = pic_stats_out,
         .aot_fallback_emit_count = aot_fallback_emit_count_out,
+        .aot_fallback_report = aot_fallback_report_out,
+        .caller_name_for_report = name,
         .interp_ctx = interp_ctx_param,
         .error_propagate_status = error_propagate_status,
         .type_mismatch_error_fn = type_mismatch_error_fn,
@@ -6064,6 +6379,37 @@ fn patchMissingD0(body: []u8, allocator: Allocator) Allocator.Error![]u8 {
 /// `entry_word_id` identifies which word to call from main().
 pub const InterpreterFallbackMode = enum { true, false, auto };
 
+/// Re-export of `ArtifactClass` so external callers (inspect mode,
+/// metadata emission) keep importing it from this module. The
+/// definition lives in `primitives/markers.zig` next to the dynamic
+/// marker family whose policy it governs.
+pub const ArtifactClass = markers_mod.ArtifactClass;
+
+/// Which image (if any) the binary ships. Metadata-only images live
+/// on the interpreter-free side of the class boundary: they carry word
+/// metadata for read-only introspection but no executable bodies, so
+/// they do not promote the artifact to `runtime-image-aot`.
+pub const ImageKind = enum {
+    none,
+    metadata_only,
+    full_runtime,
+};
+
+/// Classify a built AOT binary by its maximum runtime capability.
+/// Interpreter linkage subsumes everything: an interpreter-linked
+/// binary can do dynamic eval and runtime load, so it's reported as
+/// `interpreter` regardless of image. Without interpreter linkage, a
+/// full runtime image lifts the binary to `runtime-image-aot`; a
+/// metadata-only image (or no image at all) stays at
+/// `interpreter-free-aot`.
+pub fn classifyArtifact(interpreter_linked: bool, image: ImageKind) ArtifactClass {
+    if (interpreter_linked) return .interpreter;
+    return switch (image) {
+        .none, .metadata_only => .interpreter_free_aot,
+        .full_runtime => .runtime_image_aot,
+    };
+}
+
 /// Core metadata embedded into every AOT binary as a single rodata
 /// string. The schema-version and surrounding sentinels make the block
 /// self-describing for an external inspector. The `interpreter_linked`
@@ -6077,8 +6423,21 @@ pub const AotMetadata = struct {
     interpreter_fallback_mode: InterpreterFallbackMode,
     interpreter_setting_locked: bool,
     /// Caller hands in `false`; `emitProgramC` flips it to `true` when
-    /// a runtime image is actually emitted into the binary.
+    /// a full runtime image (with executable body bytecode and blob
+    /// entries) is emitted into the binary.
     runtime_image_present: bool,
+    /// Caller hands in `false`; `emitProgramC` flips it to `true` when
+    /// an interpreter-free binary emits a metadata-only image (word
+    /// metadata for read-only introspection, no executable bodies).
+    /// Mutually exclusive with `runtime_image_present`: interpreter-free
+    /// uses the metadata-only path; `--emit-runtime-image` upgrades to
+    /// the full runtime image.
+    metadata_image_present: bool = false,
+    /// Caller hands in `false`; `emitProgramC` flips it to `true` when
+    /// the assembled C actually emits a `jitInterpretedCall` extern and
+    /// at least one call site. Drives the `jit-interpreted-call-linked`
+    /// inspector field.
+    jit_interpreted_call_linked: bool = false,
     /// e.g. "aarch64-macos". Caller-owned slice; lifetime must outlive
     /// the call to emitProgramC.
     target_triple: []const u8,
@@ -6102,6 +6461,11 @@ pub const AotMetadata = struct {
     zig_version: []const u8 = "",
     c_compiler_id: []const u8 = "",
     c_compiler_version: []const u8 = "",
+    /// Comma-separated list of `dynamic-*` marker names reachable in the
+    /// frozen call graph (e.g. `"dynamic-eval,dynamic-load"`), or `"none"`.
+    /// Optional: omitted from the binary when null (older builds). Set by
+    /// the build driver after a successful freeze.
+    dynamic_features: ?[]const u8 = null,
 };
 
 pub fn emitProgramC(
@@ -6130,7 +6494,8 @@ pub fn emitProgramC(
     // no visibility into that decision.
     var meta = metadata;
 
-    // Build name->word_id map for compiled words, excluding native words, which must always use jitInterpretedCall
+    // Build name->word_id map for compiled words, excluding native words,
+    // which dispatch through `jitNativeWordCall` rather than direct C calls.
     var compiled_names: std.StringHashMapUnmanaged(u32) = .{};
     defer compiled_names.deinit(allocator);
     for (words) |w| {
@@ -6149,44 +6514,6 @@ pub fn emitProgramC(
         \\
         \\
     );
-
-    // 2. Callback extern declarations -- emit all unconditionally since the
-    // two-pass compilation may introduce interpreter fallback calls that
-    // weren't predicted by the pre-scan.
-    try out.appendSlice(allocator, "extern int32_t jitSafepoint(uintptr_t ctx);\n");
-    try out.appendSlice(allocator, "extern int32_t jitRecover(uintptr_t ctx);\n");
-    try out.appendSlice(allocator, "extern int32_t jitCleanup(uintptr_t ctx);\n");
-    try out.appendSlice(allocator, "extern int32_t jitGet(uintptr_t ctx);\n");
-    try out.appendSlice(allocator, "extern int32_t jitWithParameter(uintptr_t ctx);\n");
-    try out.appendSlice(allocator, "extern int32_t jitIteratorOp(uintptr_t ctx, uintptr_t opcode);\n");
-    try out.appendSlice(allocator, "extern int32_t jitNativeCall(uintptr_t ctx, uintptr_t fn_ptr);\n");
-    try out.appendSlice(allocator, "extern int32_t jitPicTopTagsMatch(uintptr_t ctx, uintptr_t tag_a, uintptr_t tag_b);\n");
-    try out.appendSlice(allocator, "extern int32_t jitPicDispatch(uintptr_t ctx, uintptr_t word_id, uintptr_t tag_a, uintptr_t tag_b);\n");
-    try out.appendSlice(allocator, "extern int32_t jitInterpretedCall(uintptr_t ctx, uintptr_t word_id, uintptr_t line);\n");
-    try out.appendSlice(allocator, "extern int32_t jitRefreshStack(uintptr_t jit_ctx);\n");
-    try out.appendSlice(allocator, "extern int32_t jitEnsureStackCapacity(uintptr_t jit_ctx, uintptr_t needed);\n");
-    try out.appendSlice(allocator, "extern int32_t jitValidateParamEffects(uintptr_t ctx, uintptr_t effect_ptr);\n");
-    try out.appendSlice(allocator, "extern int32_t jitCallQuotation(uintptr_t ctx);\n");
-    try out.appendSlice(allocator, "extern int32_t jitCallCodePtr(uintptr_t jit_ctx, uintptr_t code_ptr);\n");
-    try out.appendSlice(allocator, "extern int32_t jitTypeMismatchError(uintptr_t ctx);\n");
-    try out.appendSlice(allocator, "extern int32_t jitOverflowError(uintptr_t ctx);\n");
-    try out.appendSlice(allocator, "extern int32_t jitDivisionByZeroError(uintptr_t ctx);\n");
-    try out.appendSlice(allocator, "extern int32_t jitStackUnderflowError(uintptr_t ctx);\n");
-    try out.appendSlice(allocator, "extern int32_t jitAppendNamedTraceFrame(uintptr_t ctx, uintptr_t name_ptr, uintptr_t name_len, uintptr_t line);\n");
-    try out.appendSlice(allocator, "extern int32_t jitAppendBuiltinTraceFrame(uintptr_t ctx, uintptr_t frame_kind, uintptr_t line);\n");
-    try out.appendSlice(allocator, "static int32_t onez_append_named_trace_frame(uintptr_t ctx, const char *name, uintptr_t len, uintptr_t line) { return jitAppendNamedTraceFrame(ctx, (uintptr_t)name, len, line); }\n");
-    try out.appendSlice(allocator, "extern int32_t jitPushString(uintptr_t ctx, uintptr_t str_ptr, uintptr_t str_len);\n");
-    try out.appendSlice(allocator, "extern int32_t jitPushSymbol(uintptr_t ctx, uintptr_t str_ptr, uintptr_t str_len);\n");
-    try out.appendSlice(allocator, "extern int32_t jitPushQuotation(uintptr_t ctx, uintptr_t data, uintptr_t len, uintptr_t dest, uintptr_t quotation_id);\n");
-    try out.appendSlice(allocator, "static int32_t onez_push_string(uintptr_t ctx, const char *str, uintptr_t len) { return jitPushString(ctx, (uintptr_t)str, len); }\n");
-    try out.appendSlice(allocator, "static int32_t onez_push_symbol(uintptr_t ctx, const char *str, uintptr_t len) { return jitPushSymbol(ctx, (uintptr_t)str, len); }\n");
-    try out.appendSlice(allocator, "static int32_t onez_push_quotation(uintptr_t ctx, const unsigned char *data, uintptr_t len, uintptr_t dest, uintptr_t quotation_id) { return jitPushQuotation(ctx, (uintptr_t)data, len, dest, quotation_id); }\n");
-    try out.appendSlice(allocator, "extern int32_t jitPushWordLiteral(uintptr_t ctx, uintptr_t name_ptr, uintptr_t name_len);\n");
-    try out.appendSlice(allocator, "static int32_t onez_push_word_literal(uintptr_t ctx, const char *name, uintptr_t len) { return jitPushWordLiteral(ctx, (uintptr_t)name, len); }\n");
-    try out.appendSlice(allocator, "extern int32_t jitPushStructType(uintptr_t ctx, uintptr_t name_ptr, uintptr_t name_len);\n");
-    try out.appendSlice(allocator, "static int32_t onez_push_struct_type(uintptr_t ctx, const char *name, uintptr_t len) { return jitPushStructType(ctx, (uintptr_t)name, len); }\n");
-    try out.appendSlice(allocator, "extern int32_t jitPushArray(uintptr_t ctx, uintptr_t data_ptr, uintptr_t data_len);\n");
-    try out.appendSlice(allocator, "static int32_t onez_push_array(uintptr_t ctx, const unsigned char *data, uintptr_t len) { return jitPushArray(ctx, (uintptr_t)data, len); }\n");
 
     // Runtime entry point externs
     try out.appendSlice(allocator,
@@ -6224,6 +6551,7 @@ pub fn emitProgramC(
                 .input_count = entry.input_count,
                 .output_count = entry.output_count,
                 .never_returns = entry.never_returns,
+                .is_native = entry.is_native,
                 .native_fn_ptr = entry.native_fn_ptr,
             };
             if (entry.stack_effect) |*eff| {
@@ -6244,7 +6572,9 @@ pub fn emitProgramC(
 
     // 4. Two-pass compilation: first determine which words compile,
     // then re-compile with only the compilable set so that cross-word calls
-    // to uncompilable words use jitInterpretedCall instead of direct calls.
+    // to uncompiled compound callees use `jitInterpretedCall` (permissive
+    // AOT) instead of direct calls; strict AOT rejects the build at any
+    // such site.
 
     // Pass 1a: trial compile to discover the compilable set
     var compilable_names: std.StringHashMapUnmanaged(u32) = .{};
@@ -6271,6 +6601,7 @@ pub fn emitProgramC(
             null,
             w.pic_snapshot,
             interp_ctx,
+            null,
             null,
             null,
         ) catch |err| {
@@ -6310,6 +6641,7 @@ pub fn emitProgramC(
             interp_ctx,
             null,
             null,
+            null,
         ) catch continue;
         allocator.free(trial);
         try compilable_quotation_ids.put(allocator, q.quotation_id, {});
@@ -6347,6 +6679,8 @@ pub fn emitProgramC(
 
     var pic_stats = PicStats{};
     var aot_fallback_emit_count: u32 = 0;
+    var aot_fallback_builder = AotFallbackReportBuilder.init(allocator);
+    defer aot_fallback_builder.deinit();
 
     for (words) |*w| {
         if (!compilable_names.contains(w.name)) continue;
@@ -6369,6 +6703,7 @@ pub fn emitProgramC(
             interp_ctx,
             &pic_stats,
             &aot_fallback_emit_count,
+            &aot_fallback_builder,
         ) catch |err| switch (err) {
             error.NotCompilable => continue,
             else => return err,
@@ -6408,6 +6743,7 @@ pub fn emitProgramC(
             interp_ctx,
             null,
             &aot_fallback_emit_count,
+            &aot_fallback_builder,
         ) catch |err| switch (err) {
             error.NotCompilable => continue,
             else => return err,
@@ -6419,6 +6755,40 @@ pub fn emitProgramC(
     }
 
     diagnostics.pic_stats = pic_stats;
+
+    // Enrich each `compound_uncompiled` fallback site with the callee's
+    // failure reason and native flag. Recording happens during Pass 2
+    // codegen, when the classification of a particular callee may not yet
+    // be known; by this point Pass 1a has populated every `failure_reasons`
+    // entry it is going to, and the `is_native` flag on each `AotWordDesc`
+    // is final. Native callees never have a `NotCompilableReason` because
+    // Pass 1a skips them; the strict-fallback diagnostic uses the flag to
+    // emit a distinct message instead of saying "reason not categorized."
+    var words_by_name: std.StringHashMapUnmanaged(*const AotWordDesc) = .{};
+    defer words_by_name.deinit(allocator);
+    for (words) |*w| {
+        try words_by_name.put(allocator, w.name, w);
+    }
+    for (aot_fallback_builder.sites.items) |*site| {
+        if (site.category != .compound_uncompiled) continue;
+        site.callee_reason = failure_reasons.get(site.callee_word);
+        if (words_by_name.get(site.callee_word)) |desc| {
+            site.callee_is_native = desc.is_native;
+        }
+    }
+
+    diagnostics.aot_fallback_report = try aot_fallback_builder.snapshot(allocator);
+
+    // Decide jitInterpretedCall linkage from the finalized Pass 2 report.
+    // The flag has to be available before the conditional callback-extern
+    // emission below; the strict-mode build errors that depend on the
+    // same totals still run later, after the full C source is assembled,
+    // so that quotation-fallback warnings and the static cross-check are
+    // populated and visible alongside the diagnostic.
+    const jit_interpreted_call_linked =
+        diagnostics.aot_fallback_report.totals[@intFromEnum(AotFallbackCategory.compound_uncompiled)] > 0;
+    diagnostics.jit_interpreted_call_linked = jit_interpreted_call_linked;
+    meta.jit_interpreted_call_linked = jit_interpreted_call_linked;
 
     // Collect quotation fallback warnings for all words with stack effects.
     {
@@ -6441,9 +6811,14 @@ pub fn emitProgramC(
         fallbacks.deinit(allocator);
     }
 
-    // Strict codegen: verify all non-prelude input words were compiled.
-    // Prelude words can safely fall back to jitInterpretedCall since they
-    // exist in the AOT runtime dictionary.
+    // Non-prelude reachable words must compile: this is the
+    // "user code must compile" backstop, separate from the strict
+    // compound-fallback gate above and from the strict prelude check
+    // that runs in `main.zig` when `--interpreter-fallback=false`.
+    // Prelude words that fail to compile are surfaced as warnings or
+    // through `prelude_stats` instead of stopping the build here;
+    // strict mode upgrades those surfaces into hard errors via the
+    // dedicated checks, not via this gate.
     {
         var uncompiled: std.ArrayListUnmanaged(UncompiledWord) = .{};
         for (words) |w| {
@@ -6574,6 +6949,51 @@ pub fn emitProgramC(
         try out.appendSlice(allocator, "\n");
     }
 
+    // Callback extern declarations. Emitted after the linkage decision
+    // is known so the `jitInterpretedCall` declaration is omitted from
+    // binaries that have no `compound_uncompiled` fallback site and
+    // therefore no call site to declare. Every other callback stays
+    // unconditional because compiled bodies may legitimately reference
+    // them in all artifact classes.
+    if (jit_interpreted_call_linked) {
+        try out.appendSlice(allocator, "extern int32_t jitInterpretedCall(uintptr_t ctx, uintptr_t word_id, uintptr_t line);\n");
+    }
+    try out.appendSlice(allocator, "extern int32_t jitSafepoint(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitRecover(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitCleanup(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitGet(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitWithParameter(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitIteratorOp(uintptr_t ctx, uintptr_t opcode);\n");
+    try out.appendSlice(allocator, "extern int32_t jitNativeCall(uintptr_t ctx, uintptr_t fn_ptr);\n");
+    try out.appendSlice(allocator, "extern int32_t jitPicTopTagsMatch(uintptr_t ctx, uintptr_t tag_a, uintptr_t tag_b);\n");
+    try out.appendSlice(allocator, "extern int32_t jitPicDispatch(uintptr_t ctx, uintptr_t word_id, uintptr_t tag_a, uintptr_t tag_b);\n");
+    try out.appendSlice(allocator, "extern int32_t jitNativeWordCall(uintptr_t ctx, uintptr_t word_id, uintptr_t line);\n");
+    try out.appendSlice(allocator, "extern int32_t jitRefreshStack(uintptr_t jit_ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitEnsureStackCapacity(uintptr_t jit_ctx, uintptr_t needed);\n");
+    try out.appendSlice(allocator, "extern int32_t jitValidateParamEffects(uintptr_t ctx, uintptr_t effect_ptr);\n");
+    try out.appendSlice(allocator, "extern int32_t jitCallQuotation(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitCallCodePtr(uintptr_t jit_ctx, uintptr_t code_ptr);\n");
+    try out.appendSlice(allocator, "extern int32_t jitTypeMismatchError(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitOverflowError(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitDivisionByZeroError(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitStackUnderflowError(uintptr_t ctx);\n");
+    try out.appendSlice(allocator, "extern int32_t jitAppendNamedTraceFrame(uintptr_t ctx, uintptr_t name_ptr, uintptr_t name_len, uintptr_t line);\n");
+    try out.appendSlice(allocator, "extern int32_t jitAppendBuiltinTraceFrame(uintptr_t ctx, uintptr_t frame_kind, uintptr_t line);\n");
+    try out.appendSlice(allocator, "static int32_t onez_append_named_trace_frame(uintptr_t ctx, const char *name, uintptr_t len, uintptr_t line) { return jitAppendNamedTraceFrame(ctx, (uintptr_t)name, len, line); }\n");
+    try out.appendSlice(allocator, "extern int32_t jitPushString(uintptr_t ctx, uintptr_t str_ptr, uintptr_t str_len);\n");
+    try out.appendSlice(allocator, "extern int32_t jitPushSymbol(uintptr_t ctx, uintptr_t str_ptr, uintptr_t str_len);\n");
+    try out.appendSlice(allocator, "extern int32_t jitPushQuotation(uintptr_t ctx, uintptr_t data, uintptr_t len, uintptr_t dest, uintptr_t quotation_id);\n");
+    try out.appendSlice(allocator, "static int32_t onez_push_string(uintptr_t ctx, const char *str, uintptr_t len) { return jitPushString(ctx, (uintptr_t)str, len); }\n");
+    try out.appendSlice(allocator, "static int32_t onez_push_symbol(uintptr_t ctx, const char *str, uintptr_t len) { return jitPushSymbol(ctx, (uintptr_t)str, len); }\n");
+    try out.appendSlice(allocator, "static int32_t onez_push_quotation(uintptr_t ctx, const unsigned char *data, uintptr_t len, uintptr_t dest, uintptr_t quotation_id) { return jitPushQuotation(ctx, (uintptr_t)data, len, dest, quotation_id); }\n");
+    try out.appendSlice(allocator, "extern int32_t jitPushWordLiteral(uintptr_t ctx, uintptr_t name_ptr, uintptr_t name_len);\n");
+    try out.appendSlice(allocator, "static int32_t onez_push_word_literal(uintptr_t ctx, const char *name, uintptr_t len) { return jitPushWordLiteral(ctx, (uintptr_t)name, len); }\n");
+    try out.appendSlice(allocator, "extern int32_t jitPushStructType(uintptr_t ctx, uintptr_t name_ptr, uintptr_t name_len);\n");
+    try out.appendSlice(allocator, "static int32_t onez_push_struct_type(uintptr_t ctx, const char *name, uintptr_t len) { return jitPushStructType(ctx, (uintptr_t)name, len); }\n");
+    try out.appendSlice(allocator, "extern int32_t jitPushArray(uintptr_t ctx, uintptr_t data_ptr, uintptr_t data_len);\n");
+    try out.appendSlice(allocator, "static int32_t onez_push_array(uintptr_t ctx, const unsigned char *data, uintptr_t len) { return jitPushArray(ctx, (uintptr_t)data, len); }\n");
+    try out.appendSlice(allocator, "\n");
+
     // 4a. Forward declarations (only for successfully compiled words)
     for (words) |w| {
         if (!actually_compiled.contains(w.word_id)) continue;
@@ -6631,7 +7051,10 @@ pub fn emitProgramC(
     }
     try out.appendSlice(allocator, "};\n\n");
 
-    // 5b. Word name table (for interpreter fallback)
+    // 5b. Word name table. Read by both `jitInterpretedCall` (compound
+    // fallback in permissive AOT) and `jitNativeWordCall` (native dispatch
+    // and trace-frame attribution), so it is required in every AOT
+    // artifact, not only those that link the interpreter.
     try out.appendSlice(allocator, "static const char *onez_word_names[] = {\n");
     for (0..table_size) |id| {
         var found = false;
@@ -6677,11 +7100,34 @@ pub fn emitProgramC(
         try out.appendSlice(allocator, "};\n\n");
     }
 
-    // Runtime image: emitted alongside the dispatch table when the
-    // caller opts in. The loader rehydrates this into the runtime
-    // Context so module-private words become resolvable at runtime.
-    if (emit_runtime_image) {
-        if (interp_ctx) |ctx| {
+    // Interpreter-free decision: an AOT binary can drop the interpreter when
+    // either the user explicitly opted out and locked the setting, or auto
+    // mode confirmed no fallback was emitted. Computed here, before the
+    // image emission, so the image emitter can pick metadata-only vs
+    // full runtime image based on the resolved class.
+    const interpreter_callbacks_emitted = aot_fallback_emit_count > 0;
+    const interpreter_free = switch (interpreter_fallback) {
+        .true => false,
+        .false => lock_interpreter_setting,
+        .auto => !interpreter_callbacks_emitted,
+    };
+
+    // Image emission. Three paths produce distinct image shapes:
+    //
+    // 1. `--emit-runtime-image` -> full runtime image with executable
+    //    body bytecode and blob entries. Produces a runtime-image-aot
+    //    or interpreter binary, depending on linkage.
+    // 2. interpreter-free without `--emit-runtime-image` -> metadata-only
+    //    image. The dictionary is rehydrated for read-only
+    //    introspection (`>word-info`, `all-words`, stack traces) but
+    //    bodies stay empty so the contract "frozen metadata, no body
+    //    evaluation" is preserved.
+    // 3. interpreter-linked binary without `--emit-runtime-image` -> no
+    //    image; the prelude reload at `onez_init()` populates the
+    //    dictionary the usual way.
+    if (interp_ctx) |ctx| {
+        const want_metadata_only = interpreter_free and !emit_runtime_image;
+        if (emit_runtime_image or want_metadata_only) {
             var manifest = try aot_image_mod.buildImageManifest(@constCast(ctx), allocator);
             defer manifest.deinit(allocator);
 
@@ -6691,7 +7137,7 @@ pub fn emitProgramC(
                 try image_word_lookup.put(allocator, w.name, w.word_id);
             }
 
-            const stats = aot_image_emit_mod.emitImageC(&out, allocator, ctx, manifest, &image_word_lookup) catch |err| switch (err) {
+            const stats = aot_image_emit_mod.emitImageC(&out, allocator, ctx, manifest, &image_word_lookup, .{ .metadata_only = want_metadata_only }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 // The freeze classifier already concluded each
                 // structural body is shaped for static-C-data, so a
@@ -6707,17 +7153,40 @@ pub fn emitProgramC(
             // shared with `aot_image_emit.zig` and the loader, so the
             // inspector reports the same number the binary actually
             // carries in `onez_image_header.format_version`.
-            meta.runtime_image_present = true;
+            if (want_metadata_only) {
+                meta.metadata_image_present = true;
+            } else {
+                meta.runtime_image_present = true;
+            }
             meta.runtime_image_format_version = aot_image_emit_mod.format_version;
             meta.runtime_image_blob_present = stats.blob_present;
             meta.runtime_image_word_count = stats.word_count;
         }
     }
 
-    // Interpreter-free decision: an AOT binary can drop the interpreter when
-    // either the user explicitly opted out and locked the setting, or auto
-    // mode confirmed no fallback was emitted.
-    const interpreter_callbacks_emitted = aot_fallback_emit_count > 0;
+    // Static cross-check: independently scan the assembled C source for
+    // `jitInterpretedCall(`, `jitNativeWordCall(`, and `jitCallQuotation(`
+    // call sites and confirm the count agrees with what the build-time
+    // inventory recorded. Run it after compiled bodies are appended so
+    // the call sites the bodies contain are visible, and before the
+    // locked-fallback return so that the diagnostic is available on
+    // both the success path and the build-error path. The
+    // `jit_interpreted_call_linked` flag controls whether the cross-check
+    // expects an `extern` declaration in the source as part of the raw
+    // `jitInterpretedCall(` count.
+    diagnostics.aot_fallback_report.static_check =
+        verifyAotFallbackInventory(out.items, &diagnostics.aot_fallback_report, jit_interpreted_call_linked);
+
+    // Strict AOT cannot tolerate compound-word fallback to the interpreter:
+    // a compiled caller reaching `jitInterpretedCall` for an uncompiled
+    // compound callee is the exact shape this check rejects. Surface every
+    // blocking site with its caller, callee, and the callee's
+    // `NotCompilableReason` so the build report names the punch list to
+    // fix. Fires regardless of `--lock-interpreter-setting`; the lock gate
+    // below still covers the residual native / quotation cases.
+    if (interpreter_fallback == .false and jit_interpreted_call_linked) {
+        return IrCodegenError.CompoundFallbackRequired;
+    }
 
     // mode=false + lock=true + an emitted fallback is a build error: the user
     // asked for a binary that can never call the interpreter, but codegen
@@ -6727,14 +7196,22 @@ pub fn emitProgramC(
         return IrCodegenError.InterpreterRequiredButLocked;
     }
 
+    // Assertion: if the build classified the binary as not needing
+    // `jitInterpretedCall`, the assembled C source must contain zero
+    // `jitInterpretedCall(` call sites. A non-zero count here means a
+    // codegen path emitted a call without recording a
+    // `compound_uncompiled` fallback site through `noteAotFallbackEmission`,
+    // and the inventory and the final C disagree.
+    if (!jit_interpreted_call_linked and
+        diagnostics.aot_fallback_report.static_check.observed_jit_interpreted_calls > 0)
+    {
+        return IrCodegenError.JitInterpretedCallLeaked;
+    }
+
     // Emit the interpreter-linked sentinel as a non-static global. The linker
     // GC drops lib1z.a when this is 0; the symbol itself is a redundant marker
-    // alongside the inspect-friendly string below.
-    const interpreter_free = switch (interpreter_fallback) {
-        .true => false,
-        .false => lock_interpreter_setting,
-        .auto => !interpreter_callbacks_emitted,
-    };
+    // alongside the inspect-friendly string below. `interpreter_free` is
+    // resolved earlier so the image emission can pick its mode.
     try out.appendSlice(allocator, if (interpreter_free)
         "int onez_interpreter_linked = 0;\n\n"
     else
@@ -6772,8 +7249,18 @@ pub fn emitProgramC(
     // the `<<1Z_AOT_META_V1` ... `>>` delimiters give an external
     // inspector a stable byte-scan target. Schema-version is the first
     // key after the open marker so future format changes can flip both
-    // the open marker (V2) and the schema-version field together.
-    try emitAotMetadata(allocator, &out, meta, !interpreter_free);
+    // the open marker (V2) and the schema-version field together. The
+    // artifact class is computed here from the post-image-emission
+    // metadata so it agrees with the embedded `interpreter-linked`,
+    // `runtime-image-present`, and `metadata-image-present` booleans.
+    const image_kind: ImageKind = if (meta.runtime_image_present)
+        .full_runtime
+    else if (meta.metadata_image_present)
+        .metadata_only
+    else
+        .none;
+    const artifact_class = classifyArtifact(!interpreter_free, image_kind);
+    try emitAotMetadata(allocator, &out, meta, !interpreter_free, artifact_class);
 
     // 6. Main entry point. Interpreter-free binaries skip prelude loading
     // since every reachable word was compiled and registered explicitly via
@@ -6786,11 +7273,13 @@ pub fn emitProgramC(
     else
         "    void *rt = onez_init();\n");
 
-    // Runtime-image hookup: rehydrate module-private dictionary
-    // entries, blob TypeValues, and the shared slot table before user
-    // code runs. The image symbols are emitted earlier in this file by
-    // `aot_image_emit.emitImageC` when `emit_runtime_image` is true.
-    if (emit_runtime_image) {
+    // Image hookup: rehydrate module-private dictionary entries (and,
+    // for runtime-image mode, blob TypeValues and bodies) before user
+    // code runs. Emitted by `aot_image_emit.emitImageC` above when the
+    // build chose either the full runtime image or the metadata-only
+    // image path. The loader handles both shapes; metadata-only entries
+    // simply have empty bodies and zero typevalue_slot.
+    if (meta.runtime_image_present or meta.metadata_image_present) {
         try out.appendSlice(allocator,
             \\    extern const onez_image_header_t onez_image_v1;
             \\    extern const struct onez_typevalue *onez_image_typevalue_slots[];
@@ -6905,6 +7394,7 @@ fn emitAotMetadata(
     out: *std.ArrayListUnmanaged(u8),
     meta: AotMetadata,
     interpreter_linked: bool,
+    artifact_class: ArtifactClass,
 ) !void {
     const fallback_str: []const u8 = switch (meta.interpreter_fallback_mode) {
         .true => "true",
@@ -6912,14 +7402,22 @@ fn emitAotMetadata(
         .auto => "auto",
     };
     const yes_no_interp_linked: []const u8 = if (interpreter_linked) "yes" else "no";
+    const yes_no_jic_linked: []const u8 = if (meta.jit_interpreted_call_linked) "yes" else "no";
     const yes_no_locked: []const u8 = if (meta.interpreter_setting_locked) "yes" else "no";
     const yes_no_runtime_image: []const u8 = if (meta.runtime_image_present) "yes" else "no";
+    const yes_no_metadata_image: []const u8 = if (meta.metadata_image_present) "yes" else "no";
 
     try out.appendSlice(allocator, "ONEZ_KEEP static const char onez_aot_meta_v1[] =\n");
     try out.appendSlice(allocator, "    \"<<1Z_AOT_META_V1\\n\"\n");
-    try out.appendSlice(allocator, "    \"schema-version=1\\n\"\n");
+    try out.appendSlice(allocator, "    \"schema-version=3\\n\"\n");
+    try out.appendSlice(allocator, "    \"artifact-class=");
+    try out.appendSlice(allocator, artifact_class.label());
+    try out.appendSlice(allocator, "\\n\"\n");
     try out.appendSlice(allocator, "    \"interpreter-linked=");
     try out.appendSlice(allocator, yes_no_interp_linked);
+    try out.appendSlice(allocator, "\\n\"\n");
+    try out.appendSlice(allocator, "    \"jit-interpreted-call-linked=");
+    try out.appendSlice(allocator, yes_no_jic_linked);
     try out.appendSlice(allocator, "\\n\"\n");
     try out.appendSlice(allocator, "    \"interpreter-fallback-mode=");
     try out.appendSlice(allocator, fallback_str);
@@ -6929,6 +7427,9 @@ fn emitAotMetadata(
     try out.appendSlice(allocator, "\\n\"\n");
     try out.appendSlice(allocator, "    \"runtime-image-present=");
     try out.appendSlice(allocator, yes_no_runtime_image);
+    try out.appendSlice(allocator, "\\n\"\n");
+    try out.appendSlice(allocator, "    \"metadata-image-present=");
+    try out.appendSlice(allocator, yes_no_metadata_image);
     try out.appendSlice(allocator, "\\n\"\n");
     try out.appendSlice(allocator, "    \"target-triple=");
     try out.appendSlice(allocator, meta.target_triple);
@@ -6943,10 +7444,12 @@ fn emitAotMetadata(
     try out.appendSlice(allocator, meta.prelude_hash_hex);
     try out.appendSlice(allocator, "\\n\"\n");
 
-    // Runtime-image fields are only meaningful when a runtime image
-    // is actually embedded; absent fields must not be rendered as
-    // empty values.
-    if (meta.runtime_image_present) {
+    // Image format details (`runtime-image-format-version`,
+    // `runtime-image-blob-present`, `runtime-image-word-count`) apply
+    // to both the full runtime image and the interpreter-free
+    // metadata-only image since both share the same on-disk schema.
+    // Absent when no image is embedded.
+    if (meta.runtime_image_present or meta.metadata_image_present) {
         var num_buf: [32]u8 = undefined;
         const fmt_str = std.fmt.bufPrint(&num_buf, "{d}", .{meta.runtime_image_format_version}) catch unreachable;
         try out.appendSlice(allocator, "    \"runtime-image-format-version=");
@@ -6986,6 +7489,11 @@ fn emitAotMetadata(
     if (meta.c_compiler_version.len > 0) {
         try out.appendSlice(allocator, "    \"c-compiler-version=");
         try out.appendSlice(allocator, meta.c_compiler_version);
+        try out.appendSlice(allocator, "\\n\"\n");
+    }
+    if (meta.dynamic_features) |df| {
+        try out.appendSlice(allocator, "    \"dynamic-features=");
+        try out.appendSlice(allocator, df);
         try out.appendSlice(allocator, "\\n\"\n");
     }
 
@@ -7514,7 +8022,7 @@ fn emitInlineDispatchTableCheck(
 }
 
 /// Emit a native word call. In JIT mode, calls through jitNativeCall with
-/// the baked function pointer. In AOT mode, calls through jitInterpretedCall
+/// the baked function pointer. In AOT mode, calls through jitNativeWordCall
 /// with the word ID since native function pointers are not available at C
 /// compile time.
 fn emitNativeWordCall(state: *CompileState, ctx_val: c.ir_ref, name: []const u8, resolved: ResolvedWord, line: usize) void {
@@ -7522,8 +8030,8 @@ fn emitNativeWordCall(state: *CompileState, ctx_val: c.ir_ref, name: []const u8,
     if (state.aot_mode) {
         const word_id_const = c.ir_const_addr(ictx, resolved.word_id);
         const line_const = c.ir_const_addr(ictx, line);
-        state.noteAotFallbackEmission();
-        const call_result = c._ir_CALL_3(ictx, c.IR_I32, state.interpreted_call_fn, ctx_val, word_id_const, line_const);
+        state.noteAotFallbackEmission(.native, name, resolved.word_id, line);
+        const call_result = c._ir_CALL_3(ictx, c.IR_I32, state.native_word_call_fn, ctx_val, word_id_const, line_const);
         emitCallbackPostCheck(state, call_result, state.error_propagate_status, if (resolved.never_returns) state.error_propagate_status else null, .none);
     } else {
         const fn_ptr_const = c.ir_const_addr(ictx, resolved.native_fn_ptr.?);
@@ -7534,7 +8042,8 @@ fn emitNativeWordCall(state: *CompileState, ctx_val: c.ir_ref, name: []const u8,
 
 /// Emit a compound word call in AOT mode. If the target word is in the
 /// compiled word set, emits a direct call by mangled name. Otherwise, falls
-/// through to jitInterpretedCall with the word ID.
+/// through to `jitInterpretedCall` with the word ID (permissive AOT only;
+/// strict AOT fails the build at this site).
 fn emitAotWordCall(state: *CompileState, ctx_val: c.ir_ref, name: []const u8, resolved: ResolvedWord, line: usize) void {
     const ictx = state.ctx;
     if (state.aot_compiled_names) |names| {
@@ -7551,7 +8060,7 @@ fn emitAotWordCall(state: *CompileState, ctx_val: c.ir_ref, name: []const u8, re
     // Fall through to interpreter for uncompiled words
     const word_id_const = c.ir_const_addr(ictx, resolved.word_id);
     const line_const = c.ir_const_addr(ictx, line);
-    state.noteAotFallbackEmission();
+    state.noteAotFallbackEmission(.compound_uncompiled, name, resolved.word_id, line);
     const call_result = c._ir_CALL_3(ictx, c.IR_I32, state.interpreted_call_fn, ctx_val, word_id_const, line_const);
     emitCallbackPostCheck(state, call_result, state.error_propagate_status, if (resolved.never_returns) state.error_propagate_status else null, .none);
 }
@@ -8257,6 +8766,113 @@ fn invokeModuleWord(ctx: *Context, hit: ModuleWordHit) !void {
             if (rc != 0) return error.HostCallbackFailed;
         },
         .compound => |instrs| try ctx.executeQuotation(.{ .instructions = instrs }),
+    }
+}
+
+/// Compiled-code entry point for native words. Resolves the native
+/// function via `lookupWord` and invokes it directly. Generic-marker
+/// natives still re-dispatch through `tryDispatchGenericWithPic` so
+/// polymorphic operands resolve correctly. The C ABI mirrors
+/// `jitInterpretedCall` so callers can swap one for the other in
+/// generated code.
+export fn jitNativeWordCall(ctx_raw: usize, word_id_raw: usize, line_raw: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const word_id: u32 = @intCast(word_id_raw);
+    const entry = ctx.jit_dispatch.get(word_id) orelse blk: {
+        var parent = ctx.parent_context;
+        while (parent) |p| : (parent = p.parent_context) {
+            if (p.jit_dispatch.get(word_id)) |e| break :blk e;
+        }
+        return 1;
+    };
+    const word_name = entry.word_name;
+    if (bail_stats_mod.enabled) {
+        bail_stats_mod.global.recordInterpretedCall(word_id, word_name);
+    }
+
+    ctx.pushCallFrame(word_name, ctx.current_source, @intCast(line_raw), 0);
+
+    const looked_up_word = ctx.lookupWord(word_name);
+    const module_hit = if (looked_up_word == null) lookupAnyModuleWord(ctx, word_name) else null;
+
+    const result = if (looked_up_word) |word| blk: {
+        if (word.stack_effect) |effect| {
+            ctx.validateParameterEffects(&effect) catch |err| {
+                ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, err);
+                return 2;
+            };
+            if (!shouldSkipTypeAnnotationValidation(word)) {
+                ctx.validateTypeAnnotations(&effect) catch |err| {
+                    ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, err);
+                    return 2;
+                };
+            }
+        }
+
+        const has_generic = for (word.markers) |mk| {
+            if (markers_mod.isGenericMarker(mk)) break true;
+        } else false;
+
+        if (has_generic) {
+            const dispatch_pic: ?*pic_mod.PolymorphicCache = blk2: {
+                const em = ctx.jit_dispatch.getMut(word_id) orelse break :blk2 null;
+                if (em.dispatch_pic) |p| break :blk2 p;
+                const p = ctx.allocator.create(pic_mod.PolymorphicCache) catch break :blk2 null;
+                p.* = .{};
+                em.dispatch_pic = p;
+                break :blk2 p;
+            };
+            const dispatched = dispatch_helpers.tryDispatchGenericWithPic(ctx, word_name, dispatch_pic) catch |err| {
+                ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, err);
+                return 2;
+            };
+            if (dispatched) {
+                ctx.wordSuccessCleanup(word_name, null) catch |err| {
+                    ctx.jit_pending_error = err;
+                    return 2;
+                };
+                return 0;
+            }
+        }
+
+        if (word.source_file) |sf| ctx.current_source = sf;
+        switch (word.action) {
+            .native => |func| break :blk func(ctx),
+            .host_callback => |host| {
+                const rc = host.callback(host.handle, host.user_data);
+                if (rc != 0) break :blk @as(anyerror!void, error.HostCallbackFailed);
+                break :blk @as(anyerror!void, {});
+            },
+            .compound => {
+                const stderr_file: std.fs.File = .stderr();
+                stderr_file.writeAll("Fatal: jitNativeWordCall invoked for non-native word '") catch {};
+                stderr_file.writeAll(word_name) catch {};
+                stderr_file.writeAll("'\n") catch {};
+                ctx.jit_pending_error = error.InternalError;
+                return 2;
+            },
+        }
+    } else if (module_hit) |hit| blk: {
+        break :blk invokeModuleWord(ctx, hit);
+    } else {
+        return 1;
+    };
+
+    if (result) |_| {
+        ctx.consumePropagatedTailCall(word_name) catch |err| {
+            ctx.jit_pending_error = err;
+            return 2;
+        };
+        const cleanup_effect = if (looked_up_word) |word| word.stack_effect else if (module_hit) |hit| hit.word.stack_effect else null;
+        ctx.wordSuccessCleanup(word_name, cleanup_effect) catch |err| {
+            ctx.jit_pending_error = err;
+            return 2;
+        };
+        return 0;
+    } else |err| {
+        ctx.jit_pending_error = ctx.wordErrorCleanup(word_name, err);
+        return 2;
     }
 }
 
@@ -10009,6 +10625,87 @@ test "inline typed-validate-and-promote then arithmetic" {
     try testing.expectEqual(@as(i64, 15), values[0].fixnum);
 }
 
+// AOT mode rejects natives whose preceding fixnum literal is a
+// process-local VirtualType pointer. Those pointers do not survive into
+// the AOT binary's runtime process, so the only valid lowering is the
+// JIT-only inline emitter (`tryEmitInlineVirtualUnwrap` and
+// `tryEmitInlineTypedValidateAndPromote`). In AOT mode the dispatch
+// branch falls through to `state.not_compilable_reason =
+// .non_serializable_literal; return IrCodegenError.NotCompilable` before
+// the inline emitter is consulted, which is why the failed-inline AOT
+// path for these two natives is unreachable and not covered by an AOT
+// integration test.
+
+test "AOT mode rejects native.virtual-unwrap with non-serializable-literal" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .call_word = "native.virtual-unwrap" }, .line = 1 },
+    };
+    var compiled_names: std.StringHashMapUnmanaged(u32) = .{};
+    defer compiled_names.deinit(testing.allocator);
+
+    var reason: ?NotCompilableReason = null;
+    try testing.expectError(
+        IrCodegenError.NotCompilable,
+        emitWordCAot(
+            &instrs,
+            2,
+            1,
+            "test-aot-virtual-unwrap",
+            null,
+            null,
+            &compiled_names,
+            null,
+            null,
+            null,
+            testing.allocator,
+            null,
+            &reason,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+        ),
+    );
+    try testing.expectEqual(NotCompilableReason.non_serializable_literal, reason.?);
+}
+
+test "AOT mode rejects native.typed-validate-and-promote with non-serializable-literal" {
+    const instrs = [_]Instruction{
+        .{ .op = .{ .call_word = "native.typed-validate-and-promote" }, .line = 1 },
+    };
+    var compiled_names: std.StringHashMapUnmanaged(u32) = .{};
+    defer compiled_names.deinit(testing.allocator);
+
+    var reason: ?NotCompilableReason = null;
+    try testing.expectError(
+        IrCodegenError.NotCompilable,
+        emitWordCAot(
+            &instrs,
+            2,
+            1,
+            "test-aot-typed-validate",
+            null,
+            null,
+            &compiled_names,
+            null,
+            null,
+            null,
+            testing.allocator,
+            null,
+            &reason,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+        ),
+    );
+    try testing.expectEqual(NotCompilableReason.non_serializable_literal, reason.?);
+}
+
 // --- C emission tests ---
 
 test "mangle simple word name" {
@@ -10118,6 +10815,7 @@ test "emitWordCAot emits named callback for safepoint" {
         null,
         null,
         null,
+        null,
     ) catch |err| {
         // times requires a quotation on stack which we don't have in this
         // minimal test -- NotCompilable is expected. Skip this test case
@@ -10157,6 +10855,7 @@ test "emitWordCAot basic arithmetic" {
         null,
         null,
         null,
+        null,
     );
     defer testing.allocator.free(source);
 
@@ -10186,6 +10885,7 @@ test "emitWordCAot quotation call emits code_ptr dispatch" {
         null,
         null,
         testing.allocator,
+        null,
         null,
         null,
         null,
@@ -11643,7 +12343,7 @@ test "emitAotMetadata renders runtime-image fields when present" {
     meta.runtime_image_blob_present = true;
     meta.runtime_image_word_count = 42;
 
-    try emitAotMetadata(testing.allocator, &out, meta, true);
+    try emitAotMetadata(testing.allocator, &out, meta, true, classifyArtifact(true, .full_runtime));
 
     try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-present=yes\\n") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-format-version=2\\n") != null);
@@ -11658,7 +12358,7 @@ test "emitAotMetadata omits runtime-image conditional fields when absent" {
     // test_aot_metadata.runtime_image_present is false by default; the
     // three conditional keys must not appear at all so the inspector
     // can keep them as nullable optional fields.
-    try emitAotMetadata(testing.allocator, &out, test_aot_metadata, true);
+    try emitAotMetadata(testing.allocator, &out, test_aot_metadata, true, classifyArtifact(true, .none));
 
     try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-present=no\\n") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-format-version=") == null);
@@ -11676,9 +12376,168 @@ test "emitAotMetadata renders blob-present=no with non-zero word-count" {
     meta.runtime_image_blob_present = false;
     meta.runtime_image_word_count = 7;
 
-    try emitAotMetadata(testing.allocator, &out, meta, true);
+    try emitAotMetadata(testing.allocator, &out, meta, true, classifyArtifact(true, .full_runtime));
 
     try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-present=yes\\n") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-blob-present=no\\n") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-word-count=7\\n") != null);
+}
+
+test "emitAotMetadata bumps schema version and emits artifact-class" {
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(testing.allocator);
+
+    try emitAotMetadata(testing.allocator, &out, test_aot_metadata, false, .interpreter_free_aot);
+
+    try testing.expect(std.mem.indexOf(u8, out.items, "schema-version=3\\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "artifact-class=interpreter-free-aot\\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "metadata-image-present=no\\n") != null);
+}
+
+test "emitAotMetadata renders metadata-image-present=yes for interpreter-free image" {
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(testing.allocator);
+
+    var meta = test_aot_metadata;
+    meta.metadata_image_present = true;
+    meta.runtime_image_format_version = aot_image_emit_mod.format_version;
+    meta.runtime_image_blob_present = false;
+    meta.runtime_image_word_count = 12;
+
+    try emitAotMetadata(testing.allocator, &out, meta, false, classifyArtifact(false, .metadata_only));
+
+    try testing.expect(std.mem.indexOf(u8, out.items, "artifact-class=interpreter-free-aot\\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-present=no\\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "metadata-image-present=yes\\n") != null);
+    // Image-format fields appear regardless of which image flavor is set
+    // since both modes share the same on-disk format.
+    try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-word-count=12\\n") != null);
+}
+
+test "classifyArtifact prefers interpreter when both flags set" {
+    try testing.expectEqual(ArtifactClass.interpreter, classifyArtifact(true, .full_runtime));
+    try testing.expectEqual(ArtifactClass.interpreter, classifyArtifact(true, .none));
+    try testing.expectEqual(ArtifactClass.interpreter, classifyArtifact(true, .metadata_only));
+    try testing.expectEqual(ArtifactClass.runtime_image_aot, classifyArtifact(false, .full_runtime));
+    try testing.expectEqual(ArtifactClass.interpreter_free_aot, classifyArtifact(false, .none));
+    try testing.expectEqual(ArtifactClass.interpreter_free_aot, classifyArtifact(false, .metadata_only));
+}
+
+test "AotFallbackReportBuilder records and snapshots site categories" {
+    var builder = AotFallbackReportBuilder.init(testing.allocator);
+    defer builder.deinit();
+
+    builder.record(.{
+        .category = .native,
+        .caller_word = "lt",
+        .callee_word = "<",
+        .callee_word_id = 42,
+        .line = 1,
+    });
+    builder.record(.{
+        .category = .compound_uncompiled,
+        .caller_word = "stream-write-string",
+        .callee_word = "stream-write",
+        .callee_word_id = 99,
+        .line = 484,
+    });
+    builder.record(.{
+        .category = .native,
+        .caller_word = "eq",
+        .callee_word = "=",
+        .callee_word_id = 43,
+        .line = 1,
+    });
+
+    var report = try builder.snapshot(testing.allocator);
+    defer testing.allocator.free(report.sites);
+
+    try testing.expectEqual(@as(u32, 3), report.total());
+    try testing.expectEqual(@as(u32, 2), report.totals[@intFromEnum(AotFallbackCategory.native)]);
+    try testing.expectEqual(@as(u32, 1), report.totals[@intFromEnum(AotFallbackCategory.compound_uncompiled)]);
+    try testing.expectEqual(@as(u32, 0), report.totals[@intFromEnum(AotFallbackCategory.per_op_native)]);
+    try testing.expectEqual(@as(usize, 3), report.sites.len);
+    try testing.expectEqualStrings("<", report.sites[0].callee_word);
+    try testing.expectEqualStrings("stream-write", report.sites[1].callee_word);
+    try testing.expectEqual(AotFallbackCategory.native, report.sites[2].category);
+}
+
+test "verifyAotFallbackInventory matches when source agrees with builder" {
+    // Source includes one extern declaration plus one real call site for
+    // jitInterpretedCall (compound), one extern plus two real call sites
+    // for jitNativeWordCall (native and per-op-native), and one extern
+    // plus one real call site for jitCallQuotation.
+    const source =
+        "extern int32_t jitInterpretedCall(uintptr_t, uintptr_t, uintptr_t);\n" ++
+        "extern int32_t jitNativeWordCall(uintptr_t, uintptr_t, uintptr_t);\n" ++
+        "extern int32_t jitCallQuotation(uintptr_t);\n" ++
+        "int32_t f(void) { jitInterpretedCall(0,1,2); return 0; }\n" ++
+        "int32_t h(void) { jitNativeWordCall(0,1,2); jitNativeWordCall(0,3,4); return 0; }\n" ++
+        "int32_t g(void) { jitCallQuotation(0); return 0; }\n";
+
+    var report: AotFallbackReport = .{};
+    report.totals[@intFromEnum(AotFallbackCategory.native)] = 1;
+    report.totals[@intFromEnum(AotFallbackCategory.per_op_native)] = 1;
+    report.totals[@intFromEnum(AotFallbackCategory.compound_uncompiled)] = 1;
+    report.totals[@intFromEnum(AotFallbackCategory.quotation)] = 1;
+
+    const check = verifyAotFallbackInventory(source, &report, true);
+    try testing.expect(check.populated);
+    try testing.expect(check.matches());
+    try testing.expectEqual(@as(u32, 1), check.expected_jit_interpreted_calls);
+    try testing.expectEqual(@as(u32, 1), check.observed_jit_interpreted_calls);
+    try testing.expectEqual(@as(u32, 2), check.expected_jit_native_word_calls);
+    try testing.expectEqual(@as(u32, 2), check.observed_jit_native_word_calls);
+    try testing.expectEqual(@as(u32, 1), check.expected_jit_call_quotation);
+    try testing.expectEqual(@as(u32, 1), check.observed_jit_call_quotation);
+}
+
+test "verifyAotFallbackInventory flags mismatch when builder undercounts" {
+    // Three real jitNativeWordCall sites plus the extern declaration but
+    // the builder only recorded two native emissions.
+    const source =
+        "extern int32_t jitInterpretedCall(uintptr_t, uintptr_t, uintptr_t);\n" ++
+        "extern int32_t jitNativeWordCall(uintptr_t, uintptr_t, uintptr_t);\n" ++
+        "extern int32_t jitCallQuotation(uintptr_t);\n" ++
+        "int32_t f(void) { jitNativeWordCall(0,1,2); jitNativeWordCall(0,3,4); jitNativeWordCall(0,5,6); return 0; }\n";
+
+    var report: AotFallbackReport = .{};
+    report.totals[@intFromEnum(AotFallbackCategory.native)] = 2;
+
+    const check = verifyAotFallbackInventory(source, &report, true);
+    try testing.expect(check.populated);
+    try testing.expect(!check.matches());
+    try testing.expectEqual(@as(u32, 0), check.expected_jit_interpreted_calls);
+    try testing.expectEqual(@as(u32, 0), check.observed_jit_interpreted_calls);
+    try testing.expectEqual(@as(u32, 2), check.expected_jit_native_word_calls);
+    try testing.expectEqual(@as(u32, 3), check.observed_jit_native_word_calls);
+    try testing.expectEqual(@as(u32, 0), check.expected_jit_call_quotation);
+    try testing.expectEqual(@as(u32, 0), check.observed_jit_call_quotation);
+}
+
+test "verifyAotFallbackInventory ignores absent callbacks" {
+    // No extern declaration, no calls -- nothing to subtract.
+    const source = "int32_t f(void) { return 0; }\n";
+
+    var report: AotFallbackReport = .{};
+
+    const check = verifyAotFallbackInventory(source, &report, false);
+    try testing.expect(check.matches());
+    try testing.expectEqual(@as(u32, 0), check.observed_jit_interpreted_calls);
+    try testing.expectEqual(@as(u32, 0), check.observed_jit_native_word_calls);
+    try testing.expectEqual(@as(u32, 0), check.observed_jit_call_quotation);
+}
+
+test "verifyAotFallbackInventory counts call sites without an extern" {
+    // Interpreter-free build dropped the extern declaration but a codegen
+    // path leaked a call site. The raw count is the call-site count
+    // exactly; no minus-one adjustment.
+    const source = "int32_t f(void) { jitInterpretedCall(0,1,2); return 0; }\n";
+
+    var report: AotFallbackReport = .{};
+
+    const check = verifyAotFallbackInventory(source, &report, false);
+    try testing.expect(check.populated);
+    try testing.expectEqual(@as(u32, 1), check.observed_jit_interpreted_calls);
+    try testing.expectEqual(@as(u32, 0), check.expected_jit_interpreted_calls);
 }

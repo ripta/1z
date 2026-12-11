@@ -13,7 +13,10 @@ const StackEffect = stack_effect_mod.StackEffect;
 const dictionary_mod = @import("dictionary.zig");
 const WordDefinition = dictionary_mod.WordDefinition;
 const markers_mod = @import("primitives/markers.zig");
+const ArtifactClass = markers_mod.ArtifactClass;
 const pic_mod = @import("pic.zig");
+const dispatch_mod = @import("dispatch.zig");
+const DispatchTable = dispatch_mod.DispatchTable;
 
 pub const AotQuotationDesc = struct {
     quotation_id: u32,
@@ -30,8 +33,12 @@ pub const FreezeResult = struct {
     max_word_id: u32,
     max_quotation_id: u32,
     skipped_words: []const []const u8,
-    warnings: []const FreezeFeatureUse,
     entry_instrs: []const Instruction,
+    /// One entry per reachable `call_word` instruction, recording where the
+    /// call originates and which callee freeze resolved it to. Built during
+    /// Word Discovery BFS and remapped to caller word ids in buildAotDescs.
+    /// Stable ordering: insertion order from the BFS.
+    call_targets: []const CallTargetEntry = &.{},
 
     pub fn deinit(self: *FreezeResult, allocator: Allocator) void {
         allocator.free(self.entry_instrs);
@@ -45,17 +52,173 @@ pub const FreezeResult = struct {
         for (self.quotations) |q| allocator.free(q.c_name);
         allocator.free(self.quotations);
         allocator.free(self.skipped_words);
-        allocator.free(self.warnings);
+        for (self.call_targets) |entry| {
+            if (entry.quotation_path.len > 0) allocator.free(entry.quotation_path);
+        }
+        allocator.free(self.call_targets);
     }
 };
+
+/// Why a `call_word` could not be resolved to a concrete callee during the
+/// freeze BFS. Distinct reasons exist so downstream enforcement can apply
+/// different rules to each.
+///
+/// Enforcement behavior against banned `dynamic-*` features:
+///
+/// - `not_in_dictionary`: BFS marker check returns null (no word to check),
+///   so no ban can fire at this site. If a separate site in the same caller
+///   does trigger a banned-feature diagnostic, the unresolved row is
+///   surfaced as a hint so the user sees what freeze could not classify.
+/// - `skipped_parse_time_only`: the only realistic path where a banned
+///   marker can coexist with an unresolved row, since
+///   `bannedDynamicFeatureForCall` calls `ctx.lookupWord` which returns
+///   parse-time-only definitions. When this happens, freeze emits the
+///   banned-feature error and populates `unresolved_callee_hint` so the
+///   user-facing message can explain why the callee is unresolved at
+///   runtime even though its marker was visible at parse time.
+/// - `skipped_no_stack_effect`: BFS already raised any marker ban (or
+///   chose not to) before remap. This row exists only on the
+///   `MissingStackEffects` error path, and the surrounding FreezeResult
+///   is deinit'd before consumers can observe `call_targets`.
+pub const UnresolvedReason = enum {
+    /// Neither `Context.lookupWord` nor `resolveQualifiedModuleWord` returned
+    /// a definition for the name. The callee is genuinely absent from the
+    /// dictionary visible at freeze time.
+    not_in_dictionary,
+    /// The name resolves to a compound word marked `parse_time_only`. The
+    /// existing BFS skips such words because they have no runtime presence
+    /// and no `word_id` is ever assigned.
+    skipped_parse_time_only,
+    /// The callee resolved during BFS but was dropped by buildAotDescs
+    /// because its definition has no stack effect. Only reachable on the
+    /// MissingStackEffects error path; the surrounding FreezeResult is
+    /// deinit'd before any consumer observes the call_targets array.
+    skipped_no_stack_effect,
+};
+
+/// Classification placeholder for words materialized by generators
+/// (struct accessors, virtual constructors, `method{` dispatchers). The
+/// `placeholder` variant is reserved for future first-use generators that
+/// would materialize after the BFS sees a call site; today the variant is
+/// unused because every known generator runs at parse time.
+///
+/// Generator-resolution contract (each known generator kind):
+///
+/// - **Struct accessors** (`field>>`, `>>field`) materialize during `;`
+///   execution of `struct{ ... }`. `src/primitives/structs.zig` calls
+///   `defineFieldGetter` and `defineFieldSetter`, which install real
+///   `WordDefinition` entries whose bodies invoke the qualified natives
+///   `native.struct-field-get` / `native.struct-field-set`. Both the
+///   accessor (direct `ctx.lookupWord`) and the inner native call
+///   (`resolveQualifiedModuleWord`) are resolvable by freeze BFS, so call
+///   sites surface as `compound` or `native` `ResolvedCallee` rows.
+/// - **Virtual constructors** (`<name>`, `make-name`, `>name`, `name>`,
+///   `name?`) materialize during `;` execution of `virtual{ ... }`.
+///   `src/primitives/virtual.zig::defineWrap` / `defineUnwrap` install
+///   the wrap, unwrap, and predicate words; their bodies call qualified
+///   natives like `native.virtual-wrap`. Same resolution path as
+///   struct accessors.
+/// - **`method{` dispatchers**: the polymorphic word itself is defined
+///   separately (built-in or user-authored with the `generic` marker).
+///   `define-method` registers a dispatch table entry through
+///   `ctx.registerDispatch`; no new dictionary word is created. Freeze
+///   resolves the dispatcher directly and walks single-method tables via
+///   `walkSingleMethodDispatch`, so reachable bodies behave like nested
+///   quotation literals during BFS.
+///
+/// Implication: today the BFS never emits a `GeneratedKind` row, and
+/// `unresolved` rows never name a known-generator output. If a future
+/// generator changes its materialization timing, the regression tests in
+/// this file (search for "generator") will flip to `unresolved` and
+/// require an explicit decision to update the contract.
+pub const GeneratedKind = enum {
+    placeholder,
+};
+
+/// The result of resolving a `call_word` instruction's name at freeze time.
+/// The `native` and `compound` variants carry the assigned word id from
+/// `buildAotDescs`; the `unresolved` variant carries a reason; `generated`
+/// is reserved for future generator-classification work.
+pub const ResolvedCallee = union(enum) {
+    native: u32,
+    compound: u32,
+    generated: GeneratedKind,
+    unresolved: UnresolvedReason,
+};
+
+/// One reachable call_word instruction, identified by its containing word
+/// and the path within that word's instruction tree.
+///
+/// `instruction_index` indexes into the containing word's top-level
+/// instruction body. `quotation_path` walks into nested quotation literals
+/// to reach the call site; an empty path means the call is at the top
+/// level of the containing word's body. For example, a call at index 2 of
+/// the quotation at index 5 of the caller's body has
+/// `instruction_index = 5` and `quotation_path = .{ 2 }`.
+///
+/// For calls discovered by walking a single-method `method{` dispatch
+/// entry on a dispatch-only generic, `caller_word_id` is the polymorphic
+/// word's id, `instruction_index` is 0, and `quotation_path` begins with
+/// `DISPATCH_PATH_SENTINEL`. The polymorphic word's compound body is
+/// empty by construction, so this encoding cannot collide with any real
+/// quotation literal path.
+pub const CallTargetEntry = struct {
+    caller_word_id: u32,
+    instruction_index: u32,
+    quotation_path: []const u32,
+    resolved: ResolvedCallee,
+};
+
+/// Sentinel placed at the head of `CallTargetEntry.quotation_path` for
+/// entries discovered by walking a single-method dispatch entry on a
+/// dispatch-only generic. The polymorphic caller's compound body is
+/// empty, so consumers can rely on this value to distinguish
+/// dispatch-walked rows from direct quotation-literal rows.
+pub const DISPATCH_PATH_SENTINEL: u32 = std.math.maxInt(u32);
 
 pub const FreezeFeatureUse = struct {
     caller_name: []const u8,
     feature_name: []const u8,
 };
 
+/// One call chain from a compound word to a target native. `compound_chain`
+/// holds word names from the outermost caller down to (and including) the
+/// direct caller of the native; `native_name` is the native itself.
+///
+/// Example for a chain A → B → native.eval-string:
+///   compound_chain = .{ "A", "B" }
+///   native_name    = "native.eval-string"  (or the unqualified name)
+///
+/// A direct caller has `compound_chain.len == 1`.
+pub const ReachChain = struct {
+    compound_chain: []const []const u8,
+    native_name: []const u8,
+
+    pub fn deinit(self: ReachChain, allocator: Allocator) void {
+        allocator.free(self.compound_chain);
+    }
+};
+
+/// Recorded alongside a `DisallowedDynamicFeature` diagnostic when the
+/// callee that triggered the ban classifies as unresolved (or, in a
+/// future world, as a pending generator). Carries the resolution reason
+/// so the user-facing message can explain why the callee is unresolved
+/// at freeze time even though its marker was visible to the ban check.
+pub const UnresolvedCalleeHint = struct {
+    caller_name: []const u8,
+    callee_name: []const u8,
+    reason: UnresolvedReason,
+};
+
 pub const FreezeDiagnostics = struct {
     fatal_dynamic_feature: ?FreezeFeatureUse = null,
+    fatal_native_interpreter_dependency: ?FreezeFeatureUse = null,
+    /// Set in lockstep with `fatal_dynamic_feature` when the call_target
+    /// row for the banned site does not resolve to a concrete callee
+    /// id. Today the only realistic path that populates this field is a
+    /// parse-time-only word carrying a `dynamic-*` marker; future
+    /// first-use generators would also surface here.
+    unresolved_callee_hint: ?UnresolvedCalleeHint = null,
     missing_stack_effects: []const []const u8 = &.{},
 };
 
@@ -65,6 +228,7 @@ pub const FreezeError = error{
     ExecutionFailed,
     OutOfMemory,
     DisallowedDynamicFeature,
+    DisallowedNativeInterpreterDependency,
     MissingStackEffects,
 };
 
@@ -86,7 +250,12 @@ pub fn freezeModuleGraph(
 
 pub const FreezeOptions = struct {
     compile_all_prelude: bool = false,
-    runtime_image: bool = false,
+    /// Which artifact class the build is targeting. Drives the
+    /// `dynamic-*` marker policy and the interpreter-dependent native
+    /// ban. Default `.interpreter_free_aot` is the strictest policy
+    /// applied; callers (CLI build, embedded host) pick a class that
+    /// matches the artifact they intend to produce.
+    artifact_class: ArtifactClass = .interpreter_free_aot,
 };
 
 pub fn freezeModuleGraphOpts(
@@ -100,8 +269,9 @@ pub fn freezeModuleGraphOpts(
 
     // Snapshot prelude word names before loading the entry file. Words
     // that exist now will be available in the AOT runtime dictionary
-    // (which also calls loadPrelude), so codegen failures for these
-    // words are safe -- they can fall back to jitInterpretedCall.
+    // (which also calls loadPrelude). In permissive AOT, codegen failures
+    // for these words can fall through to `jitInterpretedCall`; strict
+    // AOT rejects compound fallback regardless of prelude membership.
     const prelude_frame_count = ctx.local_frames.items.len;
     var prelude_words = std.StringHashMapUnmanaged(void){};
     defer prelude_words.deinit(allocator);
@@ -133,20 +303,28 @@ pub fn freezeModuleGraphOpts(
     // Phase 2: Discover all reachable compound words via BFS.
     // The entry file's local frame is still on the stack, so lookupWord
     // finds entry-file definitions and their imports.
-    var discovered = discoverReachableWords(ctx, entry_instrs, diagnostics, options.runtime_image, allocator) catch |err| {
+    var discovered = discoverReachableWords(ctx, entry_instrs, diagnostics, options.artifact_class, allocator) catch |err| {
         ctx.popPragmaFrame();
         ctx.popLocalFrame();
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.DisallowedDynamicFeature => error.DisallowedDynamicFeature,
+            error.DisallowedNativeInterpreterDependency => error.DisallowedNativeInterpreterDependency,
         };
     };
     defer discovered.names.deinit(ctx.quotationAllocator());
     defer discovered.defs.deinit(ctx.quotationAllocator());
-    defer discovered.warning_entries.deinit(ctx.quotationAllocator());
     defer discovered.native_names.deinit(ctx.quotationAllocator());
     defer discovered.native_defs.deinit(ctx.quotationAllocator());
     defer discovered.quotation_bodies.deinit(ctx.quotationAllocator());
+    defer discovered.pending_call_targets.deinit(ctx.quotationAllocator());
+    // Path slices in pending entries are allocated from the result
+    // allocator and transferred to FreezeResult.call_targets by
+    // buildAotDescs. On any error between here and a successful return,
+    // those slices must be freed manually since the FreezeResult never
+    // takes ownership. buildAotDescs zeros out the transferred slice
+    // references on success so this errdefer is a no-op after handoff.
+    errdefer freePendingCallTargetPaths(&discovered.pending_call_targets, allocator);
 
     if (options.compile_all_prelude) {
         const temp_allocator = ctx.quotationAllocator();
@@ -207,6 +385,15 @@ pub fn freezeModuleGraphOpts(
                     .call_word => |call_name| {
                         if (qual_seen.contains(call_name)) continue;
                         try qual_seen.put(temp_allocator, call_name, {});
+                        if (options.artifact_class == .interpreter_free_aot and isInterpreterDependentNative(ctx, call_name)) {
+                            diagnostics.fatal_native_interpreter_dependency = .{
+                                .caller_name = def.name,
+                                .feature_name = call_name,
+                            };
+                            ctx.popPragmaFrame();
+                            ctx.popLocalFrame();
+                            return error.DisallowedNativeInterpreterDependency;
+                        }
                         try discoverCalleeWord(ctx, call_name, &discovered, temp_allocator);
                     },
                     .push_literal => |val| {
@@ -217,6 +404,15 @@ pub fn freezeModuleGraphOpts(
                                     .call_word => |call_name| {
                                         if (qual_seen.contains(call_name)) continue;
                                         try qual_seen.put(temp_allocator, call_name, {});
+                                        if (options.artifact_class == .interpreter_free_aot and isInterpreterDependentNative(ctx, call_name)) {
+                                            diagnostics.fatal_native_interpreter_dependency = .{
+                                                .caller_name = def.name,
+                                                .feature_name = call_name,
+                                            };
+                                            ctx.popPragmaFrame();
+                                            ctx.popLocalFrame();
+                                            return error.DisallowedNativeInterpreterDependency;
+                                        }
                                         try discoverCalleeWord(ctx, call_name, &discovered, temp_allocator);
                                     },
                                     else => {},
@@ -234,13 +430,18 @@ pub fn freezeModuleGraphOpts(
     ctx.popLocalFrame();
 
     // Phase 3: Build AotWordDesc array
-    var result = try buildAotDescs(entry_instrs, &discovered, &prelude_words, ctx, allocator);
+    var result = try buildAotDescs(entry_instrs, &discovered, discovered.pending_call_targets.items, &prelude_words, ctx, allocator);
     if (result.skipped_words.len > 0) {
         diagnostics.missing_stack_effects = result.skipped_words;
         result.skipped_words = &.{};
         result.deinit(allocator);
         return error.MissingStackEffects;
     }
+
+    // Success: path slices have been duped into result.call_targets. Free
+    // the BFS-time originals; the idempotent free renders the errdefer
+    // above a no-op if any subsequent step fails.
+    freePendingCallTargetPaths(&discovered.pending_call_targets, allocator);
 
     return result;
 }
@@ -344,10 +545,35 @@ fn executeAndCollectEntry(
 const DiscoveredWords = struct {
     names: std.ArrayListUnmanaged([]const u8),
     defs: std.ArrayListUnmanaged(WordDefinition),
-    warning_entries: std.ArrayListUnmanaged(FreezeFeatureUse),
     native_names: std.ArrayListUnmanaged([]const u8),
     native_defs: std.ArrayListUnmanaged(WordDefinition),
     quotation_bodies: std.ArrayListUnmanaged([]const Instruction),
+    /// One entry per reachable `call_word` instruction encountered during
+    /// BFS. Caller is recorded by name here; buildAotDescs remaps to the
+    /// assigned word id when producing FreezeResult.call_targets. The
+    /// callee discriminator and assigned id are filled in at remap time
+    /// from the discovered name tables.
+    pending_call_targets: std.ArrayListUnmanaged(PendingCallTarget) = .{},
+};
+
+/// Where a callee name should be looked up at remap time so that the
+/// final ResolvedCallee can carry an assigned word id. The BFS performs
+/// the dictionary lookup once per call site to decide which table will
+/// hold the id (compound vs native) or whether the callee is unresolved.
+const PendingResolution = union(enum) {
+    compound_name: []const u8,
+    native_name: []const u8,
+    unresolved: UnresolvedReason,
+};
+
+/// A call_word instruction recorded during BFS, awaiting remap to the
+/// caller's assigned word id and (for resolved callees) lookup of the
+/// callee's assigned word id.
+const PendingCallTarget = struct {
+    caller_name: []const u8,
+    instruction_index: u32,
+    quotation_path: []const u32,
+    pending: PendingResolution,
 };
 
 /// BFS over call_word references starting from entry instructions,
@@ -356,9 +582,9 @@ fn discoverReachableWords(
     ctx: *Context,
     entry_instrs: []const Instruction,
     diagnostics: *FreezeDiagnostics,
-    runtime_image: bool,
-    _: Allocator,
-) (Allocator.Error || error{DisallowedDynamicFeature})!DiscoveredWords {
+    artifact_class: ArtifactClass,
+    result_allocator: Allocator,
+) (Allocator.Error || error{ DisallowedDynamicFeature, DisallowedNativeInterpreterDependency })!DiscoveredWords {
     const temp_allocator = ctx.quotationAllocator();
 
     var seen = std.StringHashMapUnmanaged(void){};
@@ -367,25 +593,19 @@ fn discoverReachableWords(
     var worklist = std.ArrayListUnmanaged([]const u8){};
     defer worklist.deinit(temp_allocator);
 
-    var warning_seen = std.StringHashMapUnmanaged(void){};
-    defer {
-        var warning_iter = warning_seen.iterator();
-        while (warning_iter.next()) |entry| {
-            temp_allocator.free(entry.key_ptr.*);
-        }
-        warning_seen.deinit(temp_allocator);
-    }
-
     var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
     defer quotation_seen.deinit(temp_allocator);
+
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(temp_allocator);
 
     var result = DiscoveredWords{
         .names = .{},
         .defs = .{},
-        .warning_entries = .{},
         .native_names = .{},
         .native_defs = .{},
         .quotation_bodies = .{},
+        .pending_call_targets = .{},
     };
 
     // Push deps frames for every loaded module so that lookupWord can find
@@ -409,13 +629,14 @@ fn discoverReachableWords(
     }
 
     // Seed worklist from entry instructions
-    collectCallWords(entry_instrs, "__entry__", &worklist, &seen, &result.warning_entries, &warning_seen, &result.quotation_bodies, &quotation_seen, diagnostics, runtime_image, temp_allocator) catch |err| {
+    collectCallWords(ctx, entry_instrs, "__entry__", &worklist, &seen, &result.quotation_bodies, &quotation_seen, &result.pending_call_targets, &quotation_path, diagnostics, artifact_class, temp_allocator, result_allocator) catch |err| {
+        freePendingCallTargetPaths(&result.pending_call_targets, result_allocator);
         result.names.deinit(temp_allocator);
         result.defs.deinit(temp_allocator);
-        result.warning_entries.deinit(temp_allocator);
         result.native_names.deinit(temp_allocator);
         result.native_defs.deinit(temp_allocator);
         result.quotation_bodies.deinit(temp_allocator);
+        result.pending_call_targets.deinit(temp_allocator);
         return err;
     };
 
@@ -429,24 +650,36 @@ fn discoverReachableWords(
             if (resolveQualifiedModuleWord(ctx, name)) |mod_word| {
                 switch (mod_word.action) {
                     .native, .host_callback => {
-                        // Only add natives with declared stack effects.
-                        // Polymorphic natives (no fixed effect) cannot be
-                        // given correct input/output counts in the resolver.
-                        if (mod_word.stack_effect != null) {
-                            try result.native_names.append(temp_allocator, name);
-                            try result.native_defs.append(temp_allocator, wordDefFromModuleWord(name, mod_word));
-                        }
+                        // Polymorphic natives without a declared stack effect
+                        // are also registered so pre-scan can resolve every
+                        // reachable native; `buildAotDescs` enters them with
+                        // zero input/output counts and the codegen either
+                        // special-cases or bails out per native.
+                        try result.native_names.append(temp_allocator, name);
+                        try result.native_defs.append(temp_allocator, wordDefFromModuleWord(name, mod_word));
                     },
                     .compound => |compound_instrs| {
                         try result.names.append(temp_allocator, name);
-                        try result.defs.append(temp_allocator, wordDefFromModuleWord(name, mod_word));
-                        collectCallWords(compound_instrs, name, &worklist, &seen, &result.warning_entries, &warning_seen, &result.quotation_bodies, &quotation_seen, diagnostics, runtime_image, temp_allocator) catch |err| {
+                        const qualified_def = wordDefFromModuleWord(name, mod_word);
+                        try result.defs.append(temp_allocator, qualified_def);
+                        collectCallWords(ctx, compound_instrs, name, &worklist, &seen, &result.quotation_bodies, &quotation_seen, &result.pending_call_targets, &quotation_path, diagnostics, artifact_class, temp_allocator, result_allocator) catch |err| {
+                            freePendingCallTargetPaths(&result.pending_call_targets, result_allocator);
                             result.names.deinit(temp_allocator);
                             result.defs.deinit(temp_allocator);
-                            result.warning_entries.deinit(temp_allocator);
                             result.native_names.deinit(temp_allocator);
                             result.native_defs.deinit(temp_allocator);
                             result.quotation_bodies.deinit(temp_allocator);
+                            result.pending_call_targets.deinit(temp_allocator);
+                            return err;
+                        };
+                        walkSingleMethodDispatch(ctx, qualified_def, name, &worklist, &seen, &result.quotation_bodies, &quotation_seen, &result.pending_call_targets, diagnostics, artifact_class, temp_allocator, result_allocator) catch |err| {
+                            freePendingCallTargetPaths(&result.pending_call_targets, result_allocator);
+                            result.names.deinit(temp_allocator);
+                            result.defs.deinit(temp_allocator);
+                            result.native_names.deinit(temp_allocator);
+                            result.native_defs.deinit(temp_allocator);
+                            result.quotation_bodies.deinit(temp_allocator);
+                            result.pending_call_targets.deinit(temp_allocator);
                             return err;
                         };
                     },
@@ -473,13 +706,27 @@ fn discoverReachableWords(
         try result.defs.append(temp_allocator, word);
 
         // Discover callees
-        collectCallWords(instrs, name, &worklist, &seen, &result.warning_entries, &warning_seen, &result.quotation_bodies, &quotation_seen, diagnostics, runtime_image, temp_allocator) catch |err| {
+        collectCallWords(ctx, instrs, name, &worklist, &seen, &result.quotation_bodies, &quotation_seen, &result.pending_call_targets, &quotation_path, diagnostics, artifact_class, temp_allocator, result_allocator) catch |err| {
+            freePendingCallTargetPaths(&result.pending_call_targets, result_allocator);
             result.names.deinit(temp_allocator);
             result.defs.deinit(temp_allocator);
-            result.warning_entries.deinit(temp_allocator);
             result.native_names.deinit(temp_allocator);
             result.native_defs.deinit(temp_allocator);
             result.quotation_bodies.deinit(temp_allocator);
+            result.pending_call_targets.deinit(temp_allocator);
+            return err;
+        };
+
+        // Walk single-method dispatch entries for dispatch-only generics.
+        // For non-generics or multi-method tables, this is a noop.
+        walkSingleMethodDispatch(ctx, word, name, &worklist, &seen, &result.quotation_bodies, &quotation_seen, &result.pending_call_targets, diagnostics, artifact_class, temp_allocator, result_allocator) catch |err| {
+            freePendingCallTargetPaths(&result.pending_call_targets, result_allocator);
+            result.names.deinit(temp_allocator);
+            result.defs.deinit(temp_allocator);
+            result.native_names.deinit(temp_allocator);
+            result.native_defs.deinit(temp_allocator);
+            result.quotation_bodies.deinit(temp_allocator);
+            result.pending_call_targets.deinit(temp_allocator);
             return err;
         };
     }
@@ -487,41 +734,122 @@ fn discoverReachableWords(
     return result;
 }
 
+/// Free quotation_path slices owned by entries in `pending_call_targets`.
+/// Idempotent: clears each entry's slice reference after freeing so that
+/// the success-path explicit call and the error-path errdefer can both
+/// run safely without risking double-free.
+fn freePendingCallTargetPaths(pending: *std.ArrayListUnmanaged(PendingCallTarget), allocator: Allocator) void {
+    for (pending.items) |*entry| {
+        if (entry.quotation_path.len > 0) {
+            allocator.free(entry.quotation_path);
+            entry.quotation_path = &.{};
+        }
+    }
+}
+
+/// Resolve a callee name into its `PendingResolution` form without
+/// performing any side-effecting work. Used at every call site to record
+/// the call_targets entry; the result is finalized to a `ResolvedCallee`
+/// after buildAotDescs assigns word ids.
+fn classifyCallee(ctx: *const Context, name: []const u8) PendingResolution {
+    if (ctx.lookupWord(name)) |word| {
+        if (word.parse_time_only) {
+            return .{ .unresolved = .skipped_parse_time_only };
+        }
+        return switch (word.action) {
+            .native, .host_callback => .{ .native_name = name },
+            .compound => .{ .compound_name = name },
+        };
+    }
+    if (resolveQualifiedModuleWord(ctx, name)) |mod_word| {
+        return switch (mod_word.action) {
+            .native, .host_callback => .{ .native_name = name },
+            .compound => .{ .compound_name = name },
+        };
+    }
+    return .{ .unresolved = .not_in_dictionary };
+}
+
 /// Extract call_word names from instructions and add unseen ones to the worklist.
 /// Also collects reachable quotation bodies, dwduped by pointer identity.
+/// Per-call-site records are appended to `pending_call_targets` for later
+/// remap to caller word ids.
 fn collectCallWords(
+    ctx: *const Context,
     instrs: []const Instruction,
     caller_name: []const u8,
     worklist: *std.ArrayListUnmanaged([]const u8),
     seen: *std.StringHashMapUnmanaged(void),
-    warnings: *std.ArrayListUnmanaged(FreezeFeatureUse),
-    warning_seen: *std.StringHashMapUnmanaged(void),
     quotation_bodies: *std.ArrayListUnmanaged([]const Instruction),
     quotation_seen: *std.AutoHashMapUnmanaged(usize, void),
+    pending_call_targets: *std.ArrayListUnmanaged(PendingCallTarget),
+    quotation_path: *std.ArrayListUnmanaged(u32),
     diagnostics: *FreezeDiagnostics,
-    runtime_image: bool,
+    artifact_class: ArtifactClass,
     allocator: Allocator,
-) (Allocator.Error || error{DisallowedDynamicFeature})!void {
-    for (instrs) |instr| {
+    path_allocator: Allocator,
+) (Allocator.Error || error{ DisallowedDynamicFeature, DisallowedNativeInterpreterDependency })!void {
+    for (instrs, 0..) |instr, idx| {
         switch (instr.op) {
             .call_word => |name| {
-                if (isDisallowedDynamicFeature(name, runtime_image)) {
+                if (bannedDynamicFeatureForCall(ctx, name, artifact_class)) |_| {
                     diagnostics.fatal_dynamic_feature = .{
                         .caller_name = caller_name,
                         .feature_name = name,
                     };
+                    // If the same name classifies as unresolved (e.g., a
+                    // parse-time-only word carrying a `dynamic-*` marker),
+                    // attach a hint so the user-facing diagnostic can
+                    // explain why the callee has no runtime presence even
+                    // though the marker fired. See the generator-resolution
+                    // contract on `GeneratedKind` for the forward-looking
+                    // case where a first-use generator would surface here.
+                    switch (classifyCallee(ctx, name)) {
+                        .unresolved => |reason| {
+                            diagnostics.unresolved_callee_hint = .{
+                                .caller_name = caller_name,
+                                .callee_name = name,
+                                .reason = reason,
+                            };
+                        },
+                        else => {},
+                    }
                     return error.DisallowedDynamicFeature;
                 }
-                if (!runtime_image and std.mem.eql(u8, name, ">quotation")) {
-                    try addFeatureWarning(caller_name, name, warnings, warning_seen, allocator);
+                if (artifact_class == .interpreter_free_aot and isInterpreterDependentNative(ctx, name)) {
+                    diagnostics.fatal_native_interpreter_dependency = .{
+                        .caller_name = caller_name,
+                        .feature_name = name,
+                    };
+                    return error.DisallowedNativeInterpreterDependency;
                 }
                 const gop = try seen.getOrPut(allocator, name);
                 if (!gop.found_existing) {
                     try worklist.append(allocator, name);
                 }
+                const path_copy: []const u32 = if (quotation_path.items.len == 0)
+                    &.{}
+                else
+                    try path_allocator.dupe(u32, quotation_path.items);
+                try pending_call_targets.append(allocator, .{
+                    .caller_name = caller_name,
+                    .instruction_index = @intCast(idx),
+                    .quotation_path = path_copy,
+                    .pending = classifyCallee(ctx, name),
+                });
             },
             .push_literal => |val| {
-                // Recurse into nested quotations
+                // Recurse into nested quotations unconditionally. This is
+                // what implicitly covers banned natives inside quotation
+                // literals passed to combinators like `call`, `if`,
+                // `dip`, `each`, and so on: the freeze BFS sees the
+                // literal body before the combinator runs, and the
+                // banned-feature check above fires on the inner
+                // `call_word` site. The recursion is intentionally
+                // conservative -- it walks every literal quotation in
+                // sight, including ones that may be `drop`ped or stored
+                // without being called, so an unreachable banned call
+                // still trips detection.
                 switch (val) {
                     .quotation => |q| {
                         const ptr_key = @intFromPtr(q.instructions.ptr);
@@ -529,13 +857,121 @@ fn collectCallWords(
                         if (!qgop.found_existing) {
                             try quotation_bodies.append(allocator, q.instructions);
                         }
-                        try collectCallWords(q.instructions, caller_name, worklist, seen, warnings, warning_seen, quotation_bodies, quotation_seen, diagnostics, runtime_image, allocator);
+                        try quotation_path.append(allocator, @intCast(idx));
+                        const recurse_err = collectCallWords(ctx, q.instructions, caller_name, worklist, seen, quotation_bodies, quotation_seen, pending_call_targets, quotation_path, diagnostics, artifact_class, allocator, path_allocator);
+                        _ = quotation_path.pop();
+                        try recurse_err;
                     },
                     else => {},
                 }
             },
         }
     }
+}
+
+/// Walk a single-method `method{` dispatch entry as if it were a nested
+/// quotation literal inside the polymorphic word. This is the indirect
+/// call-coverage extension for monomorphic dispatch: a banned native
+/// reachable only through such a method body is flagged with the same
+/// diagnostic as a direct `call_word`.
+///
+/// Scope and limits:
+///
+/// - Only compound dispatch-only generics participate (the
+///   `isDispatchOnlyGeneric` shape: empty compound body plus the
+///   `generic` marker). Native polymorphic primitives like `+` keep
+///   their existing direct-call treatment; this helper does not extend
+///   to them.
+/// - Only single-method tables are walked. Multi-method tables fall
+///   through to construction-site detection of non-constant
+///   `>quotation` arguments; mixing markers across entries would
+///   require either a stricter union check or reachability analysis.
+/// - Only `.quotation` bodies are walked. `.native_fn` and
+///   `.host_callback` entries carry no marker set on the dispatch
+///   entry, and mapping a `NativeFn` pointer back to a `WordDefinition`
+///   would require a dictionary scan that is a deliberate later step.
+///
+/// The empty-body precondition on dispatch-only generics is what makes
+/// the synthetic `quotation_path = [ DISPATCH_PATH_SENTINEL, ... ]`
+/// encoding unambiguous: any path beginning with that sentinel
+/// originated from this helper, since the polymorphic word's own body
+/// holds no quotation literal at any index.
+fn walkSingleMethodDispatch(
+    ctx: *const Context,
+    def: WordDefinition,
+    polymorphic_name: []const u8,
+    worklist: *std.ArrayListUnmanaged([]const u8),
+    seen: *std.StringHashMapUnmanaged(void),
+    quotation_bodies: *std.ArrayListUnmanaged([]const Instruction),
+    quotation_seen: *std.AutoHashMapUnmanaged(usize, void),
+    pending_call_targets: *std.ArrayListUnmanaged(PendingCallTarget),
+    diagnostics: *FreezeDiagnostics,
+    artifact_class: ArtifactClass,
+    allocator: Allocator,
+    path_allocator: Allocator,
+) (Allocator.Error || error{ DisallowedDynamicFeature, DisallowedNativeInterpreterDependency })!void {
+    if (!isDispatchOnlyGeneric(def)) return;
+
+    const pairs = try ctx.dispatchEntriesForId(def.dispatch_id, allocator);
+    defer allocator.free(pairs);
+    if (pairs.len != 1) return;
+
+    const body = pairs[0].entry.body;
+    const q_instrs = switch (body) {
+        .quotation => |q| q,
+        .native_fn, .host_callback => return,
+    };
+
+    // Dedup the method body the same way collectCallWords dedups
+    // nested quotations, so a re-entry through the polymorphic word's
+    // worklist hit does not redo the walk.
+    const ptr_key = @intFromPtr(q_instrs.ptr);
+    const qgop = try quotation_seen.getOrPut(allocator, ptr_key);
+    if (qgop.found_existing) return;
+    try quotation_bodies.append(allocator, q_instrs);
+
+    var synth_path = std.ArrayListUnmanaged(u32){};
+    defer synth_path.deinit(allocator);
+    try synth_path.append(allocator, DISPATCH_PATH_SENTINEL);
+
+    try collectCallWords(
+        ctx,
+        q_instrs,
+        polymorphic_name,
+        worklist,
+        seen,
+        quotation_bodies,
+        quotation_seen,
+        pending_call_targets,
+        &synth_path,
+        diagnostics,
+        artifact_class,
+        allocator,
+        path_allocator,
+    );
+}
+
+/// Returns true if `name` resolves to a native (or host-callback) word
+/// definition that carries the well-known `interpreter-dependent` marker.
+/// Compound words and unresolved names return false: this audit only
+/// concerns native code paths reachable from the compiled AOT graph.
+fn isInterpreterDependentNative(ctx: *const Context, name: []const u8) bool {
+    if (ctx.lookupWord(name)) |word| {
+        switch (word.action) {
+            .native, .host_callback => return hasInterpreterDependentMarker(word),
+            .compound => return false,
+        }
+    }
+    if (resolveQualifiedModuleWord(ctx, name)) |mod_word| {
+        switch (mod_word.action) {
+            .native, .host_callback => {
+                const word = wordDefFromModuleWord(name, mod_word);
+                return hasInterpreterDependentMarker(word);
+            },
+            .compound => return false,
+        }
+    }
+    return false;
 }
 
 /// Resolve a module-qualified name (e.g., "native.struct-field-get") to
@@ -593,10 +1029,8 @@ fn discoverCalleeWord(ctx: *const Context, call_name: []const u8, discovered: *D
     if (resolveQualifiedModuleWord(ctx, call_name)) |mod_word| {
         switch (mod_word.action) {
             .native, .host_callback => {
-                if (mod_word.stack_effect != null or isPolymorphicStructNative(call_name)) {
-                    try discovered.native_names.append(allocator, call_name);
-                    try discovered.native_defs.append(allocator, wordDefFromModuleWord(call_name, mod_word));
-                }
+                try discovered.native_names.append(allocator, call_name);
+                try discovered.native_defs.append(allocator, wordDefFromModuleWord(call_name, mod_word));
             },
             .compound => {},
         }
@@ -607,51 +1041,235 @@ fn discoverCalleeWord(ctx: *const Context, call_name: []const u8, discovered: *D
     // This catches native words called by prelude words that were added
     // via compile_all_prelude but never went through the BFS.
     const word = ctx.lookupWord(call_name) orelse return;
-    if (word.stack_effect == null and !isPolymorphicStructNative(call_name)) return;
     switch (word.action) {
         .native, .host_callback => {
             try discovered.native_names.append(allocator, call_name);
             try discovered.native_defs.append(allocator, word);
         },
         .compound => {
+            // Compound words without a stack effect cannot be assigned
+            // input/output counts; let `buildAotDescs` route them to
+            // the missing-stack-effects error path.
+            if (word.stack_effect == null) return;
             try discovered.names.append(allocator, call_name);
             try discovered.defs.append(allocator, word);
         },
     }
 }
 
-fn isDisallowedDynamicFeature(name: []const u8, runtime_image: bool) bool {
-    if (std.mem.eql(u8, name, "compile!")) return true;
-    if (runtime_image) return false;
-    return std.mem.eql(u8, name, "eval-string") or
-        std.mem.eql(u8, name, "load") or
-        std.mem.eql(u8, name, "reload") or
-        std.mem.eql(u8, name, "load-file");
+/// Return the first `dynamic-*` marker on `def` whose policy bans the
+/// current AOT artifact class, or null. Detection is by marker identity,
+/// so it survives natives being renamed in the registry: the policy
+/// follows the function, not its name. The policy table itself lives in
+/// `primitives/markers.zig` next to the marker constants it governs.
+fn bannedDynamicMarker(def: WordDefinition, class: ArtifactClass) ?*const value_mod.Marker {
+    for (def.markers) |mk| {
+        if (markers_mod.isDynamicMarkerBannedIn(mk, class)) return mk;
+    }
+    return null;
 }
 
-fn addFeatureWarning(
-    caller_name: []const u8,
-    feature_name: []const u8,
-    warnings: *std.ArrayListUnmanaged(FreezeFeatureUse),
-    warning_seen: *std.StringHashMapUnmanaged(void),
-    allocator: Allocator,
-) Allocator.Error!void {
-    const key = try std.fmt.allocPrint(allocator, "{s}\x00{s}", .{ caller_name, feature_name });
-    errdefer allocator.free(key);
-    const gop = try warning_seen.getOrPut(allocator, key);
-    if (gop.found_existing) {
-        allocator.free(key);
-        return;
+/// Resolve `name` against the current dictionary (direct lookup, then
+/// qualified-module lookup) and return any banned `dynamic-*` marker on
+/// the resolved callee. Returns null when the name is unresolved or the
+/// resolved word carries no banned markers. Mirrors the shape of
+/// `isInterpreterDependentNative`.
+fn bannedDynamicFeatureForCall(ctx: *const Context, name: []const u8, class: ArtifactClass) ?*const value_mod.Marker {
+    if (ctx.lookupWord(name)) |def| {
+        return bannedDynamicMarker(def, class);
     }
-    try warnings.append(allocator, .{
-        .caller_name = caller_name,
-        .feature_name = feature_name,
-    });
+    if (resolveQualifiedModuleWord(ctx, name)) |mod_word| {
+        return bannedDynamicMarker(wordDefFromModuleWord(name, mod_word), class);
+    }
+    return null;
+}
+
+/// Walk `freeze_result.call_targets` to find every compound word that
+/// transitively calls any native carrying `target_marker`. Returns one
+/// `ReachChain` per reached compound, sorted by chain length (shortest first)
+/// then by the outermost word name (alphabetically). Each chain includes the
+/// word names from the outermost caller through the direct native caller, plus
+/// the native name itself.
+///
+/// Run freeze with `.interpreter` artifact class so no bans fire; this lets
+/// the function surface dynamic-feature usage in programs that would be
+/// rejected under stricter classes.
+pub fn computeReachabilityForMarker(
+    freeze_result: *const FreezeResult,
+    ctx: *const Context,
+    target_marker: *const value_mod.Marker,
+    allocator: Allocator,
+) Allocator.Error![]ReachChain {
+    // Build word_id → AotWordDesc for name lookup.
+    var id_to_word = std.AutoHashMapUnmanaged(u32, *const AotWordDesc){};
+    defer id_to_word.deinit(allocator);
+    for (freeze_result.words) |*w| {
+        try id_to_word.put(allocator, w.word_id, w);
+    }
+
+    // Find native word IDs that carry the target marker.
+    var target_natives = std.AutoHashMapUnmanaged(u32, []const u8){}; // id → native name
+    defer target_natives.deinit(allocator);
+    for (freeze_result.words) |w| {
+        if (!w.is_native) continue;
+        const has_target = blk: {
+            if (ctx.lookupWord(w.name)) |def| {
+                for (def.markers) |mk| {
+                    if (mk == target_marker) break :blk true;
+                }
+            } else if (resolveQualifiedModuleWord(ctx, w.name)) |mod_word| {
+                for (mod_word.markers) |mk| {
+                    if (mk == target_marker) break :blk true;
+                }
+            }
+            break :blk false;
+        };
+        if (has_target) try target_natives.put(allocator, w.word_id, w.name);
+    }
+
+    if (target_natives.count() == 0) return &.{};
+
+    // Direct callers: compound words that call a target native.
+    // Stores the first native name seen for each caller (representative).
+    var direct_callers = std.AutoHashMapUnmanaged(u32, []const u8){};
+    defer direct_callers.deinit(allocator);
+    for (freeze_result.call_targets) |entry| {
+        switch (entry.resolved) {
+            .native => |nid| {
+                if (target_natives.get(nid)) |native_name| {
+                    if (!direct_callers.contains(entry.caller_word_id)) {
+                        try direct_callers.put(allocator, entry.caller_word_id, native_name);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
+    if (direct_callers.count() == 0) return &.{};
+
+    // Reverse compound call graph: compound_id → list of compound word ids that call it.
+    var reverse_graph = std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(u32)){};
+    defer {
+        var it = reverse_graph.iterator();
+        while (it.next()) |rev_entry| rev_entry.value_ptr.deinit(allocator);
+        reverse_graph.deinit(allocator);
+    }
+    for (freeze_result.call_targets) |entry| {
+        switch (entry.resolved) {
+            .compound => |cid| {
+                const gop = try reverse_graph.getOrPut(allocator, cid);
+                if (!gop.found_existing) gop.value_ptr.* = .{};
+                try gop.value_ptr.append(allocator, entry.caller_word_id);
+            },
+            else => {},
+        }
+    }
+
+    // BFS from direct callers through the reverse graph. Track parent pointers
+    // so chains can be reconstructed. parent_map[id] = (parent_id, native_name).
+    // A direct caller has parent = null; native_name is the native it calls.
+    const ParentEntry = struct {
+        parent: ?u32,
+        native_name: ?[]const u8,
+    };
+    var parent_map = std.AutoHashMapUnmanaged(u32, ParentEntry){};
+    defer parent_map.deinit(allocator);
+
+    var bfs_queue = std.ArrayListUnmanaged(u32){};
+    defer bfs_queue.deinit(allocator);
+
+    var dc_it = direct_callers.iterator();
+    while (dc_it.next()) |dc_entry| {
+        const word_id = dc_entry.key_ptr.*;
+        try parent_map.put(allocator, word_id, .{ .parent = null, .native_name = dc_entry.value_ptr.* });
+        try bfs_queue.append(allocator, word_id);
+    }
+
+    var qi: usize = 0;
+    while (qi < bfs_queue.items.len) : (qi += 1) {
+        const current_id = bfs_queue.items[qi];
+        if (reverse_graph.get(current_id)) |callers| {
+            for (callers.items) |caller_id| {
+                if (parent_map.contains(caller_id)) continue;
+                try parent_map.put(allocator, caller_id, .{ .parent = current_id, .native_name = null });
+                try bfs_queue.append(allocator, caller_id);
+            }
+        }
+    }
+
+    // Build ReachChain for every word in parent_map.
+    var chains = std.ArrayListUnmanaged(ReachChain){};
+    errdefer {
+        for (chains.items) |c| c.deinit(allocator);
+        chains.deinit(allocator);
+    }
+
+    var pm_it = parent_map.iterator();
+    while (pm_it.next()) |pm_entry| {
+        const word_id = pm_entry.key_ptr.*;
+
+        // Walk parent chain: word_id → parent → ... → direct_caller (no parent).
+        var chain_ids = std.ArrayListUnmanaged(u32){};
+        defer chain_ids.deinit(allocator);
+
+        var cur = word_id;
+        while (true) {
+            try chain_ids.append(allocator, cur);
+            const pe = parent_map.get(cur).?;
+            const p = pe.parent orelse break;
+            cur = p;
+        }
+        // chain_ids: [word_id, ..., direct_caller_id], already in call order
+        // (outer caller first, direct caller last).
+
+        // native_name is on the direct caller (last element).
+        const direct_caller_id = chain_ids.items[chain_ids.items.len - 1];
+        const native_name = parent_map.get(direct_caller_id).?.native_name orelse continue;
+
+        // Convert word IDs to names.
+        var compound_chain = try allocator.alloc([]const u8, chain_ids.items.len);
+        errdefer allocator.free(compound_chain);
+        var all_found = true;
+        for (chain_ids.items, 0..) |cid, i| {
+            const desc = id_to_word.get(cid) orelse {
+                all_found = false;
+                break;
+            };
+            compound_chain[i] = desc.name;
+        }
+        if (!all_found) {
+            allocator.free(compound_chain);
+            continue;
+        }
+        try chains.append(allocator, .{
+            .compound_chain = compound_chain,
+            .native_name = native_name,
+        });
+    }
+
+    // Sort by chain length ascending, then by outermost name alphabetically.
+    std.mem.sort(ReachChain, chains.items, {}, struct {
+        fn lessThan(_: void, a: ReachChain, b: ReachChain) bool {
+            if (a.compound_chain.len != b.compound_chain.len)
+                return a.compound_chain.len < b.compound_chain.len;
+            return std.mem.lessThan(u8, a.compound_chain[0], b.compound_chain[0]);
+        }
+    }.lessThan);
+
+    return chains.toOwnedSlice(allocator);
 }
 
 fn hasNeverReturnsMarker(def: WordDefinition) bool {
     for (def.markers) |mk| {
         if (markers_mod.isNeverReturnsMarker(mk)) return true;
+    }
+    return false;
+}
+
+fn hasInterpreterDependentMarker(def: WordDefinition) bool {
+    for (def.markers) |mk| {
+        if (markers_mod.isInterpreterDependentMarker(mk)) return true;
     }
     return false;
 }
@@ -668,17 +1286,12 @@ fn hasGenericMarker(def: WordDefinition) bool {
 /// entries keyed by runtime type. They cannot be compiled directly because
 /// the empty body cannot satisfy a non-trivial declared stack effect, and
 /// even when input_count == output_count the compiled body would silently
-/// no-op rather than dispatching. They must always fall through to
-/// jitInterpretedCall, which then routes through tryDispatchGenericWithPic.
+/// no-op rather than dispatching. They must always fall through to the
+/// dispatch callback -- `jitInterpretedCall` for the compound-uncompiled
+/// case and `jitNativeWordCall` for native generics -- which then routes
+/// through `tryDispatchGenericWithPic`.
 fn isDispatchOnlyGeneric(def: WordDefinition) bool {
     return def.action == .compound and def.action.compound.len == 0 and hasGenericMarker(def);
-}
-
-/// Polymorphic struct native words that have no fixed stack_effect but must
-/// be included in the AOT word list for resolver access.
-fn isPolymorphicStructNative(name: []const u8) bool {
-    return std.mem.eql(u8, name, "native.make-struct-instance") or
-        std.mem.eql(u8, name, "native.struct-instance-destructure");
 }
 
 /// Assign word IDs and build the AotWordDesc array. When `ctx` is
@@ -687,6 +1300,7 @@ fn isPolymorphicStructNative(name: []const u8) bool {
 fn buildAotDescs(
     entry_instrs: []const Instruction,
     discovered: *const DiscoveredWords,
+    pending_call_targets: []const PendingCallTarget,
     prelude_words: *const std.StringHashMapUnmanaged(void),
     ctx: ?*Context,
     allocator: Allocator,
@@ -760,30 +1374,27 @@ fn buildAotDescs(
         });
     }
 
-    // Assign IDs to discovered native words. These get is_prelude = true
-    // so the strict codegen check allows interpreter fallback.
+    // Assign IDs to discovered native words. Polymorphic natives (no
+    // declared stack effect) are registered with zero input/output counts
+    // so pre-scan accepts every reachable native referenced by frozen
+    // compound bodies. The codegen either special-cases the native (e.g.,
+    // `native.make-struct-instance` via `emitStructNativeCall`) or routes
+    // it through `jitNativeWordCall` by word_id; runtime-virtual-pointer
+    // natives still bail out in AOT mode via `isRuntimeVirtualPtrNative`.
     for (discovered.native_names.items, discovered.native_defs.items) |name, def| {
         const effect = def.stack_effect orelse {
-            // Polymorphic native words (no fixed stack_effect) are still
-            // included so the AOT resolver can find them by word ID. The
-            // emit path derives the correct input/output counts from
-            // compile-time context (e.g., struct field count).
-            if (isPolymorphicStructNative(name)) {
-                const id = next_id;
-                next_id += 1;
-                try words.append(allocator, .{
-                    .name = name,
-                    .instructions = &.{},
-                    .input_count = 0,
-                    .output_count = 0,
-                    .word_id = id,
-                    .is_prelude = true,
-                    .is_native = true,
-                    .never_returns = hasNeverReturnsMarker(def),
-                });
-                continue;
-            }
-            try skipped.append(allocator, name);
+            const id = next_id;
+            next_id += 1;
+            try words.append(allocator, .{
+                .name = name,
+                .instructions = &.{},
+                .input_count = 0,
+                .output_count = 0,
+                .word_id = id,
+                .is_prelude = true,
+                .is_native = true,
+                .never_returns = hasNeverReturnsMarker(def),
+            });
             continue;
         };
         const id = next_id;
@@ -817,6 +1428,54 @@ fn buildAotDescs(
         try word_map.put(allocator, w.name, w);
     }
 
+    // Remap pending call targets: substitute caller word ids and resolve
+    // callee word ids via word_map. Path slices are duped into the result
+    // allocator so the FreezeResult owns them; the BFS-time originals are
+    // freed by the caller after this function returns.
+    var call_targets_list: std.ArrayListUnmanaged(CallTargetEntry) = .{};
+    errdefer {
+        for (call_targets_list.items) |entry| {
+            if (entry.quotation_path.len > 0) allocator.free(entry.quotation_path);
+        }
+        call_targets_list.deinit(allocator);
+    }
+    for (pending_call_targets) |p| {
+        const caller_entry = word_map.get(p.caller_name) orelse continue;
+        const resolved: ResolvedCallee = blk: switch (p.pending) {
+            .unresolved => |r| break :blk .{ .unresolved = r },
+            .native_name, .compound_name => {
+                const callee_name = switch (p.pending) {
+                    .native_name, .compound_name => |n| n,
+                    .unresolved => unreachable,
+                };
+                if (word_map.get(callee_name)) |w| {
+                    break :blk if (w.is_native)
+                        ResolvedCallee{ .native = w.word_id }
+                    else
+                        ResolvedCallee{ .compound = w.word_id };
+                }
+                break :blk .{ .unresolved = .skipped_no_stack_effect };
+            },
+        };
+        const path_dup: []const u32 = if (p.quotation_path.len == 0)
+            &.{}
+        else
+            try allocator.dupe(u32, p.quotation_path);
+        try call_targets_list.append(allocator, .{
+            .caller_word_id = caller_entry.word_id,
+            .instruction_index = p.instruction_index,
+            .quotation_path = path_dup,
+            .resolved = resolved,
+        });
+    }
+    const call_targets_slice = try call_targets_list.toOwnedSlice(allocator);
+    errdefer {
+        for (call_targets_slice) |entry| {
+            if (entry.quotation_path.len > 0) allocator.free(entry.quotation_path);
+        }
+        allocator.free(call_targets_slice);
+    }
+
     const FreezeResolverData = struct {
         map: *const std.StringHashMapUnmanaged(AotWordDesc),
 
@@ -828,6 +1487,8 @@ fn buildAotDescs(
                 .input_count = entry.input_count,
                 .output_count = entry.output_count,
                 .never_returns = entry.never_returns,
+                .is_native = entry.is_native,
+                .native_fn_ptr = entry.native_fn_ptr,
             };
             if (entry.stack_effect) |*eff| {
                 if (stack_effect_mod.hasAnyRowVariable(eff.*)) {
@@ -868,8 +1529,8 @@ fn buildAotDescs(
         .max_word_id = max_word_id,
         .max_quotation_id = max_quotation_id,
         .skipped_words = try skipped.toOwnedSlice(allocator),
-        .warnings = try allocator.dupe(FreezeFeatureUse, discovered.warning_entries.items),
         .entry_instrs = try allocator.dupe(Instruction, entry_instrs),
+        .call_targets = call_targets_slice,
     };
 }
 
@@ -879,6 +1540,8 @@ const testing = std.testing;
 
 test "collectCallWords extracts call_word names from instructions" {
     const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
     const instrs = &[_]Instruction{
         .{ .op = .{ .push_literal = .{ .fixnum = 5 } }, .line = 1 },
         .{ .op = .{ .call_word = "double" }, .line = 1 },
@@ -889,26 +1552,22 @@ test "collectCallWords extracts call_word names from instructions" {
     defer seen.deinit(allocator);
     var worklist = std.ArrayListUnmanaged([]const u8){};
     defer worklist.deinit(allocator);
-    var warnings = std.ArrayListUnmanaged(FreezeFeatureUse){};
-    defer warnings.deinit(allocator);
-    var warning_seen = std.StringHashMapUnmanaged(void){};
-    defer {
-        var iter = warning_seen.iterator();
-        while (iter.next()) |entry| allocator.free(entry.key_ptr.*);
-        warning_seen.deinit(allocator);
-    }
     var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
     defer quotation_bodies.deinit(allocator);
     var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
     defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
     var diagnostics: FreezeDiagnostics = .{};
 
-    try collectCallWords(instrs, "__entry__", &worklist, &seen, &warnings, &warning_seen, &quotation_bodies, &quotation_seen, &diagnostics, false, allocator);
+    try collectCallWords(&ctx, instrs, "__entry__", &worklist, &seen, &quotation_bodies, &quotation_seen, &pending_call_targets, &quotation_path, &diagnostics, .interpreter_free_aot, allocator, allocator);
 
     try testing.expectEqual(@as(usize, 2), worklist.items.len);
     try testing.expect(seen.contains("double"));
     try testing.expect(seen.contains("drop"));
-    try testing.expectEqual(@as(usize, 0), warnings.items.len);
     try testing.expect(diagnostics.fatal_dynamic_feature == null);
 }
 
@@ -924,7 +1583,6 @@ test "buildAotDescs assigns sequential IDs and skips effectless words" {
     var discovered = DiscoveredWords{
         .names = .{},
         .defs = .{},
-        .warning_entries = .{},
         .native_names = .{},
         .native_defs = .{},
         .quotation_bodies = .{},
@@ -948,7 +1606,7 @@ test "buildAotDescs assigns sequential IDs and skips effectless words" {
     });
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, &discovered, &.{}, &prelude_words, null, allocator);
     defer result.deinit(allocator);
 
     // Entry word (id 0) + foo (id 1) = 2 words; bar skipped
@@ -957,7 +1615,6 @@ test "buildAotDescs assigns sequential IDs and skips effectless words" {
     try testing.expectEqual(@as(u32, 1), result.max_word_id);
     try testing.expectEqual(@as(usize, 0), result.quotations.len);
     try testing.expectEqual(@as(usize, 1), result.skipped_words.len);
-    try testing.expectEqual(@as(usize, 0), result.warnings.len);
     try testing.expect(std.mem.eql(u8, result.skipped_words[0], "bar"));
 }
 
@@ -993,7 +1650,6 @@ test "freezeModuleGraphOpts cleanup releases pic snapshots when stack effects ar
     var discovered = DiscoveredWords{
         .names = .{},
         .defs = .{},
-        .warning_entries = .{},
         .native_names = .{},
         .native_defs = .{},
         .quotation_bodies = .{},
@@ -1018,7 +1674,7 @@ test "freezeModuleGraphOpts cleanup releases pic snapshots when stack effects ar
     });
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &prelude_words, &ctx, allocator);
+    var result = try buildAotDescs(entry_instrs, &discovered, &.{}, &prelude_words, &ctx, allocator);
 
     // Sanity: foo got a pic snapshot, bar was skipped.
     try testing.expect(result.words[1].pic_snapshot != null);
@@ -1048,7 +1704,6 @@ test "buildAotDescs includes native words with is_prelude and empty instructions
     var discovered = DiscoveredWords{
         .names = .{},
         .defs = .{},
-        .warning_entries = .{},
         .native_names = .{},
         .native_defs = .{},
         .quotation_bodies = .{},
@@ -1075,7 +1730,7 @@ test "buildAotDescs includes native words with is_prelude and empty instructions
     });
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, &discovered, &.{}, &prelude_words, null, allocator);
     defer result.deinit(allocator);
 
     // Entry (id 0) + foo (id 1) + type-of (id 2) = 3 words
@@ -1092,42 +1747,14 @@ test "buildAotDescs includes native words with is_prelude and empty instructions
     try testing.expectEqual(@as(u8, 1), native_word.output_count);
 }
 
-test "collectCallWords records >quotation warning once per caller" {
-    const allocator = testing.allocator;
-    const instrs = &[_]Instruction{
-        .{ .op = .{ .call_word = ">quotation" }, .line = 1 },
-        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = &[_]Instruction{
-            .{ .op = .{ .call_word = ">quotation" }, .line = 2 },
-        } } } }, .line = 1 },
-    };
-
-    var seen = std.StringHashMapUnmanaged(void){};
-    defer seen.deinit(allocator);
-    var worklist = std.ArrayListUnmanaged([]const u8){};
-    defer worklist.deinit(allocator);
-    var warnings = std.ArrayListUnmanaged(FreezeFeatureUse){};
-    defer warnings.deinit(allocator);
-    var warning_seen = std.StringHashMapUnmanaged(void){};
-    defer {
-        var iter = warning_seen.iterator();
-        while (iter.next()) |entry| allocator.free(entry.key_ptr.*);
-        warning_seen.deinit(allocator);
-    }
-    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
-    defer quotation_bodies.deinit(allocator);
-    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
-    defer quotation_seen.deinit(allocator);
-    var diagnostics: FreezeDiagnostics = .{};
-
-    try collectCallWords(instrs, "foo", &worklist, &seen, &warnings, &warning_seen, &quotation_bodies, &quotation_seen, &diagnostics, false, allocator);
-
-    try testing.expectEqual(@as(usize, 1), warnings.items.len);
-    try testing.expectEqualStrings("foo", warnings.items[0].caller_name);
-    try testing.expectEqualStrings(">quotation", warnings.items[0].feature_name);
+test "collectCallWords rejects '>quotation' in interpreter-free mode" {
+    try expectInterpreterFreeRejection(">quotation", "make-word", &markers_mod.dynamic_quotation_construction_marker);
 }
 
 test "collectCallWords rejects disallowed dynamic features with caller" {
     const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
     const instrs = &[_]Instruction{
         .{ .op = .{ .call_word = "eval-string" }, .line = 1 },
     };
@@ -1136,31 +1763,30 @@ test "collectCallWords rejects disallowed dynamic features with caller" {
     defer seen.deinit(allocator);
     var worklist = std.ArrayListUnmanaged([]const u8){};
     defer worklist.deinit(allocator);
-    var warnings = std.ArrayListUnmanaged(FreezeFeatureUse){};
-    defer warnings.deinit(allocator);
-    var warning_seen = std.StringHashMapUnmanaged(void){};
-    defer {
-        var iter = warning_seen.iterator();
-        while (iter.next()) |entry| allocator.free(entry.key_ptr.*);
-        warning_seen.deinit(allocator);
-    }
     var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
     defer quotation_bodies.deinit(allocator);
     var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
     defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
     var diagnostics: FreezeDiagnostics = .{};
 
     try testing.expectError(error.DisallowedDynamicFeature, collectCallWords(
+        &ctx,
         instrs,
         "__entry__",
         &worklist,
         &seen,
-        &warnings,
-        &warning_seen,
         &quotation_bodies,
         &quotation_seen,
+        &pending_call_targets,
+        &quotation_path,
         &diagnostics,
-        false,
+        .interpreter_free_aot,
+        allocator,
         allocator,
     ));
     try testing.expect(diagnostics.fatal_dynamic_feature != null);
@@ -1168,8 +1794,10 @@ test "collectCallWords rejects disallowed dynamic features with caller" {
     try testing.expectEqualStrings("eval-string", diagnostics.fatal_dynamic_feature.?.feature_name);
 }
 
-test "collectCallWords in runtime-image mode permits eval-string and load and skips >quotation warning" {
+test "collectCallWords in runtime-image mode permits eval-string, load, and >quotation" {
     const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
     const instrs = &[_]Instruction{
         .{ .op = .{ .call_word = "eval-string" }, .line = 1 },
         .{ .op = .{ .call_word = "load" }, .line = 1 },
@@ -1182,29 +1810,27 @@ test "collectCallWords in runtime-image mode permits eval-string and load and sk
     defer seen.deinit(allocator);
     var worklist = std.ArrayListUnmanaged([]const u8){};
     defer worklist.deinit(allocator);
-    var warnings = std.ArrayListUnmanaged(FreezeFeatureUse){};
-    defer warnings.deinit(allocator);
-    var warning_seen = std.StringHashMapUnmanaged(void){};
-    defer {
-        var iter = warning_seen.iterator();
-        while (iter.next()) |entry| allocator.free(entry.key_ptr.*);
-        warning_seen.deinit(allocator);
-    }
     var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
     defer quotation_bodies.deinit(allocator);
     var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
     defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
     var diagnostics: FreezeDiagnostics = .{};
 
-    try collectCallWords(instrs, "__entry__", &worklist, &seen, &warnings, &warning_seen, &quotation_bodies, &quotation_seen, &diagnostics, true, allocator);
+    try collectCallWords(&ctx, instrs, "__entry__", &worklist, &seen, &quotation_bodies, &quotation_seen, &pending_call_targets, &quotation_path, &diagnostics, .runtime_image_aot, allocator, allocator);
 
     try testing.expectEqual(@as(usize, 5), worklist.items.len);
-    try testing.expectEqual(@as(usize, 0), warnings.items.len);
     try testing.expect(diagnostics.fatal_dynamic_feature == null);
 }
 
 test "collectCallWords in runtime-image mode still rejects compile!" {
     const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
     const instrs = &[_]Instruction{
         .{ .op = .{ .call_word = "compile!" }, .line = 1 },
     };
@@ -1213,31 +1839,30 @@ test "collectCallWords in runtime-image mode still rejects compile!" {
     defer seen.deinit(allocator);
     var worklist = std.ArrayListUnmanaged([]const u8){};
     defer worklist.deinit(allocator);
-    var warnings = std.ArrayListUnmanaged(FreezeFeatureUse){};
-    defer warnings.deinit(allocator);
-    var warning_seen = std.StringHashMapUnmanaged(void){};
-    defer {
-        var iter = warning_seen.iterator();
-        while (iter.next()) |entry| allocator.free(entry.key_ptr.*);
-        warning_seen.deinit(allocator);
-    }
     var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
     defer quotation_bodies.deinit(allocator);
     var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
     defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
     var diagnostics: FreezeDiagnostics = .{};
 
     try testing.expectError(error.DisallowedDynamicFeature, collectCallWords(
+        &ctx,
         instrs,
         "do-compile",
         &worklist,
         &seen,
-        &warnings,
-        &warning_seen,
         &quotation_bodies,
         &quotation_seen,
+        &pending_call_targets,
+        &quotation_path,
         &diagnostics,
-        true,
+        .runtime_image_aot,
+        allocator,
         allocator,
     ));
     try testing.expect(diagnostics.fatal_dynamic_feature != null);
@@ -1245,8 +1870,154 @@ test "collectCallWords in runtime-image mode still rejects compile!" {
     try testing.expectEqualStrings("compile!", diagnostics.fatal_dynamic_feature.?.feature_name);
 }
 
+test "collectCallWords rejects 'load' in interpreter-free mode" {
+    try expectInterpreterFreeRejection("load", "needs-load", &markers_mod.dynamic_load_marker);
+}
+
+test "collectCallWords rejects 'reload' in interpreter-free mode" {
+    try expectInterpreterFreeRejection("reload", "needs-reload", &markers_mod.dynamic_load_marker);
+}
+
+test "collectCallWords rejects 'load-file' in interpreter-free mode" {
+    try expectInterpreterFreeRejection("load-file", "needs-load-file", &markers_mod.dynamic_load_marker);
+}
+
+test "collectCallWords rejects 'compile!' in interpreter-free mode" {
+    try expectInterpreterFreeRejection("compile!", "needs-compile-bang", &markers_mod.dynamic_compile_marker);
+}
+
+test "collectCallWords permits 'compile!' in interpreter class" {
+    try expectInterpreterClassPermits("compile!", &markers_mod.dynamic_compile_marker);
+}
+
+test "collectCallWords permits '>quotation' in interpreter class" {
+    try expectInterpreterClassPermits(">quotation", &markers_mod.dynamic_quotation_construction_marker);
+}
+
+test "collectCallWords permits 'eval-string' in interpreter class" {
+    try expectInterpreterClassPermits("eval-string", &markers_mod.dynamic_eval_marker);
+}
+
+test "collectCallWords permits 'load' in interpreter class" {
+    try expectInterpreterClassPermits("load", &markers_mod.dynamic_load_marker);
+}
+
+fn expectInterpreterFreeRejection(feature: []const u8, caller: []const u8, marker: *const value_mod.Marker) !void {
+    const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
+
+    // Pin the feature name to a native carrying the banned marker. This
+    // keeps the test independent of whether the corresponding word is
+    // available in a prelude-less Context: `load` and `reload` are prelude
+    // compounds, while `load-file` and `compile!` are natives populated by
+    // Context.init. The overwrite is harmless in both cases since the
+    // marker check is identity-based.
+    const marker_slice = try allocator.dupe(*value_mod.Marker, &.{@constCast(marker)});
+    defer allocator.free(marker_slice);
+    try ctx.dictionary.put(feature, .{
+        .name = feature,
+        .action = .{ .native = auditTestNoopNative },
+        .markers = marker_slice,
+    });
+    const instrs = &[_]Instruction{
+        .{ .op = .{ .call_word = feature }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try testing.expectError(error.DisallowedDynamicFeature, collectCallWords(
+        &ctx,
+        instrs,
+        caller,
+        &worklist,
+        &seen,
+        &quotation_bodies,
+        &quotation_seen,
+        &pending_call_targets,
+        &quotation_path,
+        &diagnostics,
+        .interpreter_free_aot,
+        allocator,
+        allocator,
+    ));
+    try testing.expect(diagnostics.fatal_dynamic_feature != null);
+    try testing.expectEqualStrings(caller, diagnostics.fatal_dynamic_feature.?.caller_name);
+    try testing.expectEqualStrings(feature, diagnostics.fatal_dynamic_feature.?.feature_name);
+}
+
+/// Mirror of `expectInterpreterFreeRejection` for the `interpreter`
+/// class: the marker policy allows every dynamic-* capability, so the
+/// same call that triggers a diagnostic in interpreter-free mode must
+/// complete without flagging the feature.
+fn expectInterpreterClassPermits(feature: []const u8, marker: *const value_mod.Marker) !void {
+    const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
+
+    const marker_slice = try allocator.dupe(*value_mod.Marker, &.{@constCast(marker)});
+    defer allocator.free(marker_slice);
+    try ctx.dictionary.put(feature, .{
+        .name = feature,
+        .action = .{ .native = auditTestNoopNative },
+        .markers = marker_slice,
+    });
+    const instrs = &[_]Instruction{
+        .{ .op = .{ .call_word = feature }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try collectCallWords(
+        &ctx,
+        instrs,
+        "caller",
+        &worklist,
+        &seen,
+        &quotation_bodies,
+        &quotation_seen,
+        &pending_call_targets,
+        &quotation_path,
+        &diagnostics,
+        .interpreter,
+        allocator,
+        allocator,
+    );
+    try testing.expect(diagnostics.fatal_dynamic_feature == null);
+    try testing.expect(diagnostics.fatal_native_interpreter_dependency == null);
+    try testing.expectEqual(@as(usize, 1), worklist.items.len);
+}
+
 test "collectCallWords discovers quotation bodies" {
     const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
     const inner_body = &[_]Instruction{
         .{ .op = .{ .call_word = "dup" }, .line = 2 },
     };
@@ -1259,21 +2030,18 @@ test "collectCallWords discovers quotation bodies" {
     defer seen.deinit(allocator);
     var worklist = std.ArrayListUnmanaged([]const u8){};
     defer worklist.deinit(allocator);
-    var warnings = std.ArrayListUnmanaged(FreezeFeatureUse){};
-    defer warnings.deinit(allocator);
-    var warning_seen = std.StringHashMapUnmanaged(void){};
-    defer {
-        var iter = warning_seen.iterator();
-        while (iter.next()) |entry| allocator.free(entry.key_ptr.*);
-        warning_seen.deinit(allocator);
-    }
     var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
     defer quotation_bodies.deinit(allocator);
     var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
     defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
     var diagnostics: FreezeDiagnostics = .{};
 
-    try collectCallWords(instrs, "__entry__", &worklist, &seen, &warnings, &warning_seen, &quotation_bodies, &quotation_seen, &diagnostics, false, allocator);
+    try collectCallWords(&ctx, instrs, "__entry__", &worklist, &seen, &quotation_bodies, &quotation_seen, &pending_call_targets, &quotation_path, &diagnostics, .interpreter_free_aot, allocator, allocator);
 
     try testing.expectEqual(@as(usize, 1), quotation_bodies.items.len);
     try testing.expectEqual(inner_body.ptr, quotation_bodies.items[0].ptr);
@@ -1281,6 +2049,8 @@ test "collectCallWords discovers quotation bodies" {
 
 test "collectCallWords discovers nested quotations" {
     const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
     const innermost = &[_]Instruction{
         .{ .op = .{ .call_word = "drop" }, .line = 3 },
     };
@@ -1297,21 +2067,18 @@ test "collectCallWords discovers nested quotations" {
     defer seen.deinit(allocator);
     var worklist = std.ArrayListUnmanaged([]const u8){};
     defer worklist.deinit(allocator);
-    var warnings = std.ArrayListUnmanaged(FreezeFeatureUse){};
-    defer warnings.deinit(allocator);
-    var warning_seen = std.StringHashMapUnmanaged(void){};
-    defer {
-        var iter = warning_seen.iterator();
-        while (iter.next()) |entry| allocator.free(entry.key_ptr.*);
-        warning_seen.deinit(allocator);
-    }
     var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
     defer quotation_bodies.deinit(allocator);
     var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
     defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
     var diagnostics: FreezeDiagnostics = .{};
 
-    try collectCallWords(instrs, "__entry__", &worklist, &seen, &warnings, &warning_seen, &quotation_bodies, &quotation_seen, &diagnostics, false, allocator);
+    try collectCallWords(&ctx, instrs, "__entry__", &worklist, &seen, &quotation_bodies, &quotation_seen, &pending_call_targets, &quotation_path, &diagnostics, .interpreter_free_aot, allocator, allocator);
 
     // Both middle and innermost quotations discovered
     try testing.expectEqual(@as(usize, 2), quotation_bodies.items.len);
@@ -1321,6 +2088,8 @@ test "collectCallWords discovers nested quotations" {
 
 test "collectCallWords deduplicates quotations by pointer" {
     const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
     const shared_body = &[_]Instruction{
         .{ .op = .{ .call_word = "dup" }, .line = 2 },
     };
@@ -1334,21 +2103,18 @@ test "collectCallWords deduplicates quotations by pointer" {
     defer seen.deinit(allocator);
     var worklist = std.ArrayListUnmanaged([]const u8){};
     defer worklist.deinit(allocator);
-    var warnings = std.ArrayListUnmanaged(FreezeFeatureUse){};
-    defer warnings.deinit(allocator);
-    var warning_seen = std.StringHashMapUnmanaged(void){};
-    defer {
-        var iter = warning_seen.iterator();
-        while (iter.next()) |entry| allocator.free(entry.key_ptr.*);
-        warning_seen.deinit(allocator);
-    }
     var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
     defer quotation_bodies.deinit(allocator);
     var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
     defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
     var diagnostics: FreezeDiagnostics = .{};
 
-    try collectCallWords(instrs, "__entry__", &worklist, &seen, &warnings, &warning_seen, &quotation_bodies, &quotation_seen, &diagnostics, false, allocator);
+    try collectCallWords(&ctx, instrs, "__entry__", &worklist, &seen, &quotation_bodies, &quotation_seen, &pending_call_targets, &quotation_path, &diagnostics, .interpreter_free_aot, allocator, allocator);
 
     // Only recorded once despite appearing twice
     try testing.expectEqual(@as(usize, 1), quotation_bodies.items.len);
@@ -1372,7 +2138,6 @@ test "buildAotDescs assigns sequential quotation IDs" {
     var discovered = DiscoveredWords{
         .names = .{},
         .defs = .{},
-        .warning_entries = .{},
         .native_names = .{},
         .native_defs = .{},
         .quotation_bodies = .{},
@@ -1392,7 +2157,7 @@ test "buildAotDescs assigns sequential quotation IDs" {
     try discovered.quotation_bodies.append(allocator, q_body_2);
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, &discovered, &.{}, &prelude_words, null, allocator);
     defer result.deinit(allocator);
 
     try testing.expectEqual(@as(usize, 2), result.quotations.len);
@@ -1441,7 +2206,6 @@ test "buildAotDescs infers effect for quotation calling discovered word" {
     var discovered = DiscoveredWords{
         .names = .{},
         .defs = .{},
-        .warning_entries = .{},
         .native_names = .{},
         .native_defs = .{},
         .quotation_bodies = .{},
@@ -1460,7 +2224,7 @@ test "buildAotDescs infers effect for quotation calling discovered word" {
     try discovered.quotation_bodies.append(allocator, q_body);
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, &discovered, &.{}, &prelude_words, null, allocator);
     defer result.deinit(allocator);
 
     // Quotation pushes 1, then calls double (1 in, 1 out) => net (0, 1)
@@ -1484,7 +2248,6 @@ test "buildAotDescs returns null effect for unresolvable quotation" {
     var discovered = DiscoveredWords{
         .names = .{},
         .defs = .{},
-        .warning_entries = .{},
         .native_names = .{},
         .native_defs = .{},
         .quotation_bodies = .{},
@@ -1494,7 +2257,7 @@ test "buildAotDescs returns null effect for unresolvable quotation" {
     try discovered.quotation_bodies.append(allocator, q_body);
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, &discovered, &.{}, &prelude_words, null, allocator);
     defer result.deinit(allocator);
 
     try testing.expectEqual(@as(usize, 1), result.quotations.len);
@@ -1517,7 +2280,6 @@ test "buildAotDescs infers effect for push-only quotation" {
     var discovered = DiscoveredWords{
         .names = .{},
         .defs = .{},
-        .warning_entries = .{},
         .native_names = .{},
         .native_defs = .{},
         .quotation_bodies = .{},
@@ -1527,10 +2289,1063 @@ test "buildAotDescs infers effect for push-only quotation" {
     try discovered.quotation_bodies.append(allocator, q_body);
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, &discovered, &.{}, &prelude_words, null, allocator);
     defer result.deinit(allocator);
 
     const eff = result.quotations[0].inferred_effect.?;
     try testing.expectEqual(@as(u8, 0), eff.input_count);
     try testing.expectEqual(@as(u8, 2), eff.output_count);
+}
+
+// ── Audit-bar tests for the interpreter-dependent marker ──────────────
+
+/// No-op native used to register synthetic marked words in audit-bar tests.
+fn auditTestNoopNative(_: *Context) anyerror!void {}
+
+test "collectCallWords rejects marked native in interpreter-free mode" {
+    const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
+
+    // Register a synthetic native carrying the interpreter-dependent
+    // marker. The name is intentionally not in `isDisallowedDynamicFeature`
+    // so the marker check is what fires.
+    try ctx.dictionary.put("audit-dep", .{
+        .name = "audit-dep",
+        .action = .{ .native = auditTestNoopNative },
+        .markers = &.{@constCast(&markers_mod.interpreter_dependent_marker)},
+    });
+
+    const instrs = &[_]Instruction{
+        .{ .op = .{ .call_word = "audit-dep" }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try testing.expectError(error.DisallowedNativeInterpreterDependency, collectCallWords(
+        &ctx,
+        instrs,
+        "caller",
+        &worklist,
+        &seen,
+        &quotation_bodies,
+        &quotation_seen,
+        &pending_call_targets,
+        &quotation_path,
+        &diagnostics,
+        .interpreter_free_aot,
+        allocator,
+        allocator,
+    ));
+    try testing.expect(diagnostics.fatal_native_interpreter_dependency != null);
+    try testing.expectEqualStrings("caller", diagnostics.fatal_native_interpreter_dependency.?.caller_name);
+    try testing.expectEqualStrings("audit-dep", diagnostics.fatal_native_interpreter_dependency.?.feature_name);
+}
+
+test "collectCallWords permits marked native in runtime-image mode" {
+    const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
+
+    try ctx.dictionary.put("audit-dep", .{
+        .name = "audit-dep",
+        .action = .{ .native = auditTestNoopNative },
+        .markers = &.{@constCast(&markers_mod.interpreter_dependent_marker)},
+    });
+
+    const instrs = &[_]Instruction{
+        .{ .op = .{ .call_word = "audit-dep" }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try collectCallWords(&ctx, instrs, "caller", &worklist, &seen, &quotation_bodies, &quotation_seen, &pending_call_targets, &quotation_path, &diagnostics, .runtime_image_aot, allocator, allocator);
+
+    try testing.expect(diagnostics.fatal_native_interpreter_dependency == null);
+    try testing.expect(diagnostics.fatal_dynamic_feature == null);
+    try testing.expectEqual(@as(usize, 1), worklist.items.len);
+}
+
+test "collectCallWords ignores marker on compound words" {
+    const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
+
+    // Compound bodies cannot host interpreter machinery directly; the
+    // marker only governs native code paths.
+    try ctx.dictionary.put("audit-dep-compound", .{
+        .name = "audit-dep-compound",
+        .action = .{ .compound = &.{} },
+        .markers = &.{@constCast(&markers_mod.interpreter_dependent_marker)},
+    });
+
+    const instrs = &[_]Instruction{
+        .{ .op = .{ .call_word = "audit-dep-compound" }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try collectCallWords(&ctx, instrs, "caller", &worklist, &seen, &quotation_bodies, &quotation_seen, &pending_call_targets, &quotation_path, &diagnostics, .interpreter_free_aot, allocator, allocator);
+
+    try testing.expect(diagnostics.fatal_native_interpreter_dependency == null);
+    try testing.expectEqual(@as(usize, 1), worklist.items.len);
+}
+
+test "dynamic-feature check fires before interpreter-dependent check on a doubly-marked native" {
+    // `eval-string` carries both interpreter-dependent and dynamic-eval
+    // markers. `collectCallWords` checks dynamic-feature markers first so
+    // the diagnostic surfaces as DisallowedDynamicFeature, not the
+    // narrower DisallowedNativeInterpreterDependency. This test locks in
+    // that ordering so future refactors keep the more actionable error.
+    const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
+
+    const instrs = &[_]Instruction{
+        .{ .op = .{ .call_word = "eval-string" }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try testing.expectError(error.DisallowedDynamicFeature, collectCallWords(
+        &ctx,
+        instrs,
+        "caller",
+        &worklist,
+        &seen,
+        &quotation_bodies,
+        &quotation_seen,
+        &pending_call_targets,
+        &quotation_path,
+        &diagnostics,
+        .interpreter_free_aot,
+        allocator,
+        allocator,
+    ));
+    try testing.expect(diagnostics.fatal_dynamic_feature != null);
+    try testing.expect(diagnostics.fatal_native_interpreter_dependency == null);
+}
+
+test "collectCallWords does not flag a compound that shadows eval-string and lacks dynamic-eval" {
+    // Identity-based detection must respect shadowing: when the resolver
+    // sees the user's `eval-string` first and that word carries no banned
+    // marker, the call is permitted regardless of the homonymous native
+    // sitting in the global dictionary.
+    const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
+
+    const shadow_body = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 0 } }, .line = 1 },
+    };
+    try ctx.pushLocalFrame();
+    defer ctx.popLocalFrame();
+    const top_idx = ctx.local_frames.items.len - 1;
+    try ctx.local_frames.items[top_idx].put(ctx.allocator, "eval-string", .{
+        .name = "eval-string",
+        .action = .{ .compound = shadow_body },
+    });
+
+    const resolved = ctx.lookupWord("eval-string").?;
+    try testing.expectEqual(@as(usize, 0), resolved.markers.len);
+
+    const instrs = &[_]Instruction{
+        .{ .op = .{ .call_word = "eval-string" }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try collectCallWords(&ctx, instrs, "user-entry", &worklist, &seen, &quotation_bodies, &quotation_seen, &pending_call_targets, &quotation_path, &diagnostics, .interpreter_free_aot, allocator, allocator);
+
+    try testing.expect(diagnostics.fatal_dynamic_feature == null);
+    try testing.expect(diagnostics.fatal_native_interpreter_dependency == null);
+    try testing.expectEqual(@as(usize, 1), worklist.items.len);
+}
+
+test "collectCallWords flags a user-defined native carrying dynamic-eval" {
+    // A user-registered native whose name is not on any historical
+    // deny list still trips the dynamic-feature check because policy is
+    // attached to the marker, not the name.
+    const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
+
+    try ctx.dictionary.put("user-evaller", .{
+        .name = "user-evaller",
+        .action = .{ .native = auditTestNoopNative },
+        .markers = &.{@constCast(&markers_mod.dynamic_eval_marker)},
+    });
+
+    const instrs = &[_]Instruction{
+        .{ .op = .{ .call_word = "user-evaller" }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try testing.expectError(error.DisallowedDynamicFeature, collectCallWords(
+        &ctx,
+        instrs,
+        "caller",
+        &worklist,
+        &seen,
+        &quotation_bodies,
+        &quotation_seen,
+        &pending_call_targets,
+        &quotation_path,
+        &diagnostics,
+        .interpreter_free_aot,
+        allocator,
+        allocator,
+    ));
+    try testing.expect(diagnostics.fatal_dynamic_feature != null);
+    try testing.expectEqualStrings("caller", diagnostics.fatal_dynamic_feature.?.caller_name);
+    try testing.expectEqualStrings("user-evaller", diagnostics.fatal_dynamic_feature.?.feature_name);
+}
+
+test "collectCallWords does not flag an eval-string whose marker has been stripped" {
+    // Stripping the markers from the eval-string slot models a registry
+    // rename where the deny list and the implementation drift apart. The
+    // old string-compare check would still fire on the unchanged name;
+    // identity-based detection correctly stays silent because the marker
+    // moved (or was deleted) with the function it certifies. The
+    // complementary failure -- that calling under the new, marker-bearing
+    // name still trips the check -- is covered by the user-defined
+    // dynamic-eval test above.
+    const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
+
+    try ctx.dictionary.put("eval-string", .{
+        .name = "eval-string",
+        .action = .{ .native = auditTestNoopNative },
+        .markers = &.{},
+    });
+
+    const instrs = &[_]Instruction{
+        .{ .op = .{ .call_word = "eval-string" }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try collectCallWords(&ctx, instrs, "caller", &worklist, &seen, &quotation_bodies, &quotation_seen, &pending_call_targets, &quotation_path, &diagnostics, .interpreter_free_aot, allocator, allocator);
+
+    try testing.expect(diagnostics.fatal_dynamic_feature == null);
+    try testing.expect(diagnostics.fatal_native_interpreter_dependency == null);
+    try testing.expectEqual(@as(usize, 1), worklist.items.len);
+}
+
+// ── Call-Target Recording Tests ────────────────────────────────────────
+
+fn callTargetsNoopNative(ctx: *Context) anyerror!void {
+    _ = ctx;
+}
+
+test "collectCallWords records a top-level call with empty quotation_path" {
+    const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
+
+    // Register two natives so classification is .native_name and resolution
+    // succeeds in a downstream buildAotDescs pass. The names are arbitrary;
+    // classification only consults the dictionary.
+    try ctx.dictionary.put("noop-a", .{ .name = "noop-a", .action = .{ .native = callTargetsNoopNative } });
+    try ctx.dictionary.put("noop-b", .{ .name = "noop-b", .action = .{ .native = callTargetsNoopNative } });
+
+    const instrs = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 5 } }, .line = 1 },
+        .{ .op = .{ .call_word = "noop-a" }, .line = 1 },
+        .{ .op = .{ .call_word = "noop-b" }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try collectCallWords(&ctx, instrs, "__entry__", &worklist, &seen, &quotation_bodies, &quotation_seen, &pending_call_targets, &quotation_path, &diagnostics, .interpreter_free_aot, allocator, allocator);
+
+    try testing.expectEqual(@as(usize, 2), pending_call_targets.items.len);
+    try testing.expectEqualStrings("__entry__", pending_call_targets.items[0].caller_name);
+    try testing.expectEqual(@as(u32, 1), pending_call_targets.items[0].instruction_index);
+    try testing.expectEqual(@as(usize, 0), pending_call_targets.items[0].quotation_path.len);
+    try testing.expectEqualStrings("noop-a", pending_call_targets.items[0].pending.native_name);
+    try testing.expectEqual(@as(u32, 2), pending_call_targets.items[1].instruction_index);
+    try testing.expectEqualStrings("noop-b", pending_call_targets.items[1].pending.native_name);
+}
+
+test "collectCallWords records calls inside nested quotations with quotation_path" {
+    const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
+    try ctx.dictionary.put("inner-noop", .{ .name = "inner-noop", .action = .{ .native = callTargetsNoopNative } });
+
+    const inner_instrs = &[_]Instruction{
+        .{ .op = .{ .call_word = "inner-noop" }, .line = 1 },
+    };
+    const outer_instrs = &[_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 1 } }, .line = 1 },
+        .{ .op = .{ .push_literal = .{ .quotation = .{ .instructions = inner_instrs } } }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try collectCallWords(&ctx, outer_instrs, "outer", &worklist, &seen, &quotation_bodies, &quotation_seen, &pending_call_targets, &quotation_path, &diagnostics, .interpreter_free_aot, allocator, allocator);
+
+    try testing.expectEqual(@as(usize, 1), pending_call_targets.items.len);
+    const entry = pending_call_targets.items[0];
+    try testing.expectEqualStrings("outer", entry.caller_name);
+    try testing.expectEqual(@as(u32, 0), entry.instruction_index);
+    try testing.expectEqual(@as(usize, 1), entry.quotation_path.len);
+    // Outer instruction index 1 is the quotation literal we recursed into.
+    try testing.expectEqual(@as(u32, 1), entry.quotation_path[0]);
+    try testing.expectEqualStrings("inner-noop", entry.pending.native_name);
+}
+
+test "collectCallWords classifies an unresolved name with .not_in_dictionary" {
+    const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
+
+    const instrs = &[_]Instruction{
+        .{ .op = .{ .call_word = "no-such-word" }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try collectCallWords(&ctx, instrs, "caller", &worklist, &seen, &quotation_bodies, &quotation_seen, &pending_call_targets, &quotation_path, &diagnostics, .interpreter_free_aot, allocator, allocator);
+
+    try testing.expectEqual(@as(usize, 1), pending_call_targets.items.len);
+    try testing.expectEqual(UnresolvedReason.not_in_dictionary, pending_call_targets.items[0].pending.unresolved);
+}
+
+test "collectCallWords classifies a parse-time-only callee as skipped" {
+    const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
+    try ctx.dictionary.put("parse-only", .{
+        .name = "parse-only",
+        .action = .{ .compound = &.{} },
+        .parse_time_only = true,
+    });
+
+    const instrs = &[_]Instruction{
+        .{ .op = .{ .call_word = "parse-only" }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try collectCallWords(&ctx, instrs, "caller", &worklist, &seen, &quotation_bodies, &quotation_seen, &pending_call_targets, &quotation_path, &diagnostics, .interpreter_free_aot, allocator, allocator);
+
+    try testing.expectEqual(@as(usize, 1), pending_call_targets.items.len);
+    try testing.expectEqual(UnresolvedReason.skipped_parse_time_only, pending_call_targets.items[0].pending.unresolved);
+}
+
+test "collectCallWords does not deduplicate call-site records" {
+    const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
+    try ctx.dictionary.put("once", .{ .name = "once", .action = .{ .native = callTargetsNoopNative } });
+
+    const instrs = &[_]Instruction{
+        .{ .op = .{ .call_word = "once" }, .line = 1 },
+        .{ .op = .{ .call_word = "once" }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try collectCallWords(&ctx, instrs, "caller", &worklist, &seen, &quotation_bodies, &quotation_seen, &pending_call_targets, &quotation_path, &diagnostics, .interpreter_free_aot, allocator, allocator);
+
+    // BFS dedup is independent of per-call-site recording: two call_word
+    // instructions to the same callee produce two pending entries.
+    try testing.expectEqual(@as(usize, 2), pending_call_targets.items.len);
+    try testing.expectEqual(@as(u32, 0), pending_call_targets.items[0].instruction_index);
+    try testing.expectEqual(@as(u32, 1), pending_call_targets.items[1].instruction_index);
+}
+
+test "buildAotDescs remaps caller name to caller_word_id and resolves callees" {
+    const allocator = testing.allocator;
+    const entry_instrs = try allocator.dupe(Instruction, &[_]Instruction{
+        .{ .op = .{ .call_word = "foo" }, .line = 1 },
+    });
+    defer allocator.free(entry_instrs);
+
+    const effect = StackEffect{ .inputs = &.{}, .outputs = &.{} };
+    var discovered = DiscoveredWords{
+        .names = .{},
+        .defs = .{},
+        .native_names = .{},
+        .native_defs = .{},
+        .quotation_bodies = .{},
+    };
+    defer discovered.names.deinit(allocator);
+    defer discovered.defs.deinit(allocator);
+    defer discovered.native_names.deinit(allocator);
+    defer discovered.native_defs.deinit(allocator);
+
+    // Compound "foo" gets word_id 1; native "bar" gets word_id 2.
+    try discovered.names.append(allocator, "foo");
+    try discovered.defs.append(allocator, .{
+        .name = "foo",
+        .action = .{ .compound = &.{} },
+        .stack_effect = effect,
+    });
+    try discovered.native_names.append(allocator, "bar");
+    try discovered.native_defs.append(allocator, .{
+        .name = "bar",
+        .action = .{ .native = callTargetsNoopNative },
+        .stack_effect = effect,
+    });
+
+    const pending = [_]PendingCallTarget{
+        // Entry calls foo.
+        .{ .caller_name = "__entry__", .instruction_index = 0, .quotation_path = &.{}, .pending = .{ .compound_name = "foo" } },
+        // foo calls bar.
+        .{ .caller_name = "foo", .instruction_index = 0, .quotation_path = &.{}, .pending = .{ .native_name = "bar" } },
+    };
+
+    var prelude_words = std.StringHashMapUnmanaged(void){};
+    var result = try buildAotDescs(entry_instrs, &discovered, &pending, &prelude_words, null, allocator);
+    defer result.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 2), result.call_targets.len);
+    // First entry: __entry__ (id 0) -> foo (compound, id 1).
+    try testing.expectEqual(@as(u32, 0), result.call_targets[0].caller_word_id);
+    try testing.expectEqual(@as(u32, 0), result.call_targets[0].instruction_index);
+    try testing.expectEqual(@as(u32, 1), result.call_targets[0].resolved.compound);
+    // Second entry: foo (id 1) -> bar (native, id 2).
+    try testing.expectEqual(@as(u32, 1), result.call_targets[1].caller_word_id);
+    try testing.expectEqual(@as(u32, 2), result.call_targets[1].resolved.native);
+}
+
+test "buildAotDescs preserves unresolved variant from pending entries" {
+    const allocator = testing.allocator;
+    const entry_instrs = try allocator.dupe(Instruction, &[_]Instruction{
+        .{ .op = .{ .call_word = "no-such" }, .line = 1 },
+    });
+    defer allocator.free(entry_instrs);
+
+    var discovered = DiscoveredWords{
+        .names = .{},
+        .defs = .{},
+        .native_names = .{},
+        .native_defs = .{},
+        .quotation_bodies = .{},
+    };
+
+    const pending = [_]PendingCallTarget{
+        .{ .caller_name = "__entry__", .instruction_index = 0, .quotation_path = &.{}, .pending = .{ .unresolved = .not_in_dictionary } },
+    };
+
+    var prelude_words = std.StringHashMapUnmanaged(void){};
+    var result = try buildAotDescs(entry_instrs, &discovered, &pending, &prelude_words, null, allocator);
+    defer result.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 1), result.call_targets.len);
+    try testing.expectEqual(@as(u32, 0), result.call_targets[0].caller_word_id);
+    try testing.expectEqual(UnresolvedReason.not_in_dictionary, result.call_targets[0].resolved.unresolved);
+}
+
+test "buildAotDescs preserves quotation_path through dupe" {
+    const allocator = testing.allocator;
+    const entry_instrs = try allocator.dupe(Instruction, &[_]Instruction{
+        .{ .op = .{ .call_word = "n" }, .line = 1 },
+    });
+    defer allocator.free(entry_instrs);
+
+    const effect = StackEffect{ .inputs = &.{}, .outputs = &.{} };
+    var discovered = DiscoveredWords{
+        .names = .{},
+        .defs = .{},
+        .native_names = .{},
+        .native_defs = .{},
+        .quotation_bodies = .{},
+    };
+    defer discovered.native_names.deinit(allocator);
+    defer discovered.native_defs.deinit(allocator);
+    try discovered.native_names.append(allocator, "n");
+    try discovered.native_defs.append(allocator, .{
+        .name = "n",
+        .action = .{ .native = callTargetsNoopNative },
+        .stack_effect = effect,
+    });
+
+    // BFS-time path slice owned by the test; the dupe-into-result pattern
+    // means buildAotDescs allocates its own copy. The test leaves this
+    // slice intact (no transfer) because pending is a stack literal here.
+    const path_data = [_]u32{ 3, 1 };
+    const pending = [_]PendingCallTarget{
+        .{ .caller_name = "__entry__", .instruction_index = 5, .quotation_path = &path_data, .pending = .{ .native_name = "n" } },
+    };
+
+    var prelude_words = std.StringHashMapUnmanaged(void){};
+    var result = try buildAotDescs(entry_instrs, &discovered, &pending, &prelude_words, null, allocator);
+    defer result.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 1), result.call_targets.len);
+    const out = result.call_targets[0];
+    try testing.expectEqual(@as(u32, 5), out.instruction_index);
+    try testing.expectEqual(@as(usize, 2), out.quotation_path.len);
+    try testing.expectEqual(@as(u32, 3), out.quotation_path[0]);
+    try testing.expectEqual(@as(u32, 1), out.quotation_path[1]);
+    // Confirm the dupe is a distinct allocation, not aliased to path_data.
+    try testing.expect(@intFromPtr(out.quotation_path.ptr) != @intFromPtr(&path_data[0]));
+}
+
+test "buildAotDescs throughput ceiling on synthetic graph" {
+    // Ceiling, not a baseline diff. Chosen generously so it passes today and
+    // would fail only on catastrophic regression; tune downward as the path
+    // becomes hotter or upward as the synthetic workload grows.
+    const allocator = testing.allocator;
+    const word_count: usize = 200;
+    const calls_per_word: usize = 20;
+    const ceiling_ns: u64 = 250 * std.time.ns_per_ms;
+
+    const entry_instrs = try allocator.dupe(Instruction, &[_]Instruction{});
+    defer allocator.free(entry_instrs);
+
+    var discovered = DiscoveredWords{
+        .names = .{},
+        .defs = .{},
+        .native_names = .{},
+        .native_defs = .{},
+        .quotation_bodies = .{},
+    };
+    defer discovered.names.deinit(allocator);
+    defer discovered.defs.deinit(allocator);
+
+    const effect = StackEffect{ .inputs = &.{}, .outputs = &.{} };
+    // Generate word names "w0".. "wN-1" and append. Each compound's body is
+    // a hand-built array of call_word instructions pointing at neighbors;
+    // bodies own their backing slices and are freed at test end.
+    var name_buf = std.ArrayListUnmanaged([]u8){};
+    defer {
+        for (name_buf.items) |n| allocator.free(n);
+        name_buf.deinit(allocator);
+    }
+    var body_buf = std.ArrayListUnmanaged([]Instruction){};
+    defer {
+        for (body_buf.items) |b| allocator.free(b);
+        body_buf.deinit(allocator);
+    }
+
+    var i: usize = 0;
+    while (i < word_count) : (i += 1) {
+        const name = try std.fmt.allocPrint(allocator, "w{d}", .{i});
+        try name_buf.append(allocator, name);
+    }
+    i = 0;
+    while (i < word_count) : (i += 1) {
+        const body = try allocator.alloc(Instruction, calls_per_word);
+        var j: usize = 0;
+        while (j < calls_per_word) : (j += 1) {
+            const target_idx = (i + j + 1) % word_count;
+            body[j] = .{ .op = .{ .call_word = name_buf.items[target_idx] }, .line = 1 };
+        }
+        try body_buf.append(allocator, body);
+        try discovered.names.append(allocator, name_buf.items[i]);
+        try discovered.defs.append(allocator, .{
+            .name = name_buf.items[i],
+            .action = .{ .compound = body },
+            .stack_effect = effect,
+        });
+    }
+
+    // Build pending_call_targets: one entry per call_word in every body.
+    var pending = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending.deinit(allocator);
+    i = 0;
+    while (i < word_count) : (i += 1) {
+        var j: usize = 0;
+        while (j < calls_per_word) : (j += 1) {
+            const target_idx = (i + j + 1) % word_count;
+            try pending.append(allocator, .{
+                .caller_name = name_buf.items[i],
+                .instruction_index = @intCast(j),
+                .quotation_path = &.{},
+                .pending = .{ .compound_name = name_buf.items[target_idx] },
+            });
+        }
+    }
+
+    var prelude_words = std.StringHashMapUnmanaged(void){};
+
+    var timer = try std.time.Timer.start();
+    var result = try buildAotDescs(entry_instrs, &discovered, pending.items, &prelude_words, null, allocator);
+    const elapsed_ns = timer.read();
+    defer result.deinit(allocator);
+
+    try testing.expectEqual(word_count * calls_per_word, result.call_targets.len);
+    try testing.expect(elapsed_ns < ceiling_ns);
+}
+
+// ── Generator-Resolution Contract Tests ────────────────────────────────
+//
+// Pin the rule that struct accessors, virtual constructors, and method{
+// dispatchers materialize as ordinary dictionary or dispatch-table
+// entries by the time freeze BFS observes them. A regression that moves
+// any of these to first-use materialization will flip the resolved
+// variant from `.compound` / `.native` to `.unresolved`, failing these
+// tests loudly. Integration coverage of the same contract lives in
+// `tests/aot/generator_*.1z`; this file's tests pin the resolution
+// machinery without standing up a full parser run.
+
+fn generatorTestNoopNative(_: *Context) anyerror!void {}
+
+test "struct accessor body resolves through buildAotDescs as a compound call" {
+    // Mirrors the shape installed by
+    // `src/primitives/structs.zig::defineFieldGetter`: a compound word
+    // whose body invokes a qualified native helper. The test asserts
+    // call_targets carries `.compound = caller_id` for the entry hitting
+    // the accessor, locking in parse-time materialization.
+    const allocator = testing.allocator;
+    const entry_instrs = try allocator.dupe(Instruction, &[_]Instruction{
+        .{ .op = .{ .call_word = "x>>" }, .line = 1 },
+    });
+    defer allocator.free(entry_instrs);
+
+    const accessor_body = &[_]Instruction{
+        .{ .op = .{ .call_word = "native.struct-field-get" }, .line = 1 },
+    };
+    const effect = StackEffect{
+        .inputs = &.{.{ .name = "rec" }},
+        .outputs = &.{.{ .name = "val" }},
+    };
+    const native_effect = StackEffect{ .inputs = &.{}, .outputs = &.{} };
+
+    var discovered = DiscoveredWords{
+        .names = .{},
+        .defs = .{},
+        .native_names = .{},
+        .native_defs = .{},
+        .quotation_bodies = .{},
+    };
+    defer discovered.names.deinit(allocator);
+    defer discovered.defs.deinit(allocator);
+    defer discovered.native_names.deinit(allocator);
+    defer discovered.native_defs.deinit(allocator);
+
+    try discovered.names.append(allocator, "x>>");
+    try discovered.defs.append(allocator, .{
+        .name = "x>>",
+        .action = .{ .compound = accessor_body },
+        .stack_effect = effect,
+    });
+    try discovered.native_names.append(allocator, "native.struct-field-get");
+    try discovered.native_defs.append(allocator, .{
+        .name = "native.struct-field-get",
+        .action = .{ .native = generatorTestNoopNative },
+        .stack_effect = native_effect,
+    });
+
+    const pending = [_]PendingCallTarget{
+        .{ .caller_name = "__entry__", .instruction_index = 0, .quotation_path = &.{}, .pending = .{ .compound_name = "x>>" } },
+        .{ .caller_name = "x>>", .instruction_index = 0, .quotation_path = &.{}, .pending = .{ .native_name = "native.struct-field-get" } },
+    };
+
+    var prelude_words = std.StringHashMapUnmanaged(void){};
+    var result = try buildAotDescs(entry_instrs, &discovered, &pending, &prelude_words, null, allocator);
+    defer result.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 2), result.call_targets.len);
+    // Entry -> accessor: compound call.
+    try testing.expectEqual(@as(u32, 0), result.call_targets[0].caller_word_id);
+    switch (result.call_targets[0].resolved) {
+        .compound => |id| try testing.expect(id != 0),
+        else => return error.TestExpectedCompound,
+    }
+    // Accessor body -> qualified native.
+    switch (result.call_targets[1].resolved) {
+        .native => |id| try testing.expect(id != 0),
+        else => return error.TestExpectedNative,
+    }
+}
+
+test "virtual constructor body resolves through buildAotDescs as a compound call" {
+    // Mirrors the shape installed by
+    // `src/primitives/virtual.zig::defineWrap`: a compound word whose
+    // body invokes a qualified `native.virtual-wrap`. Asserts the same
+    // resolution rule as the struct-accessor case.
+    const allocator = testing.allocator;
+    const entry_instrs = try allocator.dupe(Instruction, &[_]Instruction{
+        .{ .op = .{ .call_word = ">point" }, .line = 1 },
+    });
+    defer allocator.free(entry_instrs);
+
+    const wrap_body = &[_]Instruction{
+        .{ .op = .{ .call_word = "native.virtual-wrap" }, .line = 1 },
+    };
+    const effect = StackEffect{
+        .inputs = &.{.{ .name = "raw" }},
+        .outputs = &.{.{ .name = "wrapped" }},
+    };
+    const native_effect = StackEffect{ .inputs = &.{}, .outputs = &.{} };
+
+    var discovered = DiscoveredWords{
+        .names = .{},
+        .defs = .{},
+        .native_names = .{},
+        .native_defs = .{},
+        .quotation_bodies = .{},
+    };
+    defer discovered.names.deinit(allocator);
+    defer discovered.defs.deinit(allocator);
+    defer discovered.native_names.deinit(allocator);
+    defer discovered.native_defs.deinit(allocator);
+
+    try discovered.names.append(allocator, ">point");
+    try discovered.defs.append(allocator, .{
+        .name = ">point",
+        .action = .{ .compound = wrap_body },
+        .stack_effect = effect,
+    });
+    try discovered.native_names.append(allocator, "native.virtual-wrap");
+    try discovered.native_defs.append(allocator, .{
+        .name = "native.virtual-wrap",
+        .action = .{ .native = generatorTestNoopNative },
+        .stack_effect = native_effect,
+    });
+
+    const pending = [_]PendingCallTarget{
+        .{ .caller_name = "__entry__", .instruction_index = 0, .quotation_path = &.{}, .pending = .{ .compound_name = ">point" } },
+        .{ .caller_name = ">point", .instruction_index = 0, .quotation_path = &.{}, .pending = .{ .native_name = "native.virtual-wrap" } },
+    };
+
+    var prelude_words = std.StringHashMapUnmanaged(void){};
+    var result = try buildAotDescs(entry_instrs, &discovered, &pending, &prelude_words, null, allocator);
+    defer result.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 2), result.call_targets.len);
+    switch (result.call_targets[0].resolved) {
+        .compound => {},
+        else => return error.TestExpectedCompound,
+    }
+    switch (result.call_targets[1].resolved) {
+        .native => {},
+        else => return error.TestExpectedNative,
+    }
+}
+
+test "method dispatcher resolves through buildAotDescs as a compound call" {
+    // Mirrors a generic word produced by `define-method`: an empty-body
+    // compound carrying the `generic` marker. The dispatch table holds
+    // the actual method bodies; freeze BFS resolves the dispatcher word
+    // itself directly. The synthetic dispatch path
+    // (`walkSingleMethodDispatch`) is exercised by integration tests
+    // since it requires a populated `Context.dispatch_table`.
+    const allocator = testing.allocator;
+    const entry_instrs = try allocator.dupe(Instruction, &[_]Instruction{
+        .{ .op = .{ .call_word = "area" }, .line = 1 },
+    });
+    defer allocator.free(entry_instrs);
+
+    const effect = StackEffect{
+        .inputs = &.{.{ .name = "shape" }},
+        .outputs = &.{.{ .name = "n" }},
+    };
+
+    var discovered = DiscoveredWords{
+        .names = .{},
+        .defs = .{},
+        .native_names = .{},
+        .native_defs = .{},
+        .quotation_bodies = .{},
+    };
+    defer discovered.names.deinit(allocator);
+    defer discovered.defs.deinit(allocator);
+
+    try discovered.names.append(allocator, "area");
+    try discovered.defs.append(allocator, .{
+        .name = "area",
+        .action = .{ .compound = &.{} },
+        .stack_effect = effect,
+        .markers = &.{@constCast(&markers_mod.generic_marker)},
+    });
+
+    const pending = [_]PendingCallTarget{
+        .{ .caller_name = "__entry__", .instruction_index = 0, .quotation_path = &.{}, .pending = .{ .compound_name = "area" } },
+    };
+
+    var prelude_words = std.StringHashMapUnmanaged(void){};
+    var result = try buildAotDescs(entry_instrs, &discovered, &pending, &prelude_words, null, allocator);
+    defer result.deinit(allocator);
+
+    try testing.expectEqual(@as(usize, 1), result.call_targets.len);
+    // The dispatcher word is descriptor-wise a compound; buildAotDescs
+    // routes empty-body generics through the native-shaped descriptor so
+    // codegen falls back to interpreter dispatch, but the call_targets
+    // entry still records the assigned word id and resolved kind.
+    switch (result.call_targets[0].resolved) {
+        .native, .compound => {},
+        else => return error.TestExpectedResolved,
+    }
+}
+
+test "DisallowedDynamicFeature surfaces unresolved-callee hint for parse-time-only banned word" {
+    // The only realistic path today where a banned `dynamic-*` marker
+    // can coexist with an unresolved call_target row: a user word marked
+    // `parse_time_only = true` carrying `dynamic-eval`. BFS-time
+    // bannedDynamicFeatureForCall fires (the marker is visible via
+    // lookupWord), and classifyCallee returns `.skipped_parse_time_only`
+    // because the runtime never sees the word. The diagnostic should
+    // carry the hint so the user-facing message can explain the gap.
+    const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
+
+    try ctx.dictionary.put("hidden-evaller", .{
+        .name = "hidden-evaller",
+        .action = .{ .compound = &.{} },
+        .parse_time_only = true,
+        .markers = &.{@constCast(&markers_mod.dynamic_eval_marker)},
+    });
+
+    const instrs = &[_]Instruction{
+        .{ .op = .{ .call_word = "hidden-evaller" }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try testing.expectError(error.DisallowedDynamicFeature, collectCallWords(
+        &ctx,
+        instrs,
+        "caller",
+        &worklist,
+        &seen,
+        &quotation_bodies,
+        &quotation_seen,
+        &pending_call_targets,
+        &quotation_path,
+        &diagnostics,
+        .interpreter_free_aot,
+        allocator,
+        allocator,
+    ));
+
+    try testing.expect(diagnostics.fatal_dynamic_feature != null);
+    try testing.expectEqualStrings("caller", diagnostics.fatal_dynamic_feature.?.caller_name);
+    try testing.expectEqualStrings("hidden-evaller", diagnostics.fatal_dynamic_feature.?.feature_name);
+
+    try testing.expect(diagnostics.unresolved_callee_hint != null);
+    const hint = diagnostics.unresolved_callee_hint.?;
+    try testing.expectEqualStrings("caller", hint.caller_name);
+    try testing.expectEqualStrings("hidden-evaller", hint.callee_name);
+    try testing.expectEqual(UnresolvedReason.skipped_parse_time_only, hint.reason);
+}
+
+test "DisallowedDynamicFeature leaves unresolved-callee hint null for resolved native" {
+    // Confirms the hint stays null on the normal banned-feature path so
+    // existing error messages do not regress with stray hint lines.
+    const allocator = testing.allocator;
+    var ctx = Context.init(allocator);
+    defer ctx.deinit();
+
+    try ctx.dictionary.put("user-evaller", .{
+        .name = "user-evaller",
+        .action = .{ .native = generatorTestNoopNative },
+        .markers = &.{@constCast(&markers_mod.dynamic_eval_marker)},
+    });
+
+    const instrs = &[_]Instruction{
+        .{ .op = .{ .call_word = "user-evaller" }, .line = 1 },
+    };
+
+    var seen = std.StringHashMapUnmanaged(void){};
+    defer seen.deinit(allocator);
+    var worklist = std.ArrayListUnmanaged([]const u8){};
+    defer worklist.deinit(allocator);
+    var quotation_bodies = std.ArrayListUnmanaged([]const Instruction){};
+    defer quotation_bodies.deinit(allocator);
+    var quotation_seen = std.AutoHashMapUnmanaged(usize, void){};
+    defer quotation_seen.deinit(allocator);
+    var pending_call_targets = std.ArrayListUnmanaged(PendingCallTarget){};
+    defer pending_call_targets.deinit(allocator);
+    defer freePendingCallTargetPaths(&pending_call_targets, allocator);
+    var quotation_path = std.ArrayListUnmanaged(u32){};
+    defer quotation_path.deinit(allocator);
+    var diagnostics: FreezeDiagnostics = .{};
+
+    try testing.expectError(error.DisallowedDynamicFeature, collectCallWords(
+        &ctx,
+        instrs,
+        "caller",
+        &worklist,
+        &seen,
+        &quotation_bodies,
+        &quotation_seen,
+        &pending_call_targets,
+        &quotation_path,
+        &diagnostics,
+        .interpreter_free_aot,
+        allocator,
+        allocator,
+    ));
+
+    try testing.expect(diagnostics.fatal_dynamic_feature != null);
+    try testing.expect(diagnostics.unresolved_callee_hint == null);
 }

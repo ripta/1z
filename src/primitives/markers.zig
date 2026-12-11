@@ -73,6 +73,141 @@ pub const deprecated_marker: Marker = .{ .name = "deprecated" };
 /// do not need to match the stack depth of other branches.
 pub const never_returns_marker: Marker = .{ .name = "never-returns" };
 
+/// Well-known marker certifying that a native primitive's runtime code path
+/// depends on interpreter machinery and therefore must not be reachable from
+/// interpreter-free AOT binaries.
+///
+/// A native carries this marker when its runtime body, or any helper it
+/// transitively calls at runtime, uses any of:
+///
+/// - `Context.lookupWord` (name-based dictionary lookup)
+/// - `Context.executeQuotation`, `executeQuotationWithFrame`,
+///   `executeQuotationInline`, `executeInstructions` (generic execution of
+///   `Instruction` slices not produced by AOT codegen)
+/// - the runtime parser/evaluator (`StatementProcessor.feedLine`, the
+///   `eval-string` entry, the `load-file` file-read+parse path)
+/// - any helper that reconstructs the above indirectly
+///
+/// Parse-time and definition-time uses are out of scope: those execute
+/// before AOT freeze begins and are not reachable from the compiled
+/// program. Type-keyed dispatch (`lookupBinaryDispatch`,
+/// `lookupUnaryDispatch`) is not interpreter machinery and does not require
+/// the marker.
+///
+/// Interpreter-free AOT freeze rejects any reachable native that carries
+/// this marker. Runtime-image AOT and the interpreter accept it.
+pub const interpreter_dependent_marker: Marker = .{ .name = "interpreter-dependent" };
+
+/// Well-known marker certifying that a word performs runtime string-to-code
+/// evaluation (the `eval-string` capability). Freeze policy: allowed under
+/// the interpreter and runtime-image AOT; banned under interpreter-free AOT.
+pub const dynamic_eval_marker: Marker = .{ .name = "dynamic-eval" };
+
+/// Well-known marker certifying that a word performs runtime module loading
+/// (e.g., `load`, `reload`, `load-file`). Freeze policy: allowed under the
+/// interpreter and runtime-image AOT; banned under interpreter-free AOT.
+pub const dynamic_load_marker: Marker = .{ .name = "dynamic-load" };
+
+/// Well-known marker certifying that a word invokes the compiler at runtime
+/// (the `compile!` capability). Freeze policy: allowed under the
+/// interpreter; banned under both runtime-image and interpreter-free AOT.
+pub const dynamic_compile_marker: Marker = .{ .name = "dynamic-compile" };
+
+/// Well-known marker certifying that a word constructs quotations from
+/// runtime values (the `>quotation` capability). Freeze policy: allowed
+/// under the interpreter and runtime-image AOT; banned under
+/// interpreter-free AOT.
+pub const dynamic_quotation_construction_marker: Marker = .{ .name = "dynamic-quotation-construction" };
+
+/// The three semantic artifact classes a 1z build may produce. Class
+/// reflects the maximum runtime capability of the artifact: an
+/// interpreter-linked binary can do everything (eval-string, runtime
+/// load, dynamic dispatch); a runtime-image-only AOT binary can
+/// rehydrate the program dictionary but not evaluate new source; an
+/// interpreter-free AOT binary only executes the frozen compiled graph.
+pub const ArtifactClass = enum {
+    interpreter,
+    runtime_image_aot,
+    interpreter_free_aot,
+
+    /// Lowercase-with-dashes spelling embedded in the AOT metadata
+    /// payload and printed by `1z inspect`. Stable across builds; do
+    /// not change without bumping the metadata schema version.
+    pub fn label(self: ArtifactClass) []const u8 {
+        return switch (self) {
+            .interpreter => "interpreter",
+            .runtime_image_aot => "runtime-image-aot",
+            .interpreter_free_aot => "interpreter-free-aot",
+        };
+    }
+};
+
+/// Freeze policy for the `dynamic-*` marker family. Each row names one
+/// of the well-known dynamic-capability markers; the column flags say
+/// which artifact classes ban that capability. Adding a new
+/// dynamic-capability marker adds a row; adding a new artifact class
+/// adds a column.
+const DynamicMarkerPolicy = struct {
+    marker: *const Marker,
+    banned_in_interpreter: bool,
+    banned_in_runtime_image_aot: bool,
+    banned_in_interpreter_free_aot: bool,
+};
+
+const dynamic_marker_policy = [_]DynamicMarkerPolicy{
+    .{
+        .marker = &dynamic_compile_marker,
+        .banned_in_interpreter = false,
+        .banned_in_runtime_image_aot = true,
+        .banned_in_interpreter_free_aot = true,
+    },
+    .{
+        .marker = &dynamic_eval_marker,
+        .banned_in_interpreter = false,
+        .banned_in_runtime_image_aot = false,
+        .banned_in_interpreter_free_aot = true,
+    },
+    .{
+        .marker = &dynamic_load_marker,
+        .banned_in_interpreter = false,
+        .banned_in_runtime_image_aot = false,
+        .banned_in_interpreter_free_aot = true,
+    },
+    .{
+        .marker = &dynamic_quotation_construction_marker,
+        .banned_in_interpreter = false,
+        .banned_in_runtime_image_aot = false,
+        .banned_in_interpreter_free_aot = true,
+    },
+};
+
+/// Returns true if the marker is one of the well-known `dynamic-*`
+/// markers and its policy entry bans the given artifact class. Returns
+/// false for any non-policy marker (anonymous markers, parse-time
+/// markers, etc.); identity comparison ensures unrelated markers with
+/// coincidental names cannot satisfy the predicate.
+pub fn isDynamicMarkerBannedIn(mk: *const Marker, class: ArtifactClass) bool {
+    for (dynamic_marker_policy) |entry| {
+        if (entry.marker != mk) continue;
+        return switch (class) {
+            .interpreter => entry.banned_in_interpreter,
+            .runtime_image_aot => entry.banned_in_runtime_image_aot,
+            .interpreter_free_aot => entry.banned_in_interpreter_free_aot,
+        };
+    }
+    return false;
+}
+
+/// Returns true if the marker is one of the four well-known `dynamic-*`
+/// capability markers, regardless of artifact-class policy. Identity
+/// comparison ensures non-policy markers with coincidental names are excluded.
+pub fn isDynamicMarker(mk: *const Marker) bool {
+    for (dynamic_marker_policy) |entry| {
+        if (entry.marker == mk) return true;
+    }
+    return false;
+}
+
 /// Dispatch wildcard for `method{`, not a type -- no value has type `any`.
 pub const any_marker: Marker = .{ .name = "any" };
 
@@ -88,7 +223,7 @@ pub const self_type_sentinel: value_mod.TypeValue = .{ .name = "self", .descript
 pub const any_type_sentinel: value_mod.TypeValue = .{ .name = "any", .descriptor = null };
 
 pub const primitives = [_]Primitive{
-    .{ .name = "define-marker", .stack_effect = "-- marker", .doc = "Create an anonymous marker value.", .func = nativeMarker },
+    .{ .name = "make-marker", .stack_effect = "-- marker", .doc = "Create an anonymous marker value.", .func = nativeMarker },
     .{ .name = "parse-time", .stack_effect = "-- marker", .doc = "Push the well-known parse-time marker.", .func = nativeParseTimeMarker, .parse_time = true },
     .{ .name = "parse-time-only", .stack_effect = "-- marker", .doc = "Push the well-known parse-time-only marker.", .func = nativeParseTimeOnlyMarker, .parse_time = true },
     .{ .name = "mutable", .stack_effect = "-- marker", .doc = "Push the well-known mutable marker.", .func = nativeMutableMarker, .parse_time = true },
@@ -102,13 +237,18 @@ pub const primitives = [_]Primitive{
     .{ .name = "no-compile", .stack_effect = "-- marker", .doc = "Push the well-known no-compile marker. Opts a word out of automatic compilation.", .func = nativeNoCompileMarker, .parse_time = true },
     .{ .name = "deprecated", .stack_effect = "-- marker", .doc = "Push the well-known deprecated marker. The linter warns at call sites of deprecated words.", .func = nativeDeprecatedMarker, .parse_time = true },
     .{ .name = "never-returns", .stack_effect = "-- marker", .doc = "Push the well-known never-returns marker. Indicates the word never returns to its caller.", .func = nativeNeverReturnsMarker, .parse_time = true },
+    .{ .name = "interpreter-dependent", .stack_effect = "-- marker", .doc = "Push the well-known interpreter-dependent marker. Reachable natives carrying this marker are rejected by interpreter-free AOT.", .func = nativeInterpreterDependentMarker, .parse_time = true },
+    .{ .name = "dynamic-eval", .stack_effect = "-- marker", .doc = "Push the well-known dynamic-eval marker. Certifies the word performs runtime string-to-code evaluation.", .func = nativeDynamicEvalMarker, .parse_time = true },
+    .{ .name = "dynamic-load", .stack_effect = "-- marker", .doc = "Push the well-known dynamic-load marker. Certifies the word performs runtime module loading.", .func = nativeDynamicLoadMarker, .parse_time = true },
+    .{ .name = "dynamic-compile", .stack_effect = "-- marker", .doc = "Push the well-known dynamic-compile marker. Certifies the word invokes the compiler at runtime.", .func = nativeDynamicCompileMarker, .parse_time = true },
+    .{ .name = "dynamic-quotation-construction", .stack_effect = "-- marker", .doc = "Push the well-known dynamic-quotation-construction marker. Certifies the word constructs quotations from runtime values.", .func = nativeDynamicQuotationConstructionMarker, .parse_time = true },
     .{ .name = "any", .stack_effect = "-- marker", .doc = "Push the well-known any marker for method dispatch wildcards.", .func = nativeAnyMarker, .parse_time = true, .markers = &.{@constCast(&const_marker)} },
     .{ .name = "self", .stack_effect = "-- marker", .doc = "Push the well-known self marker for protocol type annotations.", .func = nativeSelfMarker, .parse_time = true, .markers = &.{@constCast(&const_marker)} },
 };
 
 pub const registry_entries = [_]RegistryEntry{
-    .{ .name = "word-markers", .func = nativeWordMarkers, .stack_effect = "name -- array" },
-    .{ .name = "native?", .func = nativeIsNative, .stack_effect = "name -- ?" },
+    .{ .name = "word-markers", .func = nativeWordMarkers, .stack_effect = "module name -- array" },
+    .{ .name = "native?", .func = nativeIsNative, .stack_effect = "module name -- ?" },
 };
 
 /// marker ( -- marker ) - Create an anonymous marker value
@@ -187,6 +327,31 @@ pub fn nativeDeprecatedMarker(ctx: *Context) anyerror!void {
 /// never-returns ( -- marker ) - Push the well-known never-returns marker
 pub fn nativeNeverReturnsMarker(ctx: *Context) anyerror!void {
     try ctx.stack.push(.{ .marker = @constCast(&never_returns_marker) });
+}
+
+/// interpreter-dependent ( -- marker ) - Push the well-known interpreter-dependent marker
+pub fn nativeInterpreterDependentMarker(ctx: *Context) anyerror!void {
+    try ctx.stack.push(.{ .marker = @constCast(&interpreter_dependent_marker) });
+}
+
+/// dynamic-eval ( -- marker ) - Push the well-known dynamic-eval marker
+pub fn nativeDynamicEvalMarker(ctx: *Context) anyerror!void {
+    try ctx.stack.push(.{ .marker = @constCast(&dynamic_eval_marker) });
+}
+
+/// dynamic-load ( -- marker ) - Push the well-known dynamic-load marker
+pub fn nativeDynamicLoadMarker(ctx: *Context) anyerror!void {
+    try ctx.stack.push(.{ .marker = @constCast(&dynamic_load_marker) });
+}
+
+/// dynamic-compile ( -- marker ) - Push the well-known dynamic-compile marker
+pub fn nativeDynamicCompileMarker(ctx: *Context) anyerror!void {
+    try ctx.stack.push(.{ .marker = @constCast(&dynamic_compile_marker) });
+}
+
+/// dynamic-quotation-construction ( -- marker ) - Push the well-known dynamic-quotation-construction marker
+pub fn nativeDynamicQuotationConstructionMarker(ctx: *Context) anyerror!void {
+    try ctx.stack.push(.{ .marker = @constCast(&dynamic_quotation_construction_marker) });
 }
 
 /// any ( -- marker ) - Push the well-known any marker
@@ -272,6 +437,31 @@ pub fn isDeprecatedMarker(mk: *const Marker) bool {
 /// Check if a marker is the well-known never-returns marker
 pub fn isNeverReturnsMarker(mk: *const Marker) bool {
     return mk == &never_returns_marker;
+}
+
+/// Check if a marker is the well-known interpreter-dependent marker
+pub fn isInterpreterDependentMarker(mk: *const Marker) bool {
+    return mk == &interpreter_dependent_marker;
+}
+
+/// Check if a marker is the well-known dynamic-eval marker
+pub fn isDynamicEvalMarker(mk: *const Marker) bool {
+    return mk == &dynamic_eval_marker;
+}
+
+/// Check if a marker is the well-known dynamic-load marker
+pub fn isDynamicLoadMarker(mk: *const Marker) bool {
+    return mk == &dynamic_load_marker;
+}
+
+/// Check if a marker is the well-known dynamic-compile marker
+pub fn isDynamicCompileMarker(mk: *const Marker) bool {
+    return mk == &dynamic_compile_marker;
+}
+
+/// Check if a marker is the well-known dynamic-quotation-construction marker
+pub fn isDynamicQuotationConstructionMarker(mk: *const Marker) bool {
+    return mk == &dynamic_quotation_construction_marker;
 }
 
 /// word-markers ( module name -- markers ) - Get the markers attached to a word in a module
