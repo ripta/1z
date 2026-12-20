@@ -46,7 +46,11 @@ const sequences_mod = @import("primitives/sequences.zig");
 const control = @import("primitives/control.zig");
 const dispatch_helpers = @import("primitives/dispatch_helpers.zig");
 const markers_mod = @import("primitives/markers.zig");
+const data_structures = @import("primitives/data_structures.zig");
+const associative = @import("primitives/associative.zig");
+const stack_prims = @import("primitives/stack.zig");
 const WordDefinition = @import("dictionary.zig").WordDefinition;
+const NativeFn = @import("dictionary.zig").NativeFn;
 const AotQuotationDesc = @import("aot_freeze.zig").AotQuotationDesc;
 
 pub const IrCodegenError = error{
@@ -87,6 +91,7 @@ pub const NotCompilableReason = enum {
     row_binding_overflow,
     quotation_slot_overflow,
     indexed_access_into_row,
+    nested_definition,
     unknown_reason,
 
     pub fn code(self: NotCompilableReason) []const u8 {
@@ -109,6 +114,7 @@ pub const NotCompilableReason = enum {
             .quotation_slot_overflow => "NC.16",
             .indexed_access_into_row => "NC.17",
             .unknown_reason => "NC.18",
+            .nested_definition => "NC.19",
         };
     }
 
@@ -132,6 +138,7 @@ pub const NotCompilableReason = enum {
             .quotation_slot_overflow => std.fmt.comptimePrint("word has more quotation parameters with concrete effects than the compiler can track ({d})", .{max_quotation_slots}),
             .indexed_access_into_row => "indexed stack access targets the symbolic row region",
             .unknown_reason => "compilation failed without a categorized reason",
+            .nested_definition => "defines a helper word inside its body that AOT compilation cannot discover",
         };
     }
 
@@ -155,6 +162,7 @@ pub const NotCompilableReason = enum {
             .quotation_slot_overflow => "simplify the word to use fewer quotation parameters",
             .indexed_access_into_row => "only literal depths into known stack slots above the row are supported",
             .unknown_reason => "diagnostic gap; please report",
+            .nested_definition => "move the helper into a private{ } block at module scope",
         };
     }
 };
@@ -173,6 +181,11 @@ pub const QuotationFallbackWarning = struct {
 pub const UncompiledWord = struct {
     name: []const u8,
     reason: NotCompilableReason,
+    /// Set when the word fails because it defines a helper word inside its own
+    /// body that AOT compilation cannot discover. Names that helper so the
+    /// build diagnostic can point at it and recommend a `private{ }` block.
+    /// Borrows from the word's instruction stream.
+    nested_definition: ?[]const u8 = null,
 };
 
 pub const PreludeStats = struct {
@@ -2934,6 +2947,32 @@ fn resetStackToPhysicalPreservingRows(stack: []StackEntry, sp: usize) void {
     }
 }
 
+/// Settle the abstract stack after a concrete-arity op (i.e., consuming `inputs`,
+/// producing `outputs`) that may sit above or reach into a row_region at slot 0.
+///
+/// With no row present this is a plain reset to physical layout.
+///
+/// With a row at slot 0 and an op that consumes only the concrete entries above it,
+/// the row is preserved so subsequent ops keep compiling against it. When the op
+/// reaches into the row, it consumes at least as many entries as sit above the row,
+/// and its effect on the opaque region cannot be modeled. The abstract stack resyncs
+/// to the live runtime stack with a fresh row, matching how a row-introducing call
+/// collapses the stack.
+fn settleRowAwareStack(state: *CompileState, stack: []StackEntry, sp: *usize, inputs: usize, outputs: usize) void {
+    const sp_before = sp.*;
+    const had_row = sp_before > 0 and stack[0].isRowRegion();
+    const reaches_row = had_row and inputs >= sp_before;
+    sp.* = sp_before - inputs + outputs;
+    if (reaches_row) {
+        reloadBaseAfterDynamicCall(state);
+        sp.* = 1;
+    } else if (had_row) {
+        resetStackToPhysicalPreservingRows(stack, sp.*);
+    } else {
+        resetStackToPhysical(stack, sp.*);
+    }
+}
+
 /// Compare symbolic shapes of two stack states after flushToPhysicalStack.
 /// Returns true iff both have the same depth AND every position that is a
 /// row_region in either stack is a row_region with the same RowId in the
@@ -3241,13 +3280,44 @@ fn emitResolvedNativeCallback(
         emitNativeWordCall(state, ctx_val, name, resolved, line);
 
         if (exitFallsThrough(state.exit_kind)) {
-            sp.* = sp.* - resolved.input_count + resolved.output_count;
-            resetStackToPhysical(stack, sp.*);
+            settleRowAwareStack(state, stack, sp, resolved.input_count, resolved.output_count);
         }
     } else {
         state.not_compilable_reason = .unresolvable_word;
         return IrCodegenError.NotCompilable;
     }
+}
+
+/// Emit a word call whose effect on the abstract stack cannot be modeled, as an
+/// opaque dynamic call: flush the abstract stack to physical memory, emit the
+/// call, then collapse the abstract stack to a fresh `row_region` so subsequent
+/// instructions above the region keep compiling. Used both for native callees
+/// with unresolved row-variable effects and for runtime-depth indexed stack ops.
+/// Returns true when compilation should `continue` (the call falls through) and
+/// false when it diverged and the caller should `break`.
+fn emitDynamicRowFallback(
+    state: *CompileState,
+    stack: []StackEntry,
+    sp: *usize,
+    name: []const u8,
+    resolved: ResolvedWord,
+    line: usize,
+) IrCodegenError!bool {
+    try materializeQuotations(state, stack, sp.*);
+    flushToPhysicalStack(state, stack, sp.*);
+    const ctx_val = emitCallbackPreamble(state, sp.*);
+    if (resolved.is_native) {
+        emitNativeWordCall(state, ctx_val, name, resolved, line);
+    } else {
+        emitAotWordCall(state, ctx_val, name, resolved, line);
+    }
+    if (exitFallsThrough(state.exit_kind)) {
+        reloadBaseAfterDynamicCall(state);
+        sp.* = 1;
+        stack[0] = .{ .row_region = state.nextRowId() };
+        return true;
+    }
+    return false;
 }
 
 /// Emit a polymorphic struct native call (make-struct-instance,
@@ -3328,8 +3398,7 @@ fn emitStructNativeCall(
     emitNativeWordCall(state, ctx_val, name, resolved, line);
 
     if (exitFallsThrough(state.exit_kind)) {
-        sp.* = sp.* - effective_in + effective_out;
-        resetStackToPhysical(stack, sp.*);
+        settleRowAwareStack(state, stack, sp, effective_in, effective_out);
     }
 }
 
@@ -4270,12 +4339,27 @@ fn compileInstructions(
                     sp.* += 1;
                 } else if (std.mem.eql(u8, name, "drop")) {
                     if (sp.* < 1) return IrCodegenError.StackUnderflow;
-                    // Discarding an owning slot: release its backing. Scalars
-                    // tracked as typed refs never alias a backing.
-                    if (stack[sp.* - 1] == .raw_at_slot) {
-                        emitReleaseSlot(state, stack[sp.* - 1].raw_at_slot);
+                    if (stack[sp.* - 1] == .row_region and state.resolver != null) {
+                        // The row stands for an unknown number of live values
+                        // and its top is the live physical top. Pop exactly one
+                        // through the native and keep the row, rather than
+                        // discarding the whole region -- which would leave a
+                        // following drop with nothing and underflow the word.
+                        try emitResolvedNativeCallback(state, name, stack, sp, instr.line);
+                    } else {
+                        // Discarding an owning slot: release its backing. Scalars
+                        // tracked as typed refs never alias a backing.
+                        if (stack[sp.* - 1] == .raw_at_slot) {
+                            emitReleaseSlot(state, stack[sp.* - 1].raw_at_slot);
+                        } else if (stack[sp.* - 1] == .row_region) {
+                            // The row's top is the live physical top, so release
+                            // it here rather than leaking its backing; the
+                            // abstract position maps through liveSlotAddr to that
+                            // slot.
+                            emitReleaseSlot(state, sp.* - 1);
+                        }
+                        sp.* -= 1;
                     }
-                    sp.* -= 1;
                 } else if (std.mem.eql(u8, name, "swap")) {
                     if (sp.* < 2) return IrCodegenError.StackUnderflow;
                     const top = stack[sp.* - 1];
@@ -5160,11 +5244,17 @@ fn compileInstructions(
 
                     if (is_get) {
                         // get: pops 1 param, pushes 1 value (net 0)
-                        resetStackToPhysical(stack, sp.*);
+                        settleRowAwareStack(state, stack, sp, 1, 1);
                     } else {
-                        // with-parameter: body quotation has unknown stack effects
-                        sp.* -= 3;
-                        state.dynamic_call_emitted = true;
+                        // NOTE(ripta): with-parameter: The body quotation's row-variable output
+                        //              makes the stack opaque after the call. Collapse to a fresh
+                        //              row_region so instructions that consume the body's result
+                        //              keep compiling above it.
+                        if (exitFallsThrough(state.exit_kind)) {
+                            reloadBaseAfterDynamicCall(state);
+                            sp.* = 1;
+                            stack[0] = .{ .row_region = state.nextRowId() };
+                        }
                     }
                 } else if (isIteratorOp(name)) {
                     const opcode = iteratorOpcodeFromName(name).?;
@@ -5187,8 +5277,7 @@ fn compileInstructions(
                     const call_result = c._ir_CALL_2(ctx, c.IR_I32, state.iterator_fn, ctx_val, opcode_const);
                     emitCallbackPostCheck(state, call_result, call_result, null, .none);
 
-                    sp.* = sp.* - effects.inputs + effects.outputs;
-                    resetStackToPhysical(stack, sp.*);
+                    settleRowAwareStack(state, stack, sp, effects.inputs, effects.outputs);
                 } else if (
                 // oh, yuck
                 state.self_name != null and
@@ -5330,30 +5419,43 @@ fn compileInstructions(
                         return IrCodegenError.NotCompilable;
                     };
 
-                    // Indexed stack ops: reject when the literal depth targets the symbolic row interior.
-                    // When a row_region exists and the access is legal, do a compile-time symbolic rewrite
-                    // instead of the native callback, which would lose the row_region.
+                    // Indexed stack ops: a literal depth either rewrites the
+                    // abstract stack in place over a row, or rejects when it
+                    // targets the row interior. A runtime depth has no literal to
+                    // inspect, so emit the native op against the live stack and
+                    // collapse to a row_region: the native addresses the slot from
+                    // the runtime `n`, performs the shuffle, and raises the same
+                    // out-of-range error the interpreter does.
                     if (isIndexedStackOp(name)) {
-                        const depth = extractPrecedingLiteralDepth(instructions, idx) orelse {
-                            state.not_compilable_reason = .indexed_access_into_row;
-                            return IrCodegenError.NotCompilable;
-                        };
-                        // The depth argument is on top of the abstract stack.
-                        // After popping it, the deepest position the operation
-                        // can touch is sp - 2 - depth (0-indexed from bottom).
-                        if (sp.* >= 2 and depth <= sp.* - 2) {
-                            const target = sp.* - 2 - depth;
-                            if (findRowRegionIndex(stack, sp.*)) |row_idx| {
-                                if (target <= row_idx) {
-                                    state.not_compilable_reason = .indexed_access_into_row;
-                                    return IrCodegenError.NotCompilable;
+                        if (extractPrecedingLiteralDepth(instructions, idx)) |depth| {
+                            // The depth argument is on top of the abstract stack.
+                            // After popping it, the deepest position the operation
+                            // can touch is sp - 2 - depth (0-indexed from bottom).
+                            if (sp.* >= 2 and depth <= sp.* - 2) {
+                                const target = sp.* - 2 - depth;
+                                if (findRowRegionIndex(stack, sp.*)) |row_idx| {
+                                    if (target <= row_idx) {
+                                        state.not_compilable_reason = .indexed_access_into_row;
+                                        return IrCodegenError.NotCompilable;
+                                    }
+                                    // Row exists but access targets known slots.
+                                    // Rewrite the StackEntry array directly
+                                    // instead of calling the native function.
+                                    try rewriteIndexedStackOp(state, name, stack, sp, depth);
+                                    continue;
                                 }
-                                // Row exists but access targets known slots.
-                                // Rewrite the StackEntry array directly
-                                // instead of calling the native function.
-                                try rewriteIndexedStackOp(state, name, stack, sp, depth);
+                            }
+                            // Literal depth with no row: fall through to the
+                            // general native emission, which resets the abstract
+                            // stack to mirror the physically-rearranged stack.
+                        } else if (state.aot_mode) {
+                            if (try emitDynamicRowFallback(state, stack, sp, name, resolved, instr.line)) {
                                 continue;
                             }
+                            break;
+                        } else {
+                            state.not_compilable_reason = .indexed_access_into_row;
+                            return IrCodegenError.NotCompilable;
                         }
                     }
 
@@ -5390,18 +5492,7 @@ fn compileInstructions(
                             // `compound_uncompiled` is non-zero. The static cross-check in
                             // `AotFallbackStaticCheck` guards the classification contract by
                             // comparing the build-time inventory against the assembled C.
-                            try materializeQuotations(state, stack, sp.*);
-                            flushToPhysicalStack(state, stack, sp.*);
-                            const ctx_val = emitCallbackPreamble(state, sp.*);
-                            if (resolved.is_native) {
-                                emitNativeWordCall(state, ctx_val, name, resolved, instr.line);
-                            } else {
-                                emitAotWordCall(state, ctx_val, name, resolved, instr.line);
-                            }
-                            if (exitFallsThrough(state.exit_kind)) {
-                                reloadBaseAfterDynamicCall(state);
-                                sp.* = 1;
-                                stack[0] = .{ .row_region = state.nextRowId() };
+                            if (try emitDynamicRowFallback(state, stack, sp, name, resolved, instr.line)) {
                                 continue;
                             }
                             break;
@@ -5437,17 +5528,7 @@ fn compileInstructions(
 
                         if (exitFallsThrough(state.exit_kind)) {
                             // Adjust abstract stack by specialized effect
-                            const had_row = sp.* > 0 and stack[0].isRowRegion();
-                            sp.* = sp.* - effective_in + effective_out;
-                            if (had_row and sp.* == 0) {
-                                // The call consumed all known entries above
-                                // the row_region. Reload physical sp and
-                                // keep the row_region for subsequent code.
-                                reloadBaseAfterDynamicCall(state);
-                                sp.* = 1;
-                            } else {
-                                resetStackToPhysical(stack, sp.*);
-                            }
+                            settleRowAwareStack(state, stack, sp, effective_in, effective_out);
                         }
                     } else if (state.aot_mode and resolved.bounded_constraint != null and state.aot_slot_maps != null) {
                         // AOT bounded generic dispatch: emit the slot-indexed
@@ -5469,14 +5550,7 @@ fn compileInstructions(
                         }
 
                         if (exitFallsThrough(state.exit_kind)) {
-                            const had_row = sp.* > 0 and stack[0].isRowRegion();
-                            sp.* = sp.* - effective_in + effective_out;
-                            if (had_row and sp.* == 0) {
-                                reloadBaseAfterDynamicCall(state);
-                                sp.* = 1;
-                            } else {
-                                resetStackToPhysical(stack, sp.*);
-                            }
+                            settleRowAwareStack(state, stack, sp, effective_in, effective_out);
                         }
                     } else if (state.aot_mode) {
                         // AOT mode: direct call by name or interpreter fallback.
@@ -5500,14 +5574,7 @@ fn compileInstructions(
                         }
 
                         if (exitFallsThrough(state.exit_kind)) {
-                            const had_row = sp.* > 0 and stack[0].isRowRegion();
-                            sp.* = sp.* - effective_in + effective_out;
-                            if (had_row and sp.* == 0) {
-                                reloadBaseAfterDynamicCall(state);
-                                sp.* = 1;
-                            } else {
-                                resetStackToPhysical(stack, sp.*);
-                            }
+                            settleRowAwareStack(state, stack, sp, effective_in, effective_out);
                         }
                     } else if (resolved.bounded_constraint != null) {
                         // Bounded generic dispatch: emit the helper that
@@ -5531,14 +5598,7 @@ fn compileInstructions(
                         }
 
                         if (exitFallsThrough(state.exit_kind)) {
-                            const had_row = sp.* > 0 and stack[0].isRowRegion();
-                            sp.* = sp.* - effective_in + effective_out;
-                            if (had_row and sp.* == 0) {
-                                reloadBaseAfterDynamicCall(state);
-                                sp.* = 1;
-                            } else {
-                                resetStackToPhysical(stack, sp.*);
-                            }
+                            settleRowAwareStack(state, stack, sp, effective_in, effective_out);
                         }
                     } else {
                         // Compound word: dispatch table indirect call
@@ -5606,8 +5666,7 @@ fn compileInstructions(
                             }
 
                             // Adjust abstract stack based on specialized effect
-                            sp.* = sp.* - effective_in + effective_out;
-                            resetStackToPhysical(stack, sp.*);
+                            settleRowAwareStack(state, stack, sp, effective_in, effective_out);
                         }
                     }
                 }
@@ -5815,6 +5874,60 @@ fn preScanInstructions(
             },
         }
     }
+}
+
+/// Whether `target` is defined by a nested `name: [ ... ] ;` statement inside
+/// this flat body. `nativeSemicolon` pops the body quotation then the name
+/// symbol, so a nested definition reads as `push_literal symbol(name)` ...
+/// `push_literal quotation(body)` ... `call_word ";"`; the defined name is the
+/// most recent symbol literal before that `;`, since the quotation, marker, and
+/// doc pushes in between are not symbols. The pending name resets at each `;` so
+/// it never leaks across definition statements.
+fn isNestedDefinedName(instructions: []const Instruction, target: []const u8) bool {
+    var pending_name: ?[]const u8 = null;
+    for (instructions) |instr| {
+        switch (instr.op) {
+            .push_literal => |val| {
+                if (val == .symbol) pending_name = val.symbol;
+            },
+            .call_word, .call_word_direct => {
+                const cname = instr.op.callTargetName() orelse continue;
+                if (std.mem.eql(u8, cname, ";")) {
+                    if (pending_name) |pn| {
+                        if (std.mem.eql(u8, pn, target)) return true;
+                    }
+                    pending_name = null;
+                }
+            },
+        }
+    }
+    return false;
+}
+
+/// Find a callee in `instructions` that is defined by a nested `;` statement in
+/// the same body and is not resolvable in the AOT compilation set. Returns the
+/// helper's name, or null when the word's failure is not a nested-definition
+/// case. Drives the build diagnostic that names the helper and recommends a
+/// `private{ }` block. The returned slice borrows from the instruction stream.
+fn findUndiscoverableNestedDef(
+    instructions: []const Instruction,
+    resolver: ?WordResolver,
+) ?[]const u8 {
+    for (instructions) |instr| {
+        switch (instr.op) {
+            .call_word, .call_word_direct => {
+                const name = instr.op.callTargetName() orelse continue;
+                if (std.mem.eql(u8, name, ";")) continue;
+                if (isSupportedOp(name) or isStackOp(name)) continue;
+                if (resolver) |res| {
+                    if (res.resolve(name, res.user_data) != null) continue;
+                }
+                if (isNestedDefinedName(instructions, name)) return name;
+            },
+            .push_literal => {},
+        }
+    }
+    return null;
 }
 
 /// Compile a word's instruction sequence into native code via the ir JIT.
@@ -7555,8 +7668,16 @@ pub fn emitProgramC(
         var uncompiled: std.ArrayListUnmanaged(UncompiledWord) = .{};
         for (words) |w| {
             if (!w.is_prelude and !actually_compiled.contains(w.word_id)) {
-                const reason = failure_reasons.get(w.name) orelse .unknown_reason;
-                try uncompiled.append(allocator, .{ .name = w.name, .reason = reason });
+                if (findUndiscoverableNestedDef(w.instructions, resolver)) |nested| {
+                    try uncompiled.append(allocator, .{
+                        .name = w.name,
+                        .reason = .nested_definition,
+                        .nested_definition = nested,
+                    });
+                } else {
+                    const reason = failure_reasons.get(w.name) orelse .unknown_reason;
+                    try uncompiled.append(allocator, .{ .name = w.name, .reason = reason });
+                }
             }
         }
         if (uncompiled.items.len > 0) {
@@ -7747,6 +7868,7 @@ pub fn emitProgramC(
     try out.appendSlice(allocator, "extern int32_t jitPicTopTagsMatch(uintptr_t ctx, uintptr_t tag_a, uintptr_t tag_b);\n");
     try out.appendSlice(allocator, "extern int32_t jitPicDispatch(uintptr_t ctx, uintptr_t word_id, uintptr_t tag_a, uintptr_t tag_b);\n");
     try out.appendSlice(allocator, "extern int32_t jitNativeWordCall(uintptr_t ctx, uintptr_t word_id, uintptr_t line);\n");
+    try out.appendSlice(allocator, aot_direct_native_externs);
     try out.appendSlice(allocator, "extern int32_t jitRefreshStack(uintptr_t jit_ctx);\n");
     try out.appendSlice(allocator, "extern int32_t jitRetainSlot(uintptr_t value_ptr);\n");
     try out.appendSlice(allocator, "extern int32_t jitReleaseSlot(uintptr_t value_ptr);\n");
@@ -9045,6 +9167,15 @@ fn emitInlineDispatchTableCheck(
 fn emitNativeWordCall(state: *CompileState, ctx_val: c.ir_ref, name: []const u8, resolved: ResolvedWord, line: usize) void {
     const ictx = state.ctx;
     if (state.aot_mode) {
+        // Concrete-arity container natives compile to a direct call into a
+        // linked wrapper symbol instead of the runtime-resolving
+        // `jitNativeWordCall`, so they emit no interpreter fallback.
+        if (aotDirectWrapperSymbol(name)) |symbol| {
+            const callee_fn = c.ir_const_func(ictx, c.ir_str(ictx, symbol.ptr), state.aot_proto_1arg);
+            const call_result = c._ir_CALL_1(ictx, c.IR_I32, callee_fn, ctx_val);
+            emitCallbackPostCheck(state, call_result, state.error_propagate_status, if (resolved.never_returns) state.error_propagate_status else null, .none);
+            return;
+        }
         const word_id_const = c.ir_const_addr(ictx, resolved.word_id);
         const line_const = c.ir_const_addr(ictx, line);
         state.noteAotFallbackEmission(.native, name, resolved.word_id, line);
@@ -9617,6 +9748,80 @@ export fn jitPicTopTagsMatch(ctx_raw: usize, tag_a_raw: usize, tag_b_raw: usize)
     const actual_b = @intFromEnum(std.meta.activeTag(items[items.len - 1]));
     return if (actual_a == tag_a_raw and actual_b == tag_b_raw) 1 else 0;
 }
+
+/// A native word that AOT codegen invokes through a directly-linked
+/// `callconv(.c)` wrapper rather than the runtime-resolving
+/// `jitNativeWordCall`. The wrapper calls the same native the interpreter
+/// uses, so the emitted call carries no interpreter fallback and survives the
+/// zero-fallback interpreter-free class, where the dispatch table the word_id
+/// lookup needs is stripped from the binary. Covers the concrete-arity
+/// container construction, mutation, and access natives plus the runtime-depth
+/// indexed stack ops; each is a plain native that does its own internal type
+/// handling and bounds checking, so a direct call is complete on its own.
+const AotDirectNative = struct {
+    name: []const u8,
+    symbol: []const u8,
+    func: NativeFn,
+};
+
+const aot_direct_natives = [_]AotDirectNative{
+    .{ .name = "make-mutable-map", .symbol = "onez_native_make_mutable_map", .func = data_structures.nativeMakeMutableMap },
+    .{ .name = "make-vector", .symbol = "onez_native_make_vector", .func = data_structures.nativeMakeVector },
+    .{ .name = "@set!", .symbol = "onez_native_at_set_mut", .func = data_structures.nativeAtSetMut },
+    .{ .name = "@set", .symbol = "onez_native_at_set", .func = associative.nativeAtSet },
+    .{ .name = "@get", .symbol = "onez_native_at_get", .func = associative.nativeAtGet },
+    // `drop` over an opaque row region pops one live value through the native
+    // and keeps the row, so the call must link without a fallback too.
+    .{ .name = "drop", .symbol = "onez_native_drop", .func = stack_prims.nativeDrop },
+    // Runtime-depth indexed stack ops: codegen emits these against the live
+    // stack when the depth is not a folded literal (e.g. `drop-at` -> `<rot-n`).
+    .{ .name = "<rot-n", .symbol = "onez_native_rot_up", .func = stack_prims.nativeRotUp },
+    .{ .name = "rot-n>", .symbol = "onez_native_rot_down", .func = stack_prims.nativeRotDown },
+    .{ .name = "pick-n", .symbol = "onez_native_pick_n", .func = stack_prims.nativePickN },
+    .{ .name = "nip-n", .symbol = "onez_native_nip_n", .func = stack_prims.nativeNipN },
+};
+
+/// The AOT-direct wrapper symbol for `name`, or null if the word is not in the
+/// directly-linked set and must route through `jitNativeWordCall`.
+fn aotDirectWrapperSymbol(name: []const u8) ?[]const u8 {
+    for (aot_direct_natives) |entry| {
+        if (std.mem.eql(u8, entry.name, name)) return entry.symbol;
+    }
+    return null;
+}
+
+/// Build the wrapper body for one AOT-direct native. Mirrors `jitNativeCall`:
+/// cast the raw context, call the native, and map a Zig error into the
+/// standard i32 status code so `emitCallbackPostCheck` can propagate it.
+fn AotDirectWrapper(comptime func: NativeFn) type {
+    return struct {
+        fn call(ctx_raw: usize) callconv(.c) i32 {
+            if (ctx_raw == 0) return 1;
+            const ctx: *Context = @ptrFromInt(ctx_raw);
+            func(ctx) catch |err| {
+                ctx.jit_pending_error = err;
+                return 2;
+            };
+            return 0;
+        }
+    };
+}
+
+comptime {
+    for (aot_direct_natives) |entry| {
+        @export(&AotDirectWrapper(entry.func).call, .{ .name = entry.symbol });
+    }
+}
+
+/// `extern` declarations for the AOT-direct wrapper symbols, emitted into the
+/// generated C preamble so direct calls to them resolve at link time.
+const aot_direct_native_externs = blk: {
+    var s: []const u8 = "";
+    for (aot_direct_natives) |entry| {
+        s = s ++ "extern int32_t " ++ entry.symbol ++ "(uintptr_t ctx);\n";
+    }
+    break :blk s;
+};
 
 export fn jitNativeCall(ctx_raw: usize, fn_ptr_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
@@ -13719,6 +13924,7 @@ test "row_region is distinct from other StackEntry variants" {
 
 test "call with no concrete effect inserts row_region and compiles" {
     // ( x quot -- )  body: call
+    //
     // No stack effect annotation, so quotation_slots is empty. The call
     // inserts row_region instead of setting dynamic_call_emitted, and the
     // word compiles successfully via the row_region finalization path.
@@ -13729,6 +13935,7 @@ test "call with no concrete effect inserts row_region and compiles" {
 
 test "push after row_region compiles successfully" {
     // ( x quot -- )  body: call 42
+    //
     // After call inserts row_region, the push_literal for 42 succeeds
     // because it operates above the opaque region.
     const instrs = makeInstructions(.{ "call", @as(i64, 42) });
@@ -13738,6 +13945,7 @@ test "push after row_region compiles successfully" {
 
 test "row_region with row-variable quotation effect compiles" {
     // ( ..a quot: ( ..x -- ..y ) -- )  body: call
+    //
     // Row-variable effect means buildQuotationSlotMap produces no entry;
     // call inserts row_region and the word compiles.
     const nested = StackEffect{
@@ -13758,6 +13966,7 @@ test "row_region with row-variable quotation effect compiles" {
 
 test "push after row_region then drop compiles" {
     // ( x quot -- )  body: call 42 drop
+    //
     // After call inserts row_region, push 42 adds above it, then drop
     // removes it. The row_region remains but sp is back to 1.
     const instrs = makeInstructions(.{ "call", @as(i64, 42), "drop" });
@@ -13767,6 +13976,7 @@ test "push after row_region then drop compiles" {
 
 test "multiple pushes above row_region compile" {
     // ( x quot -- )  body: call 1 2 3
+    //
     // Stacking values above the row_region succeeds.
     const instrs = makeInstructions(.{ "call", @as(i64, 1), @as(i64, 2), @as(i64, 3) });
     const result = try compileWord(&instrs, 2, 0, null, null, null, null, null);
@@ -13775,10 +13985,43 @@ test "multiple pushes above row_region compile" {
 
 test "dup on row_region entry returns NotCompilable" {
     // ( x quot -- )  body: call dup
+    //
     // After call inserts row_region at slot 0 with sp=1, dup tries to
     // copy slot 0 (the row_region) which returns NotCompilable.
     const instrs = makeInstructions(.{ "call", "dup" });
     const result = compileWord(&instrs, 2, 0, null, null, null, null, null);
+    try testing.expectError(IrCodegenError.NotCompilable, result);
+}
+
+test "with-parameter value-producing body inserts row_region and compiles" {
+    // ( value param quot -- )  body: with-parameter 42
+    //
+    // with-parameter's body has a row-variable output, so the call collapses
+    // the abstract stack to a row_region instead of abandoning compilation.
+    // The trailing push then compiles above the region, where it previously
+    // failed NC.5 (post_dynamic_call).
+    const instrs = makeInstructions(.{ "with-parameter", @as(i64, 42) });
+    const result = try compileWord(&instrs, 3, 0, null, null, null, null, null);
+    defer result.jit_buf.deinit();
+}
+
+test "push above row_region after with-parameter then drop compiles" {
+    // ( value param quot -- )  body: with-parameter 42 drop
+    //
+    // Stacking a value above the row_region the with-parameter left and then
+    // dropping it back compiles.
+    const instrs = makeInstructions(.{ "with-parameter", @as(i64, 42), "drop" });
+    const result = try compileWord(&instrs, 3, 0, null, null, null, null, null);
+    defer result.jit_buf.deinit();
+}
+
+test "dup on row_region entry left by with-parameter returns NotCompilable" {
+    // ( value param quot -- )  body: with-parameter dup
+    //
+    // After with-parameter inserts row_region at slot 0 with sp=1, dup tries
+    // to copy the row_region entry itself, which returns NotCompilable.
+    const instrs = makeInstructions(.{ "with-parameter", "dup" });
+    const result = compileWord(&instrs, 3, 0, null, null, null, null, null);
     try testing.expectError(IrCodegenError.NotCompilable, result);
 }
 

@@ -1,0 +1,2 @@
+PASS: a case timeout below the global timeout does not lower it
+Stack: [ ]

@@ -1,1 +1,2 @@
 --no-show-stack
+--case-timeout=30

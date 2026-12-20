@@ -233,7 +233,7 @@ pub fn build(b: *std.Build) void {
     update_golden_step.dependOn(&install_toy_shared.step);
     var update_files = b.addUpdateSourceFiles();
 
-    case_library_installs = b.allocator.dupe(*std.Build.Step, &.{ &install_toy_shared.step }) catch @panic("OOM");
+    case_library_installs = b.allocator.dupe(*std.Build.Step, &.{&install_toy_shared.step}) catch @panic("OOM");
     addIntegrationTests(b, exe, test_case_helper, integration_test_step, &update_files, &integration_status_files, test_entries, has_diff, false, test_case_timeout_secs, verbose_test_reporting, slow_test_threshold_ms, test_filter, test_threads);
     if (verbose_test_reporting) addVerboseSummary(b, test_case_helper, integration_test_step, "integration", integration_status_files.items);
 
@@ -921,16 +921,30 @@ fn hasThreadsFlag(flags_lines: ?[]const u8) bool {
     return false;
 }
 
-fn testTimeoutSeconds(flags_lines: ?[]const u8) ?u32 {
-    const fl = flags_lines orelse return null;
+const case_timeout_flag = "--case-timeout=";
+
+/// The harness budget for one case, in seconds. A `.flags` sidecar raises it with `--case-timeout=N` and can never
+/// lower it: CI runs with a larger global timeout than a local run, and a sidecar sized for a local run must not cut
+/// CI's budget.
+///
+/// `--test-timeout=N` is 1z's own watchdog, which some tests set low on purpose to exercise it. The wrapper has to
+/// outlast that watchdog, so a larger watchdog value raises the budget too.
+fn caseTimeoutSeconds(flags_lines: ?[]const u8, flags_path: []const u8, global_secs: u32) u32 {
+    var budget = global_secs;
+    const fl = flags_lines orelse return budget;
     var flag_iter = std.mem.splitScalar(u8, fl, '\n');
     while (flag_iter.next()) |flag| {
         const trimmed = std.mem.trim(u8, flag, " \t\r");
-        if (std.mem.startsWith(u8, trimmed, "--test-timeout=")) {
-            return std.fmt.parseInt(u32, trimmed["--test-timeout=".len..], 10) catch null;
+        if (std.mem.startsWith(u8, trimmed, case_timeout_flag)) {
+            const secs = std.fmt.parseInt(u32, trimmed[case_timeout_flag.len..], 10) catch
+                std.debug.panic("{s}: `{s}` needs a whole number of seconds", .{ flags_path, trimmed });
+            budget = @max(budget, secs);
+        } else if (std.mem.startsWith(u8, trimmed, "--test-timeout=")) {
+            const secs = std.fmt.parseInt(u32, trimmed["--test-timeout=".len..], 10) catch continue;
+            budget = @max(budget, secs);
         }
     }
-    return null;
+    return budget;
 }
 
 fn envFlagIsSet(b: *std.Build, name: []const u8) bool {
@@ -1043,7 +1057,7 @@ fn addIntegrationTests(
             b.fmt("eager integration: {s}", .{te.name_without_ext})
         else
             b.fmt("integration: {s}", .{te.name_without_ext});
-        const effective_timeout_secs = testTimeoutSeconds(te.flags_lines) orelse timeout_secs;
+        const effective_timeout_secs = caseTimeoutSeconds(te.flags_lines, te.flags_path, timeout_secs);
         const wrapper_timeout_secs = effective_timeout_secs +| 1;
         const test_run = if (te.direct_run)
             b.addRunArtifact(artifact)
@@ -1194,6 +1208,8 @@ const AotTestEntry = struct {
     build_flags_path: []const u8,
     env_entries: []const AotEnvEntry,
     env_path: []const u8,
+    flags_lines: ?[]const u8,
+    flags_path: []const u8,
 };
 
 fn collectAotTestEntries(b: *std.Build, aot_dir: *std.fs.Dir) ![]const AotTestEntry {
@@ -1338,6 +1354,16 @@ fn collectAotTestEntries(b: *std.Build, aot_dir: *std.fs.Dir) ![]const AotTestEn
             }
         } else |_| {}
 
+        // The `.flags` sidecar is parsed only for `--case-timeout=N`, which
+        // raises this test's run-wrapper timeout. The flags are not passed to
+        // the standalone binary, which takes no such argument.
+        var flags_lines: ?[]const u8 = null;
+        const flags_path = b.fmt("tests/aot/{s}.flags", .{name_without_ext});
+        if (aot_dir.openFile(b.fmt("{s}.flags", .{name_without_ext}), .{})) |file| {
+            defer file.close();
+            flags_lines = file.readToEndAlloc(b.allocator, 1024 * 1024) catch null;
+        } else |_| {}
+
         entries.append(b.allocator, .{
             .name_without_ext = name_without_ext,
             .file_path = file_path,
@@ -1367,6 +1393,8 @@ fn collectAotTestEntries(b: *std.Build, aot_dir: *std.fs.Dir) ![]const AotTestEn
             .build_flags_path = build_flags_path,
             .env_entries = env_entries.items,
             .env_path = env_path,
+            .flags_lines = flags_lines,
+            .flags_path = flags_path,
         }) catch return error.OutOfMemory;
     }
 
@@ -1596,13 +1624,20 @@ fn addAotTests(
         const chmod = b.addSystemCommand(&.{ "chmod", "+x" });
         chmod.addFileArg(aot_binary);
 
-        // Execute the compiled binary
+        // Execute the compiled binary. A `.flags` sidecar may raise this
+        // test's run-wrapper timeout via `--case-timeout=N`, and the wrapper
+        // gets the +1 buffer that the integration harness uses. Absent a
+        // sidecar the global per-case timeout is unchanged.
+        const run_timeout_secs = if (te.flags_lines != null)
+            caseTimeoutSeconds(te.flags_lines, te.flags_path, timeout_secs) +| 1
+        else
+            timeout_secs;
         const exec_label = b.fmt("aot run: {s}", .{te.name_without_ext});
         const exec_run = addWrappedCommand(
             b,
             helper,
             exec_label,
-            timeout_secs,
+            run_timeout_secs,
             verbose_test_reporting,
             slow_test_threshold_ms,
             null,
@@ -1615,6 +1650,7 @@ fn addAotTests(
         exec_run.expectExitCode(expected_exit);
         for (te.env_entries) |env| exec_run.setEnvironmentVariable(env.key, env.value);
         if (te.env_entries.len > 0) exec_run.addFileInput(b.path(te.env_path));
+        if (te.flags_lines != null) exec_run.addFileInput(b.path(te.flags_path));
 
         if (has_diff) {
             addGoldenDiff(b, test_step, exec_run.captureStdOut(), if (te.has_stdout_golden) te.stdout_golden_path else null, te.file_path);
@@ -1697,6 +1733,9 @@ fn addAotTests(
 // file path. Otherwise, a line matching a subcommand word
 // (run|eval|check|repl|version|fmt|build) sets the subcommand used by the
 // harness; if no such line is present, the harness defaults to `run`.
+//
+// A `--case-timeout=N` line belongs to the harness and never reaches `1z`,
+// in either mode. See caseTimeoutSeconds.
 fn configureIntegrationRun(
     b: *std.Build,
     run: *std.Build.Step.Run,
@@ -1738,6 +1777,7 @@ fn configureIntegrationRun(
                 const trimmed = std.mem.trim(u8, flag, " \t\r");
                 if (trimmed.len == 0) continue;
                 if (std.mem.eql(u8, trimmed, "@raw")) continue;
+                if (std.mem.startsWith(u8, trimmed, case_timeout_flag)) continue;
                 if (std.mem.eql(u8, trimmed, "{file}")) {
                     run.addFileArg(b.path(te.file_path));
                 } else {
@@ -1762,7 +1802,7 @@ fn configureIntegrationRun(
         run.addArg("--compile=eager");
     }
     if (!hasTestTimeoutFlag(te.flags_lines)) {
-        run.addArg(b.fmt("--test-timeout={d}", .{timeout_secs}));
+        run.addArg(b.fmt("--test-timeout={d}", .{caseTimeoutSeconds(te.flags_lines, te.flags_path, timeout_secs)}));
     }
     if (!hasThreadsFlag(te.flags_lines) and !std.mem.eql(u8, test_threads, "auto")) {
         run.addArg(b.fmt("--threads={s}", .{test_threads}));
@@ -1775,6 +1815,7 @@ fn configureIntegrationRun(
             if (std.mem.eql(u8, trimmed_flag, "--no-show-stack")) continue;
             if (std.mem.eql(u8, trimmed_flag, "--no-jit")) continue;
             if (std.mem.eql(u8, trimmed_flag, "@raw")) continue;
+            if (std.mem.startsWith(u8, trimmed_flag, case_timeout_flag)) continue;
             if (isSubcommandWord(trimmed_flag)) continue;
             run.addArg(trimmed_flag);
         }
