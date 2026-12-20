@@ -1,4 +1,4 @@
-.PHONY: all build release run fmt test test-threads-1 test-threads-auto unit-test embed-stdlib-test integration-test lib-test eager-test fmt-test leak-goldens-check lsp-test aot-test aot-run aot-interpreter-strip-check aot-line-directives-check aot-asm-name-check aot-symbol-verify aot-symbol-verify-linux bail-stats ir-check ir-check-upstream ir-vendor update-golden update-fmt-golden update-aot-golden update-lsp-golden benchmark benchmark-fib benchmark-quotation benchmark-ffi-gen-filter benchmark-word-resolution profiles build-example clean help docs docker-build docker-test freestanding-build baremetal-riscv64-test
+.PHONY: all branch-info build release run fmt test test-threads-1 test-threads-auto unit-test embed-stdlib-test integration-test lib-test eager-test fmt-test leak-goldens-check lsp-test aot-test aot-run aot-interpreter-strip-check aot-line-directives-check aot-asm-name-check aot-symbol-verify aot-symbol-verify-linux bail-stats ir-check ir-check-upstream ir-vendor update-golden update-fmt-golden update-aot-golden update-lsp-golden benchmark benchmark-fib benchmark-quotation benchmark-ffi-gen-filter benchmark-word-resolution profiles build-example clean help docs docker-build docker-test freestanding-build baremetal-riscv64-test unit-coverage integration-coverage coverage
 
 export DEVELOPER_DIR := /Library/Developer/CommandLineTools
 SHELL := /bin/bash
@@ -46,12 +46,28 @@ ZIG_CPU_ARG = $(if $(ZIG_CPU),-Dcpu=$(ZIG_CPU))
 JOBS ?= $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 ZIG_JOBS_ARG = -j$(JOBS)
 
+# Using kcov for code coverage. kcov's ptrace tracing is flaky on macOS under
+# heavy parallelism, so integration coverage runs at a reduced worker count and
+# retries any crashed file serially; raise COVERAGE_JOBS on Linux where kcov is
+# stable.
+KCOV ?= kcov
+COVERAGE_DIR ?= $(ZIG_PREFIX)/coverage
+KCOV_ARGS ?= --include-path=src
+COVERAGE_JOBS ?= 4
+
 all: build test
 
-build: ## Build the project (default)
+branch-info: ## Print branch, HEAD, and describe before building/testing
+	@if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
+		echo "[git] $$(git rev-parse --abbrev-ref HEAD) @ $$(git rev-parse --short HEAD) ($$(git describe --tags --always --dirty))"; \
+	else \
+		echo "[git] not in a git repository"; \
+	fi
+
+build: branch-info ## Build the project (default)
 	$(ZIG) build --prefix $(ZIG_PREFIX) $(ZIG_CPU_ARG)
 
-release: ## Build with optimizations
+release: branch-info ## Build with optimizations
 	$(ZIG) build --release=fast --prefix $(ZIG_PREFIX) $(ZIG_CPU_ARG)
 
 run: build ## Build and run the 1z interpreter
@@ -61,7 +77,7 @@ fmt: build ## Format zig and 1z source files
 	timeout $(TARGET_TIMEOUT) $(ZIG) fmt src/ build.zig
 	timeout $(TARGET_TIMEOUT) ./$(ZIG_PREFIX)/bin/1z fmt $$(find . \( -path './.zig-cache' -o -path './$(ZIG_PREFIX)' \) -prune -o -name '*.1z' -print)
 
-test: leak-goldens-check test-threads-1 test-threads-auto ## Run all tests under both --threads=1 and --threads=auto
+test: branch-info leak-goldens-check test-threads-1 test-threads-auto ## Run all tests under both --threads=1 and --threads=auto
 
 leak-goldens-check: ## Fail if any test golden has baked-in GPA leak text
 	@if grep -rl 'error(gpa)' tests/ --include='*.golden'; then \
@@ -95,6 +111,21 @@ unit-test: ## Run unit tests
 
 embed-stdlib-test: ## Run unit tests with -Dembed-stdlib=true
 	timeout $(TARGET_TIMEOUT) $(ZIG) build test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT) -Dembed-stdlib=true
+
+unit-coverage: ## Measure unit-test coverage with kcov (report under $(COVERAGE_DIR)/unit)
+	$(ZIG) build unit-test-bin --prefix $(ZIG_PREFIX) $(ZIG_CPU_ARG)
+	rm -rf $(COVERAGE_DIR)/unit $(COVERAGE_DIR)/combined
+	mkdir -p $(COVERAGE_DIR)/unit
+	$(KCOV) $(KCOV_ARGS) $(COVERAGE_DIR)/unit ./$(ZIG_PREFIX)/test/1z-unit-test
+	@pct=$$(grep -o '"percent_covered": "[0-9.]*"' $(COVERAGE_DIR)/unit/1z-unit-test/coverage.json | tail -1 | grep -o '[0-9.]*'); echo "Unit coverage: $${pct:-?}%, report at $(COVERAGE_DIR)/unit/index.html"
+
+integration-coverage: build ## Measure integration + formatter + lib coverage with kcov (report under $(COVERAGE_DIR)/integration; honors TEST_FILTER)
+	ONEZ=./$(ZIG_PREFIX)/bin/1z KCOV='$(KCOV)' KCOV_ARGS='$(KCOV_ARGS)' COVERAGE_DIR='$(COVERAGE_DIR)' JOBS=$(COVERAGE_JOBS) TEST_CASE_TIMEOUT=$(TEST_CASE_TIMEOUT) TEST_FILTER='$(TEST_FILTER)' scripts/coverage-integration.sh
+
+coverage: unit-coverage integration-coverage ## Measure combined unit + integration coverage (report under $(COVERAGE_DIR)/combined)
+	rm -rf $(COVERAGE_DIR)/combined
+	$(KCOV) --merge $(COVERAGE_DIR)/combined $(COVERAGE_DIR)/unit $(COVERAGE_DIR)/integration
+	@pct=$$(grep -o '"percent_covered": "[0-9.]*"' $(COVERAGE_DIR)/combined/kcov-merged/coverage.json | tail -1 | grep -o '[0-9.]*'); echo "Combined coverage (union of both): $${pct:-?}%, report at $(COVERAGE_DIR)/combined/index.html"
 
 integration-test: ## Run integration tests
 	timeout $(TARGET_TIMEOUT) $(ZIG) build integration-test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT) $(TEST_FILTER_ARG)
