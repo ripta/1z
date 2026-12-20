@@ -1,13 +1,23 @@
-\ lib/http.1z - HTTP/1.0 library
+\ lib/net/http.1z - HTTP/1.1 server library.
+\
+\ Exposes a `request` value (wire-derived, socket-derived, and TLS-derived
+\ fields), a `response` value, and the `serve` entry point that accepts
+\ connections and dispatches them to a user-supplied `( stream request -- )`
+\ handler. `serve-static` serves a directory of files; routing lives in
+\ `lib/net/http/router.1z`. See `docs/guides/http.md` for an overview.
 
 use "strings" ;
 use "os/path" ;
 use "mimetype" ;
 use "net/server" ;
+use "data/url" ;
 
 EMalformedRequest: ( -- err: symbol ) [ malformed-request: ] ;
 
-request: struct{ method path version headers } ;
+request: struct{ method path query-string version headers
+  remote-addr remote-port server-name server-port
+  is-tls? tls-version tls-cipher
+} ;
 
 \\ Parse header lines from a stream into a hash with lowercased keys.
 read-headers: ( stream -- headers ) [
@@ -26,19 +36,82 @@ read-headers-loop: ( stream headers -- headers ) [
   ] if
 ] ;
 
-\\ Read and parse an HTTP request line and headers from a stream.
-\\ Returns a request struct with method, path, version, and headers hash.
-read-request: ( stream -- request ) [
+\ Split a request-target on the first `?` into a path and a query-string.
+\ A target with no `?` keeps the whole target as the path and yields an
+\ empty query-string. A target with `?` and an empty tail also yields an
+\ empty query-string.
+(split-target): ( target -- path query-string ) [
+  dup "?" split-once?
+  dup option:some?
+  [ option:some> nip
+    dup #first swap #last
+  ]
+  [ drop "" ]
+  if
+] ;
+
+\ Read the wire-derived portion of an HTTP request from a stream. Returns the
+\ five wire fields on the stack with `headers` on top. Used by `read-request`
+\ and the server-path dispatch.
+(read-request-wire): ( stream -- method path query-string version headers ) [
   dup stream-read-line
   dup f = [ f "unexpected EOF reading request line" EUnexpectedEOF make-error throw ] when
   " " split
   dup #len 3 < [ dup " " #join "malformed request line" EMalformedRequest make-error throw ] when
-  dup #first swap
-  dup 1 #nth swap
-  2 #nth
-  3 pick-n read-headers
+  dup 2 #nth
+  over 0 #nth
+  -rot>
+  swap 1 #nth (split-target)
+  <rot-
+  4 pick-n read-headers
+  5 drop-at
+] ;
+
+\\ Read and parse an HTTP request line and headers from a stream. The returned
+\\ request rides sentinel defaults for the socket-derived fields; the server
+\\ path overrides them when dispatching to a handler.
+read-request: ( stream -- request ) [
+  (read-request-wire)
+  "" 0 "" 0 f "" ""
   make-request
-  swap drop
+] ;
+
+\ Parse a single form-body segment into the accumulator hash. Empty
+\ segments are skipped. A non-empty segment without `=` becomes a bare
+\ key with an empty value.
+(parse-form-pair): ( form pair -- form ) [
+  dup #empty?
+  [ drop ]
+  [
+    dup "=" split-once?
+    dup option:some?
+    [ option:some> nip
+      dup #first decode(form) swap #last decode(form) @set
+    ]
+    [ drop
+      decode(form) "" @set
+    ]
+    if
+  ]
+  if
+] ;
+
+\\ Read and decode an application/x-www-form-urlencoded body of `length`
+\\ bytes from a stream. Returns a hash of decoded keys to decoded values.
+\\ Throws EUnexpectedEOF if the stream reaches EOF before `length` bytes
+\\ have been read; throws EInvalidArgument on malformed percent sequences.
+\\ Empty segments and pairs without `=` follow the WHATWG
+\\ application/x-www-form-urlencoded parser: empty segments are dropped;
+\\ a bare key produces an empty value.
+read-form: ( stream length -- form ) [
+  dup [ stream-read(exact) ] dip
+  over #len over =
+  [ drop bytes>
+    "&" split
+    H{ } [ (parse-form-pair) ] #reduce
+  ]
+  [ 2drop f "unexpected EOF reading form body" EUnexpectedEOF make-error throw ]
+  if
 ] ;
 
 response: struct{ status reason headers body } ;
@@ -77,10 +150,16 @@ format-headers-loop: ( headers keys accum -- string ) [
   ] if
 ] ;
 
+\\ First-line prefix that `send-response` emits in front of the status code
+\\ and reason phrase. Defaults to the HTTP/1.1 wire format. Parsed-CGI
+\\ consumers bind `"Status: "` around their handler invocation so the same
+\\ `send-response` call site produces a CGI-shaped status line instead.
+response-status-line-prefix: parameter{ [ "HTTP/1.1 " ] } ;
+
 \\ Write a complete HTTP response to a stream.
 \\ Builds the full response as a single string and writes it in one call.
 send-response: ( stream response -- ) [
-  "HTTP/1.1 " over status>> >string #append
+  response-status-line-prefix get over status>> >string #append
   " " #append over reason>> #append "\r\n" #append
   "Connection: close\r\n" #append
   "Content-Length: " #append over body>> #len >string #append "\r\n" #append
@@ -116,17 +195,57 @@ error-response: ( status reason message -- response ) [
   "text/plain; charset=utf-8" swap <response>
 ] ;
 
+\ Per-connection dispatch. Invoked by serve-loop with ( stream addr ) and the
+\ curried context ( server-host server-port user-handler ). Reads the wire
+\ request fields, populates the socket-derived fields from the addr and the
+\ server config, calls the user handler with ( stream request ), and closes
+\ the stream.
+(serve-dispatch): ( stream addr server-host server-port user-handler -- ) [
+  3 <rot-n             \ ( stream sh sp uh addr )
+  addr-host-port       \ ( stream sh sp uh rh rp )
+  5 pick-n             \ ( stream sh sp uh rh rp stream' )
+  (read-request-wire)  \ ( stream sh sp uh rh rp m p q v h )
+  6 pick-n             \ append rh
+  6 pick-n             \ append rp
+  11 pick-n            \ append sh
+  11 pick-n            \ append sp
+  f "" ""              \ TLS sentinels
+  make-request         \ ( stream sh sp uh rh rp request )
+  1 drop-at            \ drop rp
+  1 drop-at            \ drop rh
+  2 drop-at            \ drop sp
+  2 drop-at            \ drop sh; stack now ( stream uh request )
+  swap                 \ ( stream request uh )
+  2keep                \ user handler runs with ( stream request ); restored
+  drop                 \ ( stream )
+  stream-close
+] ;
+
 \\ Start an HTTP server.
-\\ The handler receives the client stream and parsed request.
+\\
+\\ The handler reads request data through:
+\\
+\\ - the wire-derived fields `method>>`, `path>>`, `query-string>>`, `version>>`, and `headers>>`;
+\\ - the socket-derived fields `remote-addr>>` and `remote-port>>` from the accepted connection;
+\\ - the server config-derived fields `server-name>>` and `server-port>>`; and
+\\ - the TLS-handshake fields `is-tls?>>`, `tls-version>>`, and `tls-cipher>>`.
+\\
+\\ The TLS fields stay at sentinel defaults (`f`, `""`, `""`) until server-side TLS lands.
 \\ The stream is closed automatically after the handler returns.
-\\ Blocks forever; creates its own task-scope.
-serve: ( host port handler -- ) [
-  [ swap dup -rot> dup read-request <rot- call stream-close ] curry
+\\ This word blocks forever, creating its own task-scope.
+serve: ( host: string port: fixnum handler: ( s: stream req: request -- ) -- ) [
+  \ Duplicate host, port, and handler so they can be curried into the wrapper
+  \ while the originals remain on the stack for server-config setup. The
+  \ wrapper's body sees ( stream addr server-host server-port user-handler ).
+  pick 2 pick-n 2 pick-n
+  [ (serve-dispatch) ] curry curry curry
+  1 drop-at
   <server-config> swap >>handler swap >>port swap >>host
   [ serve-forever ] curry task-scope
 ] ;
 
 \\ Serve a single static file request.
+\\
 \\ Normalizes the path, appends index.html for directory paths,
 \\ resolves the file from the document root, and sends the response.
 static-file-handler: ( stream request doc-root -- ) [
@@ -145,6 +264,7 @@ static-file-handler: ( stream request doc-root -- ) [
 ] ;
 
 \\ Start an HTTP server that serves static files from a directory.
+\\
 \\ Normalizes request paths to prevent directory traversal.
 \\ Serves index.html for paths ending in /.
 serve-static: ( host port doc-root -- ) [

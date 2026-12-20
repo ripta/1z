@@ -1,0 +1,251 @@
+=== encode-bytes: unreserved passthrough ===
+Stack: [ ]
+PASS: empty byte-array round-trips
+Stack: [ ]
+Stack: [ B{ 0x41 0x42 0x43 0x58 0x59 0x5A } B{ 0x41 0x42 0x43 0x58 0x59 0x5A } ]
+PASS: uppercase letters pass through
+Stack: [ ]
+Stack: [ B{ 0x61 0x62 0x63 0x78 0x79 0x7A } B{ 0x61 0x62 0x63 0x78 0x79 0x7A } ]
+PASS: lowercase letters pass through
+Stack: [ ]
+Stack: [ B{ 0x30 0x35 0x39 } B{ 0x30 0x35 0x39 } ]
+PASS: digits pass through
+Stack: [ ]
+Stack: [ B{ 0x2D 0x2E 0x5F 0x7E } B{ 0x2D 0x2E 0x5F 0x7E } ]
+PASS: dash dot underscore tilde pass through
+Stack: [ ]
+=== encode-bytes: reserved bytes encode to %HH ===
+Stack: [ ]
+PASS: space encodes to %20
+Stack: [ ]
+PASS: slash encodes to %2F
+Stack: [ ]
+PASS: question mark encodes to %3F
+Stack: [ ]
+PASS: equals encodes to %3D
+Stack: [ ]
+PASS: ampersand encodes to %26
+Stack: [ ]
+PASS: plus encodes to %2B
+Stack: [ ]
+PASS: percent encodes to %25 (no passthrough)
+Stack: [ ]
+Stack: [ B{ 0x25 0x32 0x35 0x47 } B{ 0x25 0x32 0x35 0x47 } ]
+PASS: literal %G encodes to %25G (encoder treats % as ordinary)
+Stack: [ ]
+=== encode-bytes: non-ASCII bytes ===
+Stack: [ ]
+PASS: 0x80 encodes to %80
+Stack: [ ]
+PASS: 0xFF encodes to %FF (uppercase hex)
+Stack: [ ]
+PASS: 0xAB encodes to %AB (both nibbles letters)
+Stack: [ ]
+Stack: [ B{ 0x25 0x43 0x33 0x25 0x41 0x39 } B{ 0x25 0x43 0x33 0x25 0x41 0x39 } ]
+PASS: multi-byte UTF-8 bytes encode pairwise
+Stack: [ ]
+=== decode-bytes: round-trip with encode-bytes ===
+Stack: [ ]
+PASS: empty round-trip
+Stack: [ ]
+Stack: [ B{ 0x41 0x42 0x43 } B{ 0x41 0x42 0x43 } ]
+PASS: unreserved letters round-trip
+Stack: [ ]
+Stack: [ B{ 0x20 0x2F 0x3F 0x3D 0x26 0x2B 0x25 } ]
+Stack: [ B{ 0x20 0x2F 0x3F 0x3D 0x26 0x2B 0x25 } B{ 0x20 0x2F 0x3F 0x3D 0x26 0x2B 0x25 } ]
+PASS: reserved bytes round-trip
+Stack: [ ]
+Stack: [ B{ 0x00 0x7F 0x80 0xFF } B{ 0x00 0x7F 0x80 0xFF } ]
+PASS: binary bytes round-trip
+Stack: [ ]
+=== decode-bytes: lowercase and uppercase hex both decode ===
+Stack: [ ]
+PASS: uppercase %2F decodes to /
+Stack: [ ]
+PASS: lowercase %2f decodes to /
+Stack: [ ]
+PASS: uppercase %FF decodes to 0xFF
+Stack: [ ]
+PASS: lowercase %ff decodes to 0xFF
+Stack: [ ]
+PASS: mixed-case %aB decodes to 0xAB
+Stack: [ ]
+=== decode-bytes: literal non-percent bytes pass through ===
+Stack: [ ]
+PASS: plus is literal in non-form mode
+Stack: [ ]
+Stack: [ B{ 0x2F 0x3F 0x3D } B{ 0x2F 0x3F 0x3D } ]
+PASS: sub-delims pass through when not percent-prefixed
+Stack: [ ]
+=== decode-bytes: malformed input throws ===
+Stack: [ ]
+PASS: trailing % alone throws
+Stack: [ ]
+Stack: [ [ [ 37 ] make-byte-array decode-bytes ] invalid-argument: ]
+PASS: trailing % alone is EInvalidArgument
+Stack: [ ]
+PASS: %A with one trailing digit throws
+Stack: [ ]
+Stack: [ [ [ 37 65 ] make-byte-array decode-bytes ] invalid-argument: ]
+PASS: %A is EInvalidArgument
+Stack: [ ]
+PASS: %GA (first non-hex) throws
+Stack: [ ]
+PASS: %AG (second non-hex) throws
+Stack: [ ]
+PASS: %!" (both non-hex) throws
+Stack: [ ]
+PASS: trailing % after content throws
+Stack: [ ]
+=== encode: string-layer wrapper ===
+Stack: [ ]
+PASS: empty string round-trips
+Stack: [ ]
+PASS: unreserved ASCII passes through
+Stack: [ ]
+PASS: full unreserved set passes through
+Stack: [ ]
+PASS: space in string encodes to %20
+Stack: [ ]
+Stack: [ "a%2Fb%3Fc%3Dd%26e%2Bf%25g" "a%2Fb%3Fc%3Dd%26e%2Bf%25g" ]
+PASS: ASCII reserved characters encode to %HH
+Stack: [ ]
+PASS: multibyte UTF-8 (é) encodes pairwise
+Stack: [ ]
+PASS: multibyte UTF-8 (CJK 中) encodes pairwise
+Stack: [ ]
+Stack: [ "a%20caf%C3%A9%2F%E4%B8%AD" "a%20caf%C3%A9%2F%E4%B8%AD" ]
+PASS: mixed ASCII and multibyte string encodes pairwise
+Stack: [ ]
+=== decode: string-layer wrapper ===
+Stack: [ ]
+PASS: empty string round-trips
+Stack: [ ]
+PASS: unreserved ASCII passes through
+Stack: [ ]
+PASS: space %20 decodes back
+Stack: [ ]
+PASS: multibyte UTF-8 (é) decodes back
+Stack: [ ]
+PASS: multibyte UTF-8 (CJK 中) decodes back
+Stack: [ ]
+Stack: [ "a/b?c=d&e+f%g" "a/b?c=d&e+f%g" ]
+PASS: reserved characters decode back
+Stack: [ ]
+=== encode/decode: string round-trip ===
+Stack: [ ]
+PASS: ASCII unreserved round-trips
+Stack: [ ]
+PASS: ASCII reserved round-trips
+Stack: [ ]
+PASS: café round-trips
+Stack: [ ]
+PASS: CJK 中文 round-trips
+Stack: [ ]
+PASS: mixed ASCII and multibyte round-trips
+Stack: [ ]
+=== decode: malformed string input throws ===
+Stack: [ ]
+PASS: trailing % alone (string) throws
+Stack: [ ]
+Stack: [ [ "%" decode ] invalid-argument: ]
+PASS: trailing % alone (string) is EInvalidArgument
+Stack: [ ]
+PASS: %G1 (first non-hex, string) throws
+Stack: [ ]
+PASS: %1G (second non-hex, string) throws
+Stack: [ ]
+=== encode(form): space-as-+ ===
+Stack: [ ]
+PASS: empty string round-trips
+Stack: [ ]
+PASS: unreserved ASCII passes through
+Stack: [ ]
+Stack: [ "abcXYZ-._~0123" "abcXYZ-._~0123" ]
+PASS: full unreserved set passes through
+Stack: [ ]
+PASS: single space encodes to +
+Stack: [ ]
+PASS: multiple spaces each encode to +
+Stack: [ ]
+PASS: lone space encodes to lone +
+Stack: [ ]
+PASS: run of spaces encodes to run of +
+Stack: [ ]
+=== encode(form): literal + and other reserved encode to %HH ===
+Stack: [ ]
+PASS: literal + encodes to %2B
+Stack: [ ]
+PASS: literal ++ encodes to %2B%2B
+Stack: [ ]
+Stack: [ "a+%2Bb" "a+%2Bb" ]
+PASS: space then literal + encodes as + then %2B
+Stack: [ ]
+Stack: [ "a%2F%3D%26" "a%2F%3D%26" ]
+PASS: non-space reserved bytes still percent-encode
+Stack: [ ]
+PASS: literal % still encodes to %25
+Stack: [ ]
+PASS: multibyte UTF-8 encodes pairwise
+Stack: [ ]
+=== decode(form): + decodes to space ===
+Stack: [ ]
+PASS: empty string round-trips
+Stack: [ ]
+PASS: unreserved ASCII passes through
+Stack: [ ]
+PASS: + decodes to space
+Stack: [ ]
+PASS: multiple + each decode to space
+Stack: [ ]
+PASS: lone + decodes to lone space
+Stack: [ ]
+=== decode(form): %2B decodes to literal + ===
+Stack: [ ]
+PASS: %2B decodes to literal +
+Stack: [ ]
+Stack: [ "a b+c" "a b+c" ]
+PASS: + becomes space, %2B becomes literal + in same input
+Stack: [ ]
+PASS: %2B%2B decodes to ++
+Stack: [ ]
+=== encode(form)/decode(form): round-trip ===
+Stack: [ ]
+Stack: [ "a b+c" "a b+c" ]
+PASS: space and literal + round-trip
+Stack: [ ]
+Stack: [ "a b/c?d=e&f+g%h" "a b/c?d=e&f+g%h" ]
+PASS: mixed reserved characters round-trip
+Stack: [ ]
+PASS: café round-trips
+Stack: [ ]
+Stack: [ "a b+café/中" "a b+café/中" ]
+PASS: mixed ASCII, +, multibyte UTF-8 round-trip
+Stack: [ ]
+=== decode-bytes(form): byte-level form decode ===
+Stack: [ ]
+PASS: + byte decodes to space byte
+Stack: [ ]
+Stack: [ B{ 0x2B } B{ 0x2B } ]
+PASS: %2B triple decodes to literal + byte
+Stack: [ ]
+Stack: [ B{ 0x20 0x2B 0x20 } B{ 0x20 0x2B 0x20 } ]
+PASS: mixed + and %2B in bytes decode independently
+Stack: [ ]
+PASS: empty byte-array round-trips
+Stack: [ ]
+Stack: [ B{ 0xFF } B{ 0xFF } ]
+PASS: %FF still decodes as in non-form mode
+Stack: [ ]
+=== decode-bytes(form): malformed input still throws ===
+Stack: [ ]
+PASS: trailing % alone throws
+Stack: [ ]
+Stack: [ [ [ 37 ] make-byte-array decode-bytes(form) ] invalid-argument: ]
+PASS: trailing % alone is EInvalidArgument
+Stack: [ ]
+PASS: %GA (non-hex) throws
+Stack: [ ]
+Stack: [ [ [ 43 37 ] make-byte-array decode-bytes(form) ] ]
+PASS: + then trailing % still throws
+Stack: [ ]

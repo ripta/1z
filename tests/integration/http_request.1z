@@ -52,11 +52,121 @@ read-request
 dup method>> "GET" "no-headers method" assert=
 headers>> @keys #len 0 "no headers count" assert=
 
+"read-request: no query string" test-section
+<pipe> dup "GET /path HTTP/1.1\r\nHost: localhost\r\n\r\n" stream-write drop
+stream-close
+read-request
+dup path>> "/path" "no-query path" assert=
+query-string>> "" "no-query empty string" assert=
+
+"read-request: non-empty query string" test-section
+<pipe> dup "GET /path?a=1&b=2 HTTP/1.1\r\nHost: localhost\r\n\r\n" stream-write drop
+stream-close
+read-request
+dup path>> "/path" "non-empty-query path" assert=
+query-string>> "a=1&b=2" "non-empty query string" assert=
+
+"read-request: empty query string" test-section
+<pipe> dup "GET /path? HTTP/1.1\r\nHost: localhost\r\n\r\n" stream-write drop
+stream-close
+read-request
+dup path>> "/path" "empty-query path" assert=
+query-string>> "" "empty query string" assert=
+
 "read-request: EOF throws EUnexpectedEOF" test-section
 [ <pipe> stream-close read-request ] unexpected-eof: "EOF on empty stream" assert-error-type
 
 "read-request: malformed request line throws EMalformedRequest" test-section
 [ <pipe> dup "GET /\r\n\r\n" stream-write drop stream-close read-request ] malformed-request: "too few parts" assert-error-type
+
+"make-request: socket-derived fields round-trip" test-section
+"GET" "/" "" "HTTP/1.1" H{ }
+"192.0.2.1" 54321 "example.com" 8443 t "TLSv1.3" "TLS_AES_128_GCM_SHA256"
+make-request
+dup remote-addr>> "192.0.2.1" "remote-addr round-trip" assert=
+dup remote-port>> 54321 "remote-port round-trip" assert=
+dup server-name>> "example.com" "server-name round-trip" assert=
+dup server-port>> 8443 "server-port round-trip" assert=
+dup is-tls?>> t "is-tls? round-trip" assert=
+dup tls-version>> "TLSv1.3" "tls-version round-trip" assert=
+tls-cipher>> "TLS_AES_128_GCM_SHA256" "tls-cipher round-trip" assert=
+
+"read-request: socket-derived fields use sentinel defaults" test-section
+<pipe> dup "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n" stream-write drop
+stream-close
+read-request
+dup remote-addr>> "" "sentinel remote-addr" assert=
+dup remote-port>> 0 "sentinel remote-port" assert=
+dup server-name>> "" "sentinel server-name" assert=
+dup server-port>> 0 "sentinel server-port" assert=
+dup is-tls?>> f "sentinel is-tls?" assert=
+dup tls-version>> "" "sentinel tls-version" assert=
+tls-cipher>> "" "sentinel tls-cipher" assert=
+
+"read-form: empty body" test-section
+<pipe> dup "" stream-write drop
+stream-close
+0 read-form
+@keys #len 0 "empty body has no entries" assert=
+
+"read-form: single pair" test-section
+<pipe> dup "name=alice" stream-write drop
+stream-close
+10 read-form
+"name" @get "alice" "single pair value" assert=
+
+"read-form: multiple pairs" test-section
+<pipe> dup "a=1&b=2&c=3" stream-write drop
+stream-close
+11 read-form
+dup "a" @get "1" "first pair" assert=
+dup "b" @get "2" "second pair" assert=
+"c" @get "3" "third pair" assert=
+
+"read-form: percent-decoded key" test-section
+<pipe> dup "na%6De=alice" stream-write drop
+stream-close
+12 read-form
+"name" @get "alice" "percent-decoded key" assert=
+
+"read-form: percent-decoded value" test-section
+<pipe> dup "name=al%69ce" stream-write drop
+stream-close
+12 read-form
+"name" @get "alice" "percent-decoded value" assert=
+
+"read-form: + decodes to space" test-section
+<pipe> dup "q=hello+world" stream-write drop
+stream-close
+13 read-form
+"q" @get "hello world" "+ decodes to space" assert=
+
+"read-form: %2B decodes to literal +" test-section
+<pipe> dup "q=a%2Bb" stream-write drop
+stream-close
+7 read-form
+"q" @get "a+b" "%2B decodes to literal +" assert=
+
+"read-form: bare key has empty value" test-section
+<pipe> dup "flag" stream-write drop
+stream-close
+4 read-form
+dup "flag" @get "" "bare key value" assert=
+@keys #len 1 "bare key creates one entry" assert=
+
+"read-form: stray ampersand skipped" test-section
+<pipe> dup "a=1&&b=2" stream-write drop
+stream-close
+8 read-form
+dup @keys #len 2 "stray & does not create empty entry" assert=
+dup "a" @get "1" "stray & a entry" assert=
+"b" @get "2" "stray & b entry" assert=
+
+"read-form: short body throws EUnexpectedEOF" test-section
+[ <pipe> dup "abc" stream-write drop stream-close 10 read-form ] unexpected-eof: "short body throws" assert-error-type
+
+"read-form: malformed percent throws EInvalidArgument" test-section
+[ <pipe> dup "a=%" stream-write drop stream-close 3 read-form ] invalid-argument: "malformed % throws" assert-error-type
 
 "reason-for: known status code" test-section
 200 reason-for "OK" "200 reason" assert=
@@ -254,4 +364,37 @@ port>> 9999 "serve config port" assert=
   dup stream-read-line "" "after-crash blank" assert=
   stream-read-line "/ok" "after-crash body" assert=
   await drop
+] task-scope
+
+\ TODO: extend with a TLS-wrapped variant once server TLS lands so
+\ is-tls? / tls-version / tls-cipher are exercised against a real handshake
+\ instead of sentinels.
+"serve: socket-derived fields populated under plaintext" test-section
+[
+  39495
+  dup "127.0.0.1" swap make-addr:tcp 128 listen
+
+  dup [
+    accept
+    "127.0.0.1" 39495 [
+      dup remote-addr>> "127.0.0.1" "remote-addr populated from peer" assert=
+      dup remote-port>> 0 > "remote-port positive" assert-true
+      dup server-name>> "127.0.0.1" "server-name from config" assert=
+      dup server-port>> 39495 "server-port from config" assert=
+      dup is-tls?>> f "is-tls? sentinel under plaintext" assert=
+      dup tls-version>> "" "tls-version sentinel under plaintext" assert=
+      dup tls-cipher>> "" "tls-cipher sentinel under plaintext" assert=
+      drop
+      "populated" "text/plain; charset=utf-8" ok send-response
+    ] (serve-dispatch)
+  ] curry spawn
+
+  "127.0.0.1" 3 pick-n make-addr:tcp connect
+  dup "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n" stream-write drop
+  dup stream-read-line "HTTP/1.1 200 OK" "populated-fields status" assert=
+  stream-close
+
+  await drop
+  swap drop
+  close
 ] task-scope
