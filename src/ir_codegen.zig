@@ -540,6 +540,8 @@ fn isSupportedOp(name: []const u8) bool {
     if (std.mem.eql(u8, name, "native.struct-instance-to-hash")) return true;
     if (std.mem.eql(u8, name, "native.struct-type-predicate")) return true;
     if (std.mem.eql(u8, name, "native.hash-to-struct")) return true;
+    if (std.mem.eql(u8, name, "native.virtual-struct-wrap")) return true;
+    if (std.mem.eql(u8, name, "native.virtual-struct-unwrap")) return true;
 
     return false;
 }
@@ -550,7 +552,9 @@ fn isStructNativeOp(name: []const u8) bool {
         std.mem.eql(u8, name, "native.struct-instance-destructure") or
         std.mem.eql(u8, name, "native.struct-instance-to-hash") or
         std.mem.eql(u8, name, "native.struct-type-predicate") or
-        std.mem.eql(u8, name, "native.hash-to-struct");
+        std.mem.eql(u8, name, "native.hash-to-struct") or
+        std.mem.eql(u8, name, "native.virtual-struct-wrap") or
+        std.mem.eql(u8, name, "native.virtual-struct-unwrap");
 }
 
 fn isBinaryOp(name: []const u8) bool {
@@ -1682,6 +1686,7 @@ pub const AotImageSlotMaps = struct {
     marker_slot_index: *const std.AutoHashMapUnmanaged(*const value_mod.Marker, u32),
     parameter_slot_index: *const std.AutoHashMapUnmanaged(*const value_mod.Parameter, u32),
     tagged_slot_index: *const std.AutoHashMapUnmanaged(ibc.TaggedKey, u32),
+    mutable_map_slot_index: *const std.AutoHashMapUnmanaged(*const value_mod.MutableMap, u32),
 };
 
 /// Resolution result for a typed-literal slot lookup. Carries the
@@ -1726,6 +1731,10 @@ fn resolveTypedLiteralSlot(state: *const CompileState, val: Value) ?TypedLiteral
             null,
         .tagged => |t| if (maps.tagged_slot_index.get(.{ .tag = t.tag, .inner_ptr = t.inner })) |slot|
             .{ .slot = slot, .helper_name = "onez_push_tagged_slot" }
+        else
+            null,
+        .mutable_map => |m| if (maps.mutable_map_slot_index.get(m)) |slot|
+            .{ .slot = slot, .helper_name = "onez_push_mutable_map_slot" }
         else
             null,
         else => null,
@@ -3084,9 +3093,12 @@ fn emitResolvedNativeCallback(
     }
 }
 
-/// Emit a polymorphic struct native call (make-struct-instance or
-/// struct-instance-destructure). Derives input/output counts from the
-/// struct_type in the preceding push_literal instruction.
+/// Emit a polymorphic struct native call (make-struct-instance,
+/// struct-instance-destructure, virtual-struct-wrap, or
+/// virtual-struct-unwrap). Derives input/output counts from the struct
+/// fields in the preceding push_literal: a .struct_type literal for the
+/// plain struct path, or a .type_val carrying a struct-backed
+/// VirtualType for the virtual path.
 fn emitStructNativeCall(
     state: *CompileState,
     instructions: []const Instruction,
@@ -3096,15 +3108,35 @@ fn emitStructNativeCall(
     sp: *usize,
     line: usize,
 ) IrCodegenError!void {
-    // Extract struct_type from the preceding push_literal(.struct_type)
     if (idx < 1) {
         state.not_compilable_reason = .pre_scan_failure;
         return IrCodegenError.NotCompilable;
     }
+
+    const is_virtual = std.mem.eql(u8, name, "native.virtual-struct-wrap") or
+        std.mem.eql(u8, name, "native.virtual-struct-unwrap");
+
     const struct_type_ptr: *const StructType = switch (instructions[idx - 1].op) {
-        .push_literal => |v| if (v == .struct_type) v.struct_type else {
-            state.not_compilable_reason = .pre_scan_failure;
-            return IrCodegenError.NotCompilable;
+        .push_literal => |v| blk: {
+            if (is_virtual) {
+                if (v != .type_val) {
+                    state.not_compilable_reason = .pre_scan_failure;
+                    return IrCodegenError.NotCompilable;
+                }
+                const vt = v.type_val.virtual_type orelse {
+                    state.not_compilable_reason = .pre_scan_failure;
+                    return IrCodegenError.NotCompilable;
+                };
+                break :blk vt.anon_struct orelse {
+                    state.not_compilable_reason = .pre_scan_failure;
+                    return IrCodegenError.NotCompilable;
+                };
+            }
+            if (v != .struct_type) {
+                state.not_compilable_reason = .pre_scan_failure;
+                return IrCodegenError.NotCompilable;
+            }
+            break :blk v.struct_type;
         },
         else => {
             state.not_compilable_reason = .pre_scan_failure;
@@ -3113,10 +3145,11 @@ fn emitStructNativeCall(
     };
 
     const num_fields: u8 = @intCast(struct_type_ptr.fields.len);
-    const is_constructor = std.mem.eql(u8, name, "native.make-struct-instance");
+    const is_constructor = std.mem.eql(u8, name, "native.make-struct-instance") or
+        std.mem.eql(u8, name, "native.virtual-struct-wrap");
 
-    // make-struct-instance: ( field1..fieldN struct_type -- instance )
-    // struct-instance-destructure: ( instance struct_type -- field1..fieldN )
+    // make-struct-instance / virtual-struct-wrap:    ( field1..fieldN literal -- instance )
+    // struct-instance-destructure / virtual-struct-unwrap: ( instance literal -- field1..fieldN )
     const effective_in: u8 = if (is_constructor) num_fields + 1 else 2;
     const effective_out: u8 = if (is_constructor) 1 else num_fields;
 
@@ -5092,10 +5125,14 @@ fn compileInstructions(
                         try emitResolvedNativeCallback(state, name, stack, sp, instr.line);
                     }
                 } else if (std.mem.eql(u8, name, "native.make-struct-instance") or
-                    std.mem.eql(u8, name, "native.struct-instance-destructure"))
+                    std.mem.eql(u8, name, "native.struct-instance-destructure") or
+                    std.mem.eql(u8, name, "native.virtual-struct-wrap") or
+                    std.mem.eql(u8, name, "native.virtual-struct-unwrap"))
                 {
                     // Polymorphic struct operations: derive input/output counts
-                    // from the struct_type in the preceding push_literal.
+                    // from the struct fields in the preceding push_literal
+                    // (a .struct_type for the plain shape, a .type_val whose
+                    // virtual_type is struct-backed for the virtual shape).
                     try emitStructNativeCall(state, instructions, idx, name, stack, sp, instr.line);
                 } else if (std.mem.eql(u8, name, "native.struct-instance-to-hash") or
                     std.mem.eql(u8, name, "native.struct-type-predicate") or
@@ -6618,6 +6655,7 @@ pub const AotMetadata = struct {
     runtime_image_marker_slot_count: u32 = 0,
     runtime_image_parameter_slot_count: u32 = 0,
     runtime_image_tagged_slot_count: u32 = 0,
+    runtime_image_mutable_map_slot_count: u32 = 0,
     /// Optional toolchain provenance. An empty slice means the field
     /// was unavailable at build time and must not appear in the
     /// embedded metadata or in `1z inspect` output.
@@ -6692,7 +6730,7 @@ pub fn emitProgramC(
         \\extern void onez_deinit(void *rt);
         \\extern int onez_set_static_libs(void *rt, const char **names, unsigned int count);
         \\extern int32_t onez_set_interpreter_fallback(void *rt, _Bool allowed);
-        \\extern int onez_load_runtime_image(void *rt, const void *header, void *typevalue_slots, void *struct_type_slots, void *marker_slots, void *parameter_slots, void *tagged_slots);
+        \\extern int onez_load_runtime_image(void *rt, const void *header, void *typevalue_slots, void *struct_type_slots, void *marker_slots, void *parameter_slots, void *tagged_slots, void *mutable_map_slots);
         \\
         \\
     );
@@ -6783,6 +6821,7 @@ pub fn emitProgramC(
             .marker_slot_index = &image_collection.?.effect_table.marker_slot_index,
             .parameter_slot_index = &image_collection.?.effect_table.parameter_slot_index,
             .tagged_slot_index = &image_collection.?.effect_table.tagged_slot_index,
+            .mutable_map_slot_index = &image_collection.?.effect_table.mutable_map_slot_index,
         };
     }
     const slot_maps_ptr: ?*const AotImageSlotMaps = if (image_slot_maps) |*m| m else null;
@@ -7239,6 +7278,8 @@ pub fn emitProgramC(
     try out.appendSlice(allocator, "static inline int32_t onez_push_parameter_slot(uintptr_t ctx, uintptr_t slot) { return jitPushParameterSlot(ctx, slot); }\n");
     try out.appendSlice(allocator, "extern int32_t jitPushTaggedSlot(uintptr_t ctx, uintptr_t slot);\n");
     try out.appendSlice(allocator, "static inline int32_t onez_push_tagged_slot(uintptr_t ctx, uintptr_t slot) { return jitPushTaggedSlot(ctx, slot); }\n");
+    try out.appendSlice(allocator, "extern int32_t jitPushMutableMapSlot(uintptr_t ctx, uintptr_t slot);\n");
+    try out.appendSlice(allocator, "static inline int32_t onez_push_mutable_map_slot(uintptr_t ctx, uintptr_t slot) { return jitPushMutableMapSlot(ctx, slot); }\n");
     try out.appendSlice(allocator, "\n");
 
     // 4a. Forward declarations (only for successfully compiled words)
@@ -7411,6 +7452,7 @@ pub fn emitProgramC(
         meta.runtime_image_word_count = stats.word_count;
         meta.runtime_image_struct_type_slot_count = stats.struct_type_slot_count;
         meta.runtime_image_marker_slot_count = stats.marker_slot_count;
+        meta.runtime_image_mutable_map_slot_count = stats.mutable_map_slot_count;
         meta.runtime_image_parameter_slot_count = stats.parameter_slot_count;
         meta.runtime_image_tagged_slot_count = stats.tagged_slot_count;
     }
@@ -7560,6 +7602,12 @@ pub fn emitProgramC(
                 \\
             );
         }
+        if (meta.runtime_image_mutable_map_slot_count > 0) {
+            try out.appendSlice(allocator,
+                \\    extern struct onez_mutable_map *onez_image_mutable_map_slots[];
+                \\
+            );
+        }
 
         try out.appendSlice(allocator, "    if (onez_load_runtime_image(rt, &onez_image_v1, onez_image_typevalue_slots, ");
         try out.appendSlice(allocator, if (meta.runtime_image_struct_type_slot_count > 0)
@@ -7575,7 +7623,11 @@ pub fn emitProgramC(
         else
             "NULL, ");
         try out.appendSlice(allocator, if (meta.runtime_image_tagged_slot_count > 0)
-            "onez_image_tagged_slots"
+            "onez_image_tagged_slots, "
+        else
+            "NULL, ");
+        try out.appendSlice(allocator, if (meta.runtime_image_mutable_map_slot_count > 0)
+            "onez_image_mutable_map_slots"
         else
             "NULL");
         try out.appendSlice(allocator,
@@ -8843,6 +8895,34 @@ export fn jitPushTaggedSlot(ctx_raw: usize, slot: usize) callconv(.c) i32 {
         return 2;
     };
     ctx.stack.push(entry.*) catch {
+        ctx.jit_pending_error = error.OutOfMemory;
+        return 2;
+    };
+    return 0;
+}
+
+/// Push a `.mutable_map` literal by reading slot `slot` from
+/// `onez_image_mutable_map_slots[]`. The loader allocated and populated
+/// the `*MutableMap` during runtime-image rehydration; the slot holds a
+/// single strong reference for the process lifetime. The helper retains
+/// before pushing so each push site donates its own reference and the
+/// slot's anchor reference remains intact.
+export fn jitPushMutableMapSlot(ctx_raw: usize, slot: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const table = ctx.image_mutable_map_slots orelse {
+        recordSlotMiss(ctx, "mutable_map", slot);
+        ctx.jit_pending_error = error.WordNotFound;
+        return 2;
+    };
+    const mmap = table[slot] orelse {
+        recordSlotMiss(ctx, "mutable_map", slot);
+        ctx.jit_pending_error = error.WordNotFound;
+        return 2;
+    };
+    mmap.header.retain();
+    ctx.stack.push(.{ .mutable_map = mmap }) catch {
+        mmap.header.release();
         ctx.jit_pending_error = error.OutOfMemory;
         return 2;
     };
