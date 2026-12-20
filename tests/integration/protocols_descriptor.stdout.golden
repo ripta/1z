@@ -1,0 +1,63 @@
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+Stack: [ ]
+PASS: comparable validates my-box
+Stack: [ ]
+PASS: stringable validates my-box
+Stack: [ ]
+PASS: inspectable validates my-box
+Stack: [ ]
+PASS: doubleable validates twin
+Stack: [ ]
+PASS: comparable has a protocol field
+PASS: comparable protocol name
+PASS: comparable methods is non-empty
+PASS: comparable first method symbol
+PASS: comparable protocol_id is a fixnum
+Stack: [ ]
+PASS: inspectable protocol name
+PASS: inspectable protocol_id is a fixnum
+Stack: [ ]
+PASS: stringable protocol name
+PASS: stringable protocol_id is a fixnum
+Stack: [ ]
+PASS: re-defining a protocol word throws cannot-redefine-const
+Stack: [ ]
+PASS: native word dup has no protocol field
+PASS: compound non-protocol word has no protocol field
+Stack: [ ]
+PASS: comparable pushed twice is pointer-identical
+Stack: [ ]
+PASS: pushable pushed twice is pointer-identical
+PASS: pushed descriptor flows through assert-satisfies inside a quotation
+Stack: [ ]
+PASS: comparable type-of name is constraint
+PASS: inspectable type-of name is constraint
+PASS: stringable type-of name is constraint
+Stack: [ ]
+PASS: comparable type-of pointer-identical to constraint
+PASS: inspectable type-of pointer-identical to constraint
+PASS: stringable type-of pointer-identical to constraint
+Stack: [ ]

@@ -56,6 +56,7 @@ iterator: M{ type: builtin-type: numeric: f exact: f integer: f mutable: f defin
 doc-string: M{ type: builtin-type: numeric: f exact: f integer: f mutable: f define: [ define-builtin-type ] } ;
 type: M{ type: builtin-type: numeric: f exact: f integer: f mutable: f define: [ define-builtin-type ] } ;
 type-descriptor: M{ type: builtin-type: numeric: f exact: f integer: f mutable: f define: [ define-builtin-type ] } ;
+constraint: M{ type: builtin-type: numeric: f exact: f integer: f mutable: f define: [ define-builtin-type ] } ;
 unit: M{ type: builtin-type: numeric: f exact: f integer: f mutable: f define: [ define-builtin-type ] } ;
 sandbox-spec: M{ type: builtin-type: numeric: f exact: f integer: f mutable: f define: [ define-builtin-type ] } ;
 
@@ -163,8 +164,11 @@ method{: parse-time [
   define: [ define-method ] @set!
 ] ;
 
-\\ Protocol definition syntax. Defines a word that validates a type implements all listed methods.
+\\ Protocol definition syntax. Defines a parse-time const that pushes the protocol's descriptor.
+\\ Runtime validation is performed by `assert-satisfies` (throws on mismatch) and `satisfies?`
+\\ (predicate).
 \   protocol-name: protocol{ method1: method2: } ;
+\   my-type: protocol-name assert-satisfies
 protocol{: parse-time [
   M{ }
   methods: "}" parse-values-until @set!
@@ -939,10 +943,32 @@ dispatch-provenance: struct{ generator: string parent: string role: string field
 \\ A single method entry: the dispatch type signature and optional provenance.
 method-info: struct{ types: array provenance: any } ;
 
-\\ Structured word information for runtime introspection.
-word-info: struct{ name: string stack-effect: any doc: any markers: array native?: boolean body: any methods: array source-loc: any module: any provenance: any compiled?: boolean } ;
+\\ Descriptor of a protocol word: the protocol name, its required methods,
+\\ and the monotonic protocol_id assigned by the runtime. The methods array
+\\ is the flat shape the descriptor carries internally: symbols interleaved
+\\ with optional stack-effects.
+protocol-info: struct{ name: string methods: array protocol_id: fixnum } ;
 
-\\ Convert a raw 11-element array from native.>word into a word-info struct.
+\\ True when the parameter carries a protocol bound.
+protocol-bound?: ( stack-effect-param -- ? ) [ type-annotation>> type-of constraint = ] ;
+
+\\ True when the parameter carries a concrete-type annotation.
+type-bound?: ( stack-effect-param -- ? ) [ type-annotation>> type-of type = ] ;
+
+\\ The bound protocol as a protocol-info struct, or f if the parameter has
+\\ no protocol bound. Mirrors the shape of `>word-info protocol>>` so
+\\ consumers do not need to special-case the source.
+protocol-info>>: ( stack-effect-param -- protocol-info ) [
+  dup protocol-bound? [
+    type-annotation>> native.>protocol-info
+    dup 0 #nth over 1 #nth 2 pick-n 2 #nth make-protocol-info nip
+  ] [ drop f ] if
+] ;
+
+\\ Structured word information for runtime introspection.
+word-info: struct{ name: string stack-effect: any doc: any markers: array native?: boolean body: any methods: array source-loc: any module: any provenance: any compiled?: boolean protocol: any } ;
+
+\\ Convert a raw 12-element array from native.>word into a word-info struct.
 (raw>word-info): [
   >param: [
     dup 0 #nth
@@ -962,6 +988,7 @@ word-info: struct{ name: string stack-effect: any doc: any markers: array native
   >provenance:    [ dup f = [ ] [ dup 0 #nth over 1 #nth 2 pick-n 2 #nth make-provenance nip ] if ] ;
   >dispatch-prov: [ dup f = [ ] [ dup 0 #nth over 1 #nth 2 pick-n 2 #nth 3 pick-n 3 #nth make-dispatch-provenance nip ] if ] ;
   >method-info:   [ dup 0 #nth swap 1 #nth >dispatch-prov make-method-info ] ;
+  >protocol-info: [ dup f = [ ] [ dup 0 #nth over 1 #nth 2 pick-n 2 #nth make-protocol-info nip ] if ] ;
 
   dup 0 #nth
   over 1 #nth >stack-effect-info
@@ -974,6 +1001,7 @@ word-info: struct{ name: string stack-effect: any doc: any markers: array native
   8 pick-n 8 #nth
   9 pick-n 9 #nth >provenance
   10 pick-n 10 #nth
+  11 pick-n 11 #nth >protocol-info
   make-word-info nip
 ] ;
 

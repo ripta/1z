@@ -1,10 +1,18 @@
 const std = @import("std");
-const Context = @import("../context.zig").Context;
+
+const context_mod = @import("../context.zig");
+const Context = context_mod.Context;
+const ProtocolSatisfiesKey = context_mod.ProtocolSatisfiesKey;
+
 const value_mod = @import("../value.zig");
 const Value = value_mod.Value;
+const Marker = value_mod.Marker;
 const MutableMap = value_mod.MutableMap;
 const Instruction = value_mod.Instruction;
-const StackEffect = @import("../stack_effect.zig").StackEffect;
+const ProtocolDescriptor = value_mod.ProtocolDescriptor;
+
+const stack_effect_mod = @import("../stack_effect.zig");
+const StackEffect = stack_effect_mod.StackEffect;
 
 const markers_mod = @import("markers.zig");
 const dispatch_mod = @import("../dispatch.zig");
@@ -18,19 +26,24 @@ const RegistryEntry = types_mod.RegistryEntry;
 
 pub const primitives = [_]Primitive{
     .{ .name = "define-protocol", .stack_effect = "name: descriptor markers --", .doc = "Define a protocol word that validates a type implements all required methods.", .func = nativeDefineProtocol },
+    .{ .name = "assert-satisfies", .stack_effect = "type-sym constraint --", .doc = "Throws a protocol-error if the named type does not satisfy the given protocol constraint.", .func = protocolCheckHelper },
+    .{ .name = "satisfies?", .stack_effect = "type-sym constraint -- ?", .doc = "Returns t if the named type satisfies the protocol constraint, f otherwise.", .func = nativeSatisfies },
 };
 
 pub const registry_entries = [_]RegistryEntry{
-    .{ .name = "protocol-check", .func = protocolCheckHelper, .stack_effect = "type-name methods protocol-name --" },
+    .{ .name = "protocol-check", .func = protocolCheckHelper, .stack_effect = "type-name descriptor --" },
 };
 
 /// define-protocol ( name: descriptor markers -- )
 ///
-/// Called by `;` when it recognizes a protocol descriptor. Creates a word that,
-/// when called with a type symbol on the stack, checks the dispatch table for
-/// each required method. Throws protocol-error if any method is missing.
+/// Called by `;` when it recognizes a protocol descriptor.
 ///
-/// The descriptor is a mutable-map with:
+/// Allocates a `ProtocolDescriptor` that owns the protocol's name and methods list, then emits a
+/// parse-time const word whose body pushes the descriptor pointer onto the stack. Runtime
+/// validation is performed by separate verbs (`assert-satisfies`); the protocol word itself is
+/// just a handle factory.
+///
+/// The parse-time descriptor is a mutable-map with:
 ///
 /// - `methods:` flat array of symbols interleaved with optional stack-effects
 fn nativeDefineProtocol(ctx: *Context) anyerror!void {
@@ -78,20 +91,28 @@ fn nativeDefineProtocol(ctx: *Context) anyerror!void {
         },
     };
 
-    const instrs = try alloc.alloc(Instruction, 3);
-    instrs[0] = .{ .op = .{ .push_literal = .{ .array = methods_array } }, .line = 0 };
-    instrs[1] = .{ .op = .{ .push_literal = .{ .string = protocol_name } }, .line = 0 };
-    instrs[2] = .{ .op = .{ .call_word = "native.protocol-check" }, .line = 0 };
+    const descriptor = try ctx.createProtocolDescriptor(protocol_name, methods_array);
+
+    const instrs = try alloc.alloc(Instruction, 1);
+    instrs[0] = .{ .op = .{ .push_literal = .{ .protocol_descriptor = descriptor } }, .line = 0 };
+
+    const word_markers = try alloc.alloc(*Marker, 2);
+    word_markers[0] = @constCast(&markers_mod.parse_time_marker);
+    word_markers[1] = @constCast(&markers_mod.const_marker);
 
     try ctx.defineWord(protocol_name, .{
-        .name = protocol_name,
+        .name = descriptor.name,
+        .parse_time = true,
+        .markers = word_markers,
+        .provenance = .{ .generator = "protocol", .parent = descriptor.name, .role = "constraint" },
         .action = .{ .compound = instrs },
     });
 }
 
-/// Trampoline helper ( type-name methods protocol-name -- )
+/// Trampoline helper ( type-name descriptor -- )
 ///
-/// The methods array is a flat sequence of symbols interleaved with optional stack-effects.
+/// Reads `methods` and `name` off the descriptor. The methods slice is a flat sequence of symbols
+/// interleaved with optional stack-effects.
 ///
 /// For each symbol:
 ///
@@ -100,19 +121,11 @@ fn nativeDefineProtocol(ctx: *Context) anyerror!void {
 /// - The `any` sentinel triggers enumeration of dispatch entries.
 /// - Otherwise, bare `method` (backward compat) checking unary or same-type binary dispatch.
 fn protocolCheckHelper(ctx: *Context) anyerror!void {
-    const pname_val = try ctx.stack.pop();
-    const protocol_name = switch (pname_val) {
-        .string => |s| s,
+    const desc_val = try ctx.stack.pop();
+    const descriptor = switch (desc_val) {
+        .protocol_descriptor => |d| d,
         else => {
-            helpers.setTypeMismatchError(ctx, "string", pname_val);
-            return error.TypeMismatch;
-        },
-    };
-    const methods_val = try ctx.stack.pop();
-    const methods_array = switch (methods_val) {
-        .array => |arr| arr,
-        else => {
-            helpers.setTypeMismatchError(ctx, "array", methods_val);
+            helpers.setTypeMismatchError(ctx, "constraint", desc_val);
             return error.TypeMismatch;
         },
     };
@@ -127,25 +140,193 @@ fn protocolCheckHelper(ctx: *Context) anyerror!void {
     if (ctx.in_module_load) {
         try ctx.protocol_obligations.append(ctx.allocator, .{
             .type_name = type_name,
-            .methods_array = methods_array,
-            .protocol_name = protocol_name,
+            .descriptor = descriptor,
         });
         return;
     }
 
-    try validateProtocolObligation(ctx, type_name, methods_array, protocol_name);
+    try validateProtocolObligation(ctx, type_name, descriptor);
+}
+
+/// satisfies? ( type-sym constraint -- ? )
+///
+/// Predicate companion to `assert-satisfies`: returns a boolean instead of throwing.
+/// Shares the per-`Context` satisfies memo populated by `assert-satisfies`, so the
+/// steady-state path is a single hash lookup either way.
+fn nativeSatisfies(ctx: *Context) anyerror!void {
+    const desc_val = try ctx.stack.pop();
+    const descriptor = switch (desc_val) {
+        .protocol_descriptor => |d| d,
+        else => {
+            helpers.setTypeMismatchError(ctx, "constraint", desc_val);
+            return error.TypeMismatch;
+        },
+    };
+    const type_name = switch (try ctx.stack.pop()) {
+        .symbol => |s| s,
+        else => {
+            helpers.setErrorContext(ctx, "satisfies? expects a type name (symbol) on the stack", .{});
+            return error.TypeMismatch;
+        },
+    };
+
+    const result = try checkProtocolObligation(ctx, type_name, descriptor);
+    try ctx.stack.push(.{ .boolean = result });
+}
+
+/// Predicate-shaped variant of `validateProtocolObligation`. Returns true if the
+/// type satisfies the protocol, false otherwise; never raises `protocol-error`.
+/// Other failures (e.g. `TypeMismatch` from a malformed descriptor) still
+/// propagate, since those are programming errors rather than protocol mismatches.
+pub fn checkProtocolObligation(
+    ctx: *Context,
+    type_name: []const u8,
+    descriptor: *const ProtocolDescriptor,
+) !bool {
+    const type_tv = ctx.lookupTypeValueByName(type_name) orelse {
+        helpers.setErrorContext(ctx, "unknown type '{s}' in protocol validation", .{type_name});
+        return error.TypeMismatch;
+    };
+    return satisfiesByDescriptor(ctx, type_tv, descriptor);
+}
+
+/// Pointer-only entry into the satisfies-check: callers that already have a
+/// resolved `TypeValue` skip the name-to-TypeValue lookup. Returns true on
+/// satisfy, false on mismatch, and never raises `protocol-error`. Programming
+/// errors (e.g. a malformed descriptor) still propagate.
+///
+/// Used by the runtime check in `Context.validateTypeAnnotations` for
+/// protocol-bounded parameters, where the call site already has a resolved
+/// `TypeValue` for the actual stack value.
+pub fn satisfiesByDescriptor(
+    ctx: *Context,
+    type_tv: *const value_mod.TypeValue,
+    descriptor: *const ProtocolDescriptor,
+) !bool {
+    const key = ProtocolSatisfiesKey{
+        .type_descriptor = type_tv.descriptor.?,
+        .protocol_descriptor = descriptor,
+    };
+
+    if (ctx.lookupProtocolSatisfies(key)) |cached| {
+        return cached;
+    }
+
+    const saved_thrown = ctx.thrown_error;
+    if (validateProtocolObligationUncached(ctx, type_tv.name, descriptor)) |_| {
+        ctx.storeProtocolSatisfies(key, true);
+        return true;
+    } else |err| {
+        if (err == error.UserThrown) {
+            ctx.thrown_error = saved_thrown;
+            ctx.storeProtocolSatisfies(key, false);
+            return false;
+        }
+        return err;
+    }
+}
+
+/// Parse-time satisfies check that only verifies same-type methods.
+/// Cross-type methods (those with `any` annotations or non-self concrete
+/// annotations) are skipped because the contributing modules may not have
+/// loaded yet; the runtime check at the call site remains authoritative
+/// for those.
+///
+/// Returns true when every same-type method in the descriptor has a
+/// matching dispatch entry for `type_tv`, including the trivial case
+/// where the descriptor contains only cross-type methods.
+pub fn satisfiesByDescriptorSameTypeOnly(
+    ctx: *Context,
+    type_tv: *const value_mod.TypeValue,
+    descriptor: *const ProtocolDescriptor,
+) !bool {
+    const methods_array = descriptor.methods;
+    var i: usize = 0;
+    while (i < methods_array.len) {
+        const method_val = methods_array[i];
+        const method_name = switch (method_val) {
+            .symbol => |s| s,
+            else => {
+                helpers.setErrorContext(ctx, "protocol method entries must be symbols", .{});
+                return error.TypeMismatch;
+            },
+        };
+        i += 1;
+
+        if (i < methods_array.len and methods_array[i] == .stack_effect) {
+            const effect = methods_array[i].stack_effect;
+            i += 1;
+            if (isCrossTypeMethod(ctx, effect)) continue;
+            if (!sameTypeMethodRegistered(ctx, method_name, effect, type_tv)) return false;
+        } else {
+            const did = ctx.resolveDispatchId(method_name) orelse return false;
+            const has_method = ctx.lookupUnaryDispatch(did, type_tv.descriptor.?) != null or
+                ctx.lookupBinaryDispatch(did, type_tv.descriptor.?, type_tv.descriptor.?) != null;
+            if (!has_method) return false;
+        }
+    }
+    return true;
+}
+
+/// Check that a same-type method has a dispatch entry for `type_tv`.
+/// Caller must have verified `isCrossTypeMethod(ctx, effect) == false`,
+/// so every input is either unannotated or carries the `self` sentinel.
+fn sameTypeMethodRegistered(
+    ctx: *Context,
+    method_name: []const u8,
+    effect: StackEffect,
+    type_tv: *const value_mod.TypeValue,
+) bool {
+    const did = ctx.resolveDispatchId(method_name) orelse return false;
+    const n_inputs = @min(effect.inputs.len, 2);
+    if (n_inputs <= 1) {
+        return ctx.lookupUnaryDispatch(did, type_tv.descriptor.?) != null;
+    }
+    return ctx.lookupBinaryDispatch(did, type_tv.descriptor.?, type_tv.descriptor.?) != null;
 }
 
 /// Validate a single protocol obligation: check that all required methods
-/// are registered in the dispatch table. Same-type and bare methods are
-/// checked immediately; cross-type (`any`) methods are checked immediately
-/// as well (they enumerate dispatch entries).
+/// are registered in the dispatch table. Consults the per-`Context`
+/// satisfies-check memo so the steady-state path is a single hash lookup;
+/// on miss, runs the full walk and caches the outcome. Coarse invalidation
+/// in `registerDispatchLocked` / `popDispatchFrameLocked` keeps the memo
+/// honest across REPL definitions and runtime module loads.
 pub fn validateProtocolObligation(
     ctx: *Context,
     type_name: []const u8,
-    methods_array: []const Value,
-    protocol_name: []const u8,
+    descriptor: *const ProtocolDescriptor,
 ) !void {
+    const type_tv = ctx.lookupTypeValueByName(type_name) orelse {
+        helpers.setErrorContext(ctx, "unknown type '{s}' in protocol validation", .{type_name});
+        return error.TypeMismatch;
+    };
+    const key = ProtocolSatisfiesKey{
+        .type_descriptor = type_tv.descriptor.?,
+        .protocol_descriptor = descriptor,
+    };
+
+    if (ctx.lookupProtocolSatisfies(key)) |cached| {
+        if (cached) return;
+        // Cached failure: re-walk to throw a method-specific protocol error.
+    }
+
+    validateProtocolObligationUncached(ctx, type_name, descriptor) catch |err| {
+        ctx.storeProtocolSatisfies(key, false);
+        return err;
+    };
+    ctx.storeProtocolSatisfies(key, true);
+}
+
+/// Full satisfies-check walk. Same-type and bare methods are checked
+/// immediately; cross-type (`any`) methods are checked immediately as well
+/// (they enumerate dispatch entries).
+fn validateProtocolObligationUncached(
+    ctx: *Context,
+    type_name: []const u8,
+    descriptor: *const ProtocolDescriptor,
+) !void {
+    const methods_array = descriptor.methods;
+    const protocol_name = descriptor.name;
     var i: usize = 0;
     while (i < methods_array.len) {
         const method_val = methods_array[i];
@@ -188,8 +369,7 @@ pub fn validateObligationsSameType(ctx: *Context) !void {
         try validateObligationSameTypeOnly(
             ctx,
             obligation.type_name,
-            obligation.methods_array,
-            obligation.protocol_name,
+            obligation.descriptor,
         );
     }
 
@@ -201,9 +381,10 @@ pub fn validateObligationsSameType(ctx: *Context) !void {
 fn validateObligationSameTypeOnly(
     ctx: *Context,
     type_name: []const u8,
-    methods_array: []const Value,
-    protocol_name: []const u8,
+    descriptor: *const ProtocolDescriptor,
 ) !void {
+    const methods_array = descriptor.methods;
+    const protocol_name = descriptor.name;
     var i: usize = 0;
     while (i < methods_array.len) {
         const method_val = methods_array[i];
@@ -244,12 +425,19 @@ fn validateObligationSameTypeOnly(
 
 /// Returns true if the stack effect has any non-self type annotation,
 /// i.e., the `any` sentinel or a concrete type that is not `self`.
+/// A protocol-bound input is treated as cross-type (it describes a set of
+/// types rather than the implementing one), so validation defers to runtime.
 fn isCrossTypeMethod(ctx: *Context, effect: StackEffect) bool {
     const n_inputs = @min(effect.inputs.len, 2);
     for (0..n_inputs) |pos| {
-        if (effect.inputs[pos].type_annotation) |tv| {
-            if (tv == ctx.getAnyTypeSentinel()) return true;
-            if (tv != ctx.getSelfTypeSentinel()) return true;
+        if (effect.inputs[pos].type_annotation) |ann| {
+            switch (ann) {
+                .type => |tv| {
+                    if (tv == ctx.getAnyTypeSentinel()) return true;
+                    if (tv != ctx.getSelfTypeSentinel()) return true;
+                },
+                .protocol => return true,
+            }
         }
     }
     return false;
@@ -280,15 +468,24 @@ fn validateTypedMethod(
     const n_inputs = @min(inputs.len, 2);
 
     for (0..n_inputs) |pos| {
-        if (inputs[pos].type_annotation) |tv| {
-            if (tv == ctx.getSelfTypeSentinel()) {
-                concrete_types[pos] = type_tv;
-            } else if (tv == ctx.getAnyTypeSentinel()) {
-                has_any = true;
-                any_position = pos;
-                concrete_types[pos] = ctx.getDispatchAnySentinel();
-            } else {
-                concrete_types[pos] = tv;
+        if (inputs[pos].type_annotation) |ann| {
+            switch (ann) {
+                .type => |tv| {
+                    if (tv == ctx.getSelfTypeSentinel()) {
+                        concrete_types[pos] = type_tv;
+                    } else if (tv == ctx.getAnyTypeSentinel()) {
+                        has_any = true;
+                        any_position = pos;
+                        concrete_types[pos] = ctx.getDispatchAnySentinel();
+                    } else {
+                        concrete_types[pos] = tv;
+                    }
+                },
+                // A protocol-bound input describes the set of types that
+                // satisfy the protocol, not a single dispatch type. Treat it
+                // as the implementing type for validation purposes; the
+                // runtime check carries the real enforcement.
+                .protocol => concrete_types[pos] = type_tv,
             }
         } else {
             // Unannotated input -- treat as `self`

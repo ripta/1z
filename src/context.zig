@@ -14,6 +14,7 @@ const Value = value_mod.Value;
 const debugger_mod = @import("debugger/mod.zig");
 
 const dispatch_helpers = @import("primitives/dispatch_helpers.zig");
+const protocols_mod = @import("primitives/protocols.zig");
 
 const dispatch_mod = @import("dispatch.zig");
 const DispatchEntry = dispatch_mod.DispatchEntry;
@@ -209,11 +210,37 @@ pub const AnonymousUnionKeyContext = struct {
 };
 
 /// A deferred protocol obligation recorded during module loading.
+///
 /// Validated after all definitions in the module have been processed.
+///
+/// The descriptor pointer is the durable handle to the protocol's methods and name; resolving the
+/// type's `TypeValue` happens at validation time.
 pub const ProtocolObligation = struct {
     type_name: []const u8,
-    methods_array: []const Value,
-    protocol_name: []const u8,
+    descriptor: *const value_mod.ProtocolDescriptor,
+};
+
+/// Key for the per-context protocol satisfies-check memo.
+///
+/// It's keyed on the pointer pair of the implementing type's descriptor and the protocol descriptor.
+/// Both pointers are stable for the lifetime of the `Context`.
+pub const ProtocolSatisfiesKey = struct {
+    type_descriptor: *const value_mod.TypeDescriptor,
+    protocol_descriptor: *const value_mod.ProtocolDescriptor,
+};
+
+pub const ProtocolSatisfiesKeyContext = struct {
+    pub fn hash(_: @This(), key: ProtocolSatisfiesKey) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(std.mem.asBytes(&@intFromPtr(key.type_descriptor)));
+        h.update(std.mem.asBytes(&@intFromPtr(key.protocol_descriptor)));
+        return h.final();
+    }
+
+    pub fn eql(_: @This(), a: ProtocolSatisfiesKey, b: ProtocolSatisfiesKey) bool {
+        return a.type_descriptor == b.type_descriptor and
+            a.protocol_descriptor == b.protocol_descriptor;
+    }
 };
 
 /// ErrorDetail captures information about an error for debugging purposes.
@@ -379,6 +406,9 @@ pub const Context = struct {
     /// Monotonic counter for assigning unique dispatch IDs to word definitions.
     /// Atomic for future thread-safety requirements.
     next_dispatch_id: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// Monotonic counter for assigning unique IDs to protocol descriptors.
+    /// Atomic for future thread-safety requirements (M:N scheduler).
+    next_protocol_id: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// Dispatch table for user-defined operator/method dispatch.
     dispatch: DispatchTable,
     /// JIT dispatch table mapping word IDs to compiled code pointers.
@@ -495,6 +525,23 @@ pub const Context = struct {
         AnonymousUnionKeyContext,
         80,
     ) = .{},
+    /// Owned storage for ProtocolDescriptor records allocated via
+    /// createProtocolDescriptor. Each protocol{ definition produces a fresh
+    /// descriptor; the list keeps stable pointers for the lifetime of the
+    /// Context and lets deinit release the list header.
+    protocol_descriptors: std.ArrayListUnmanaged(*value_mod.ProtocolDescriptor) = .{},
+    /// Memo of protocol satisfies-check results keyed on the
+    /// (implementing type descriptor, protocol descriptor) pointer pair.
+    /// Populated lazily on first check, and coarsely invalidated on any
+    /// dispatch-table mutation (method registration or dispatch-frame pop)
+    /// so a `(type, protocol)` answer cannot stay stale across a REPL or
+    /// runtime `method{` binding.
+    protocol_satisfies_cache: std.HashMapUnmanaged(
+        ProtocolSatisfiesKey,
+        bool,
+        ProtocolSatisfiesKeyContext,
+        80,
+    ) = .{},
     /// Registry of known pragma keys and their validation rules.
     pragma_registry: std.StringHashMapUnmanaged(PragmaRegistration) = .{},
     /// Stack of pragma frames for file-scoped pragma values.
@@ -603,16 +650,23 @@ pub const Context = struct {
         inline for (0..num_variants) |i| {
             const tag: std.meta.Tag(value_mod.Value) = @enumFromInt(i);
             const name = dispatch_mod.builtinTypeName(tag);
-            const desc = try value_mod.createBuiltinTypeDescriptor(
-                alloc,
-                builtinDescriptorFlags(tag),
-            );
 
-            const tv = try alloc.create(value_mod.TypeValue);
-            tv.* = .{ .name = name, .descriptor = desc };
+            // Umbrella type names (e.g. `constraint`) cover more than one
+            // variant tag. Reuse an already-allocated TypeValue when its
+            // name matches so `type-of` returns the same pointer and a
+            // single entry survives in `builtin_type_values`.
+            const tv = if (self.builtin_type_values.get(name)) |existing| existing else blk: {
+                const desc = try value_mod.createBuiltinTypeDescriptor(
+                    alloc,
+                    builtinDescriptorFlags(tag),
+                );
+                const new_tv = try alloc.create(value_mod.TypeValue);
+                new_tv.* = .{ .name = name, .descriptor = desc };
+                try self.builtin_type_values.put(self.allocator, name, new_tv);
+                break :blk new_tv;
+            };
 
             self.builtin_type_array[i] = tv;
-            try self.builtin_type_values.put(self.allocator, name, tv);
         }
     }
 
@@ -936,6 +990,8 @@ pub const Context = struct {
         self.parameterized_type_descriptors.deinit(self.allocator);
         self.struct_descriptors.deinit(self.allocator);
         self.anonymous_union_type_values.deinit(self.allocator);
+        self.protocol_descriptors.deinit(self.allocator);
+        self.protocol_satisfies_cache.deinit(self.allocator);
         self.dispatch.deinit();
         self.jit_dispatch.deinit();
         var pic_iter = self.pic_cache.iterator();
@@ -2446,6 +2502,47 @@ pub const Context = struct {
         return tv;
     }
 
+    /// Allocate a fresh ProtocolDescriptor owned by this Context. Each call
+    /// produces a distinct descriptor with a unique monotonic protocol_id;
+    /// there is no structural interning by name, mirroring the word-identity
+    /// semantics already in place for dispatch IDs. The descriptor body lives
+    /// in the quotation arena. The list header is freed by deinit.
+    pub fn createProtocolDescriptor(
+        self: *Context,
+        name: []const u8,
+        methods: []const value_mod.Value,
+    ) !*value_mod.ProtocolDescriptor {
+        self.acquireSharedWrite();
+        defer self.releaseSharedWrite();
+
+        const alloc = self.quotationAllocator();
+        const desc = try alloc.create(value_mod.ProtocolDescriptor);
+        const name_dup = try alloc.dupe(u8, name);
+        const methods_dup = try alloc.alloc(value_mod.Value, methods.len);
+        @memcpy(methods_dup, methods);
+        desc.* = .{
+            .name = name_dup,
+            .methods = methods_dup,
+            .protocol_id = self.next_protocol_id.fetchAdd(1, .monotonic),
+        };
+        try self.protocol_descriptors.append(self.allocator, desc);
+        return desc;
+    }
+
+    /// Look up a cached satisfies-check result for `(type_desc, protocol_desc)`.
+    /// Returns `null` if no entry exists yet or the cache was invalidated
+    /// since the last write. The lock-free read pattern matches `pic_cache`.
+    pub fn lookupProtocolSatisfies(self: *const Context, key: ProtocolSatisfiesKey) ?bool {
+        return self.protocol_satisfies_cache.get(key);
+    }
+
+    /// Store the outcome of a satisfies-check. Best-effort: on allocation
+    /// failure the cache simply does not learn the entry, matching the
+    /// pattern in `getOrAllocPicTable`.
+    pub fn storeProtocolSatisfies(self: *Context, key: ProtocolSatisfiesKey, value: bool) void {
+        self.protocol_satisfies_cache.put(self.allocator, key, value) catch {};
+    }
+
     pub fn getOrCreateParameterizedTypeDescriptor(
         self: *Context,
         base: *const value_mod.TypeValue,
@@ -2703,6 +2800,7 @@ pub const Context = struct {
             self.dispatch_frames.items[last].deinit(self.allocator);
             self.dispatch_frames.items.len -= 1;
             self.dispatch.generation +%= 1;
+            self.protocol_satisfies_cache.clearRetainingCapacity();
         }
     }
 
@@ -2726,6 +2824,9 @@ pub const Context = struct {
         } else {
             try self.dispatch.register(key, entry, allow_overwrite);
         }
+        // Any new method binding may flip a satisfies-check answer; clear
+        // coarsely. (Reached only on a successful register.)
+        self.protocol_satisfies_cache.clearRetainingCapacity();
     }
 
     /// Look up a dispatch entry by key, walking frames then base table.
@@ -3612,33 +3713,63 @@ pub const Context = struct {
             if (param.is_row_variable) continue;
             defer concrete_index += 1;
 
-            const expected_tv = param.type_annotation orelse continue;
-            if (self.any_type_sentinel) |any_tv| {
-                if (expected_tv == any_tv) continue;
-            }
+            const ann = param.type_annotation orelse continue;
 
             const offset_from_top = concrete_params - 1 - concrete_index;
             const stack_index = self.stack.depth() - 1 - offset_from_top;
             const val = self.stack.items.items[stack_index];
 
-            const val_tv = helpers.resolveValueTypeValue(self, val) orelse continue;
-            if (helpers.valueMatchesType(self, val, expected_tv)) continue;
+            switch (ann) {
+                .type => |expected_tv| {
+                    if (self.any_type_sentinel) |any_tv| {
+                        if (expected_tv == any_tv) continue;
+                    }
 
-            // Type mismatch
-            const actual_name = val_tv.name;
-            const msg = std.fmt.allocPrint(self.arena.allocator(), "type mismatch for parameter '{s}': expected {s}, got {s}", .{ param.name, expected_tv.name, actual_name }) catch "type mismatch";
+                    const val_tv = helpers.resolveValueTypeValue(self, val) orelse continue;
+                    if (helpers.valueMatchesType(self, val, expected_tv)) continue;
 
-            const is_warning = if (self.getPragma("type-check")) |pv2| switch (pv2) {
-                .string => |s| std.mem.eql(u8, s, "warning"),
-                else => false,
-            } else false;
+                    const actual_name = val_tv.name;
+                    const msg = std.fmt.allocPrint(self.arena.allocator(), "type mismatch for parameter '{s}': expected {s}, got {s}", .{ param.name, expected_tv.name, actual_name }) catch "type mismatch";
 
-            if (is_warning) {
-                var tw = trace_mod.TraceWriter.init();
-                tw.print("warning: {s}\n", .{msg});
-            } else {
-                self.pending_error_message = msg;
-                return error.TypeError;
+                    const is_warning = if (self.getPragma("type-check")) |pv2| switch (pv2) {
+                        .string => |s| std.mem.eql(u8, s, "warning"),
+                        else => false,
+                    } else false;
+
+                    if (is_warning) {
+                        var tw = trace_mod.TraceWriter.init();
+                        tw.print("warning: {s}\n", .{msg});
+                    } else {
+                        self.pending_error_message = msg;
+                        return error.TypeError;
+                    }
+                },
+                .protocol => |descriptor| {
+                    const val_tv = helpers.resolveValueTypeValue(self, val) orelse continue;
+                    if (val_tv.descriptor == null) continue;
+
+                    const satisfies = try protocols_mod.satisfiesByDescriptor(self, val_tv, descriptor);
+                    if (satisfies) continue;
+
+                    const actual_name = val_tv.name;
+                    const msg = std.fmt.allocPrint(self.arena.allocator(), "parameter '{s}': type '{s}' does not satisfy protocol '{s}'", .{ param.name, actual_name, descriptor.name }) catch "protocol mismatch";
+
+                    const is_warning = if (self.getPragma("type-check")) |pv2| switch (pv2) {
+                        .string => |s| std.mem.eql(u8, s, "warning"),
+                        else => false,
+                    } else false;
+
+                    if (is_warning) {
+                        var tw = trace_mod.TraceWriter.init();
+                        tw.print("warning: {s}\n", .{msg});
+                    } else {
+                        self.thrown_error = value_mod.boxErrorObject(self.quotationAllocator(), .{
+                            .error_type = "protocol-error",
+                            .message = msg,
+                        }) catch null;
+                        return error.UserThrown;
+                    }
+                },
             }
         }
     }
@@ -5029,6 +5160,137 @@ test "anonymous union interning reuses type value for same member set" {
     try std.testing.expectEqualStrings("bignum|fixnum|string", union1.name);
     try std.testing.expect(union1.member_types != null);
     try std.testing.expectEqual(@as(usize, 3), union1.member_types.?.len);
+}
+
+test "createProtocolDescriptor returns stable distinct pointers" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const methods_a = [_]value_mod.Value{.{ .symbol = "cmp" }};
+    const methods_b = [_]value_mod.Value{.{ .symbol = "inspect" }};
+
+    const desc1 = try ctx.createProtocolDescriptor("comparable", &methods_a);
+    const desc2 = try ctx.createProtocolDescriptor("inspectable", &methods_b);
+    try std.testing.expect(desc1 != desc2);
+
+    // Re-defining a protocol with the same name still produces a distinct
+    // descriptor; no structural interning by name.
+    const desc3 = try ctx.createProtocolDescriptor("comparable", &methods_a);
+    try std.testing.expect(desc1 != desc3);
+}
+
+test "createProtocolDescriptor populates name and methods" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const methods = [_]value_mod.Value{ .{ .symbol = "cmp" }, .{ .symbol = ">string" } };
+    const desc = try ctx.createProtocolDescriptor("ordered-stringable", &methods);
+
+    try std.testing.expectEqualStrings("ordered-stringable", desc.name);
+    try std.testing.expectEqual(@as(usize, 2), desc.methods.len);
+    try std.testing.expectEqualStrings("cmp", desc.methods[0].symbol);
+    try std.testing.expectEqualStrings(">string", desc.methods[1].symbol);
+}
+
+test "createProtocolDescriptor assigns monotonic protocol_id" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const methods = [_]value_mod.Value{.{ .symbol = "cmp" }};
+    const desc0 = try ctx.createProtocolDescriptor("p0", &methods);
+    const desc1 = try ctx.createProtocolDescriptor("p1", &methods);
+    const desc2 = try ctx.createProtocolDescriptor("p2", &methods);
+
+    try std.testing.expectEqual(@as(u32, 0), desc0.protocol_id);
+    try std.testing.expectEqual(@as(u32, 1), desc1.protocol_id);
+    try std.testing.expectEqual(@as(u32, 2), desc2.protocol_id);
+}
+
+test "protocol satisfies cache returns stored hits" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    const string_tv = ctx.lookupBuiltinTypeValue("string").?;
+    const methods = [_]value_mod.Value{.{ .symbol = "cmp" }};
+    const desc = try ctx.createProtocolDescriptor("comparable", &methods);
+
+    const key_yes = ProtocolSatisfiesKey{
+        .type_descriptor = fixnum_tv.descriptor.?,
+        .protocol_descriptor = desc,
+    };
+    const key_no = ProtocolSatisfiesKey{
+        .type_descriptor = string_tv.descriptor.?,
+        .protocol_descriptor = desc,
+    };
+
+    ctx.storeProtocolSatisfies(key_yes, true);
+    ctx.storeProtocolSatisfies(key_no, false);
+
+    try std.testing.expectEqual(@as(?bool, true), ctx.lookupProtocolSatisfies(key_yes));
+    try std.testing.expectEqual(@as(?bool, false), ctx.lookupProtocolSatisfies(key_no));
+}
+
+test "protocol satisfies cache miss returns null" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    const methods = [_]value_mod.Value{.{ .symbol = "cmp" }};
+    const desc = try ctx.createProtocolDescriptor("comparable", &methods);
+
+    const key = ProtocolSatisfiesKey{
+        .type_descriptor = fixnum_tv.descriptor.?,
+        .protocol_descriptor = desc,
+    };
+
+    try std.testing.expectEqual(@as(?bool, null), ctx.lookupProtocolSatisfies(key));
+}
+
+test "protocol satisfies cache invalidated by method registration" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    const methods = [_]value_mod.Value{.{ .symbol = "cmp" }};
+    const desc = try ctx.createProtocolDescriptor("comparable", &methods);
+
+    const key = ProtocolSatisfiesKey{
+        .type_descriptor = fixnum_tv.descriptor.?,
+        .protocol_descriptor = desc,
+    };
+    ctx.storeProtocolSatisfies(key, true);
+    try std.testing.expectEqual(@as(?bool, true), ctx.lookupProtocolSatisfies(key));
+
+    const body = &[_]Instruction{.{ .op = .{ .push_literal = .{ .fixnum = 0 } }, .line = 0 }};
+    try ctx.registerDispatch(
+        .{ .dispatch_id = 7777, .type_a = fixnum_tv.descriptor.?, .type_b = ctx.getDispatchUnarySentinel().descriptor.? },
+        .{ .body = .{ .quotation = body } },
+        false,
+    );
+
+    try std.testing.expectEqual(@as(?bool, null), ctx.lookupProtocolSatisfies(key));
+}
+
+test "protocol satisfies cache invalidated by dispatch frame pop" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    const methods = [_]value_mod.Value{.{ .symbol = "cmp" }};
+    const desc = try ctx.createProtocolDescriptor("comparable", &methods);
+
+    const key = ProtocolSatisfiesKey{
+        .type_descriptor = fixnum_tv.descriptor.?,
+        .protocol_descriptor = desc,
+    };
+
+    try ctx.pushDispatchFrame();
+    ctx.storeProtocolSatisfies(key, true);
+    try std.testing.expectEqual(@as(?bool, true), ctx.lookupProtocolSatisfies(key));
+
+    ctx.popDispatchFrame();
+    try std.testing.expectEqual(@as(?bool, null), ctx.lookupProtocolSatisfies(key));
 }
 
 test "anonymous union descriptor flags are inferred by intersection" {
