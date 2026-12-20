@@ -4,7 +4,8 @@ use "testing" ;
 
 \ A helper defined inside a call'ed quotation is captured by local-scope and
 \ imported; a public word defined afterward resolves it at runtime.
-[ (h): [ 42 ] ;
+[
+  (h): [ 42 ] ;
   local-scope
 ] call import
 use-helper: ( -- fixnum ) [ (h) ] ;
