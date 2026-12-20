@@ -51,7 +51,7 @@ const flag_bit_never_returns: u8 = 1 << 4;
 
 /// Format version emitted into `onez_image_header.format_version`. Bumped
 /// when the on-disk layout changes in a way the loader cannot ignore.
-pub const format_version: u32 = 4;
+pub const format_version: u32 = 7;
 
 /// Counts that the metadata emitter plumbs back into `AotMetadata`. The
 /// codegen knows these as it walks the manifest, so emitting them here
@@ -97,6 +97,10 @@ pub const ImageEmissionStats = struct {
     /// and patched at load time with a freshly-allocated `*MutableMap`
     /// populated from the row's serialized entry bytes.
     mutable_map_slot_count: u32 = 0,
+    /// Number of distinct `*ProtocolDescriptor` pointers from protocol-bounded
+    /// call sites. Emitted as `onez_image_protocoldescriptor_slots[]` and
+    /// patched at load time by name lookup in the runtime context.
+    protocoldescriptor_slot_count: u32 = 0,
 };
 
 /// Knobs for `emitImageC`. The default (`metadata_only = false`) emits
@@ -223,6 +227,16 @@ pub fn emitImageCFromCollection(
 ) ImageEmitError!ImageEmissionStats {
     var stats: ImageEmissionStats = .{};
 
+    // Protocol descriptors may have been interned after the collection
+    // walk (bounded call sites come from the post-freeze word list), so
+    // their method effects join the tables here, before any emission
+    // reads them. The cross-ref re-run picks up TypeValues reached only
+    // through those method effects; both walks dedupe, so re-running is
+    // idempotent. Appending after body codegen is safe because slot and
+    // effect indices are append-only.
+    try registerProtocolMethodEffects(&collection.effect_table);
+    try collectDescriptorCrossRefs(&collection.struct_plans, &collection.struct_index, &collection.effect_table);
+
     try emitTypeDeclarations(out, allocator);
 
     const effect_table = &collection.effect_table;
@@ -248,6 +262,8 @@ pub fn emitImageCFromCollection(
     try emitTypeValueData(out, allocator, effect_table, struct_plans_items, struct_index);
     try emitTaggedDescriptionsStorage(out, allocator, effect_table, struct_index);
     try emitMutableMapDescriptionsStorage(out, allocator, effect_table, struct_index);
+    try emitProtocolDescriptorSlotTable(out, allocator, effect_table);
+    try emitProtocolDescriptorStorage(out, allocator, effect_table);
 
     try emitWordNameStrings(out, allocator, manifest);
     try emitWordDiagnosticStrings(out, allocator, ctx, manifest);
@@ -264,6 +280,7 @@ pub fn emitImageCFromCollection(
     stats.struct_type_slot_count = @intCast(struct_plans_items.len);
     stats.tagged_slot_count = effect_table.taggedSlotCount();
     stats.mutable_map_slot_count = effect_table.mutableMapSlotCount();
+    stats.protocoldescriptor_slot_count = effect_table.protocolSlotCount();
     return stats;
 }
 
@@ -345,6 +362,14 @@ pub const StackEffectTable = struct {
     /// the same runtime pointer. Indices are 0-based with no sentinel.
     mutable_map_slots: std.ArrayListUnmanaged(*const value_mod.MutableMap) = .{},
     mutable_map_slot_index: std.AutoHashMapUnmanaged(*const value_mod.MutableMap, u32) = .{},
+    /// Distinct `*ProtocolDescriptor` pointers reached from protocol-bounded
+    /// call sites in AOT-compiled word bodies or from `.protocol` annotations
+    /// in serialized stack effects. The loader reuses a same-named descriptor
+    /// from the runtime context when one exists, reconstructs it from the
+    /// description row otherwise, and patches the slot. Indices are 0-based
+    /// with no sentinel.
+    protocol_slots: std.ArrayListUnmanaged(*const value_mod.ProtocolDescriptor) = .{},
+    protocol_slot_index: std.AutoHashMapUnmanaged(*const value_mod.ProtocolDescriptor, u32) = .{},
 
     fn init(allocator: Allocator) StackEffectTable {
         return .{ .allocator = allocator };
@@ -363,6 +388,8 @@ pub const StackEffectTable = struct {
         self.tagged_slot_index.deinit(self.allocator);
         self.mutable_map_slots.deinit(self.allocator);
         self.mutable_map_slot_index.deinit(self.allocator);
+        self.protocol_slots.deinit(self.allocator);
+        self.protocol_slot_index.deinit(self.allocator);
     }
 
     /// Insert if absent, returning the assigned index. The sentinel
@@ -428,6 +455,16 @@ pub const StackEffectTable = struct {
         return idx;
     }
 
+    /// Intern a `*ProtocolDescriptor` pointer. Returns the assigned
+    /// 0-based slot index; identical pointers collapse to the same slot.
+    pub fn internProtocol(self: *StackEffectTable, pd: *const value_mod.ProtocolDescriptor) Allocator.Error!u32 {
+        if (self.protocol_slot_index.get(pd)) |idx| return idx;
+        const idx: u32 = @intCast(self.protocol_slots.items.len);
+        try self.protocol_slots.append(self.allocator, pd);
+        try self.protocol_slot_index.put(self.allocator, pd, idx);
+        return idx;
+    }
+
     fn effectCount(self: *const StackEffectTable) u32 {
         // +1 for the reserved sentinel at index 0.
         return @intCast(self.effects.items.len + 1);
@@ -452,6 +489,10 @@ pub const StackEffectTable = struct {
 
     fn mutableMapSlotCount(self: *const StackEffectTable) u32 {
         return @intCast(self.mutable_map_slots.items.len);
+    }
+
+    fn protocolSlotCount(self: *const StackEffectTable) u32 {
+        return @intCast(self.protocol_slots.items.len);
     }
 
     fn lookupEffect(self: *const StackEffectTable, effect: *const StackEffect) u32 {
@@ -489,6 +530,12 @@ pub const StackEffectTable = struct {
     /// null when the pointer has not been interned.
     pub fn lookupMutableMapSlot(self: *const StackEffectTable, m: *const value_mod.MutableMap) ?u32 {
         return self.mutable_map_slot_index.get(m);
+    }
+
+    /// Look up the 0-based protocol slot index for `pd`. Returns
+    /// null when the pointer has not been interned.
+    pub fn lookupProtocolSlot(self: *const StackEffectTable, pd: *const value_mod.ProtocolDescriptor) ?u32 {
+        return self.protocol_slot_index.get(pd);
     }
 };
 
@@ -831,15 +878,36 @@ fn registerParam(
             .type => |tv| {
                 _ = try table.internType(tv);
             },
-            // Protocol descriptor serialization is not yet wired through the
-            // AOT slot tables; skip interning for now so a binary with a
-            // protocol-bound signature builds without crashing. The slot
-            // emitted at the use site reads as "no annotation".
-            .protocol => {},
+            // The descriptor joins the protocol slot table so the loader can
+            // reconstruct it at startup; the param row references it through
+            // `annotation_slot` with kind 2.
+            .protocol => |pd| {
+                _ = try table.internProtocol(pd);
+            },
         }
     }
     if (param.quotation_effect) |nested| {
         try registerStackEffect(table, nested);
+    }
+}
+
+/// Intern the per-method stack effects of every interned protocol
+/// descriptor so the description rows can reference them by index.
+/// Fixed-point walk: registering a method effect interns its param
+/// annotations, and a `.protocol` annotation may append a new
+/// descriptor to `protocol_slots`, whose methods then get walked in a
+/// later iteration. Runs at emission time so it covers descriptors
+/// interned after the collection walk (bounded call sites are interned
+/// from the post-freeze word list).
+fn registerProtocolMethodEffects(table: *StackEffectTable) Allocator.Error!void {
+    var cursor: usize = 0;
+    while (cursor < table.protocol_slots.items.len) : (cursor += 1) {
+        const pd = table.protocol_slots.items[cursor];
+        for (pd.methods) |*entry| {
+            if (entry.* == .stack_effect) {
+                try registerStackEffect(table, &entry.stack_effect);
+            }
+        }
     }
 }
 
@@ -1363,6 +1431,148 @@ fn emitMutableMapDescriptionsStorage(
         try out.appendSlice(allocator, ") },\n");
     }
     try out.appendSlice(allocator, "};\n\n");
+}
+
+/// Emit `onez_image_protocoldescriptor_slots[]`: one NULL pointer per
+/// distinct ProtocolDescriptor reached through protocol-bounded call sites
+/// in compiled word bodies or `.protocol` annotations in serialized stack
+/// effects. The loader patches each slot with the runtime descriptor
+/// (reused by name or reconstructed from the description row). No-op when
+/// no protocol descriptors have been interned.
+fn emitProtocolDescriptorSlotTable(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    table: *const StackEffectTable,
+) Allocator.Error!void {
+    if (table.protocolSlotCount() == 0) return;
+    var num_buf: [32]u8 = undefined;
+    try out.appendSlice(allocator, "__attribute__((used)) struct onez_protocoldescriptor *onez_image_protocoldescriptor_slots[");
+    try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{table.protocolSlotCount()}) catch unreachable);
+    try out.appendSlice(allocator, "] = {\n");
+    for (table.protocol_slots.items, 0..) |pd, i| {
+        try out.appendSlice(allocator, "    NULL, /* slot ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{i}) catch unreachable);
+        try out.appendSlice(allocator, ": protocol ");
+        try out.appendSlice(allocator, pd.name);
+        try out.appendSlice(allocator, " (filled by the loader). */\n");
+    }
+    try out.appendSlice(allocator, "};\n\n");
+}
+
+/// Emit `onez_image_protocoldescriptor_descriptions_storage[]`: one row per
+/// slot in `onez_image_protocoldescriptor_slots[]`. Each row carries the
+/// full descriptor fields (name, methods, protocol_id) so the loader can
+/// reconstruct the descriptor when no same-named protocol exists in the
+/// runtime context. No-op when no protocol descriptors have been interned.
+fn emitProtocolDescriptorStorage(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    table: *const StackEffectTable,
+) Allocator.Error!void {
+    if (table.protocolSlotCount() == 0) return;
+    var num_buf: [32]u8 = undefined;
+
+    for (table.protocol_slots.items, 0..) |pd, i| {
+        try out.appendSlice(allocator, "static const char onez_image_pd_");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{i}) catch unreachable);
+        try out.appendSlice(allocator, "_name[] = ");
+        try emitCStringLiteral(out, allocator, pd.name);
+        try out.appendSlice(allocator, ";\n");
+
+        var mi: usize = 0;
+        var m: u32 = 0;
+        while (mi < pd.methods.len) : (mi += 1) {
+            const entry = pd.methods[mi];
+            if (entry != .symbol) continue;
+            try out.appendSlice(allocator, "static const char ");
+            try writeProtocolMethodNameSym(out, allocator, i, m);
+            try out.appendSlice(allocator, "[] = ");
+            try emitCStringLiteral(out, allocator, entry.symbol);
+            try out.appendSlice(allocator, ";\n");
+            m += 1;
+        }
+
+        if (m > 0) {
+            try out.appendSlice(allocator, "static const onez_image_protocol_method_t ");
+            try writeProtocolMethodsSym(out, allocator, i);
+            try out.appendSlice(allocator, "[] = {\n");
+            mi = 0;
+            m = 0;
+            while (mi < pd.methods.len) : (mi += 1) {
+                if (pd.methods[mi] != .symbol) continue;
+                const method_name = pd.methods[mi].symbol;
+                // A `.stack_effect` immediately following the symbol is the
+                // method's declared effect, mirroring the satisfies-check
+                // walk in primitives/protocols.zig.
+                const effect_idx: u32 = if (mi + 1 < pd.methods.len and pd.methods[mi + 1] == .stack_effect)
+                    table.lookupEffect(&pd.methods[mi + 1].stack_effect)
+                else
+                    0;
+                try out.appendSlice(allocator, "    { .name = ");
+                try writeProtocolMethodNameSym(out, allocator, i, m);
+                try out.appendSlice(allocator, ", .name_len = ");
+                try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{method_name.len}) catch unreachable);
+                try out.appendSlice(allocator, ", .stack_effect_idx = ");
+                try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{effect_idx}) catch unreachable);
+                try out.appendSlice(allocator, " },\n");
+                m += 1;
+            }
+            try out.appendSlice(allocator, "};\n");
+        }
+    }
+    try out.append(allocator, '\n');
+
+    try out.appendSlice(allocator, "static const onez_image_protocoldescriptor_description_t onez_image_protocoldescriptor_descriptions_storage[] = {\n");
+    for (table.protocol_slots.items, 0..) |pd, i| {
+        const method_count = countProtocolMethods(pd);
+        try out.appendSlice(allocator, "    { .name = onez_image_pd_");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{i}) catch unreachable);
+        try out.appendSlice(allocator, "_name, .name_len = ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{pd.name.len}) catch unreachable);
+        try out.appendSlice(allocator, ", .slot = ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{i}) catch unreachable);
+        try out.appendSlice(allocator, ", .protocol_id = ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{pd.protocol_id}) catch unreachable);
+        try out.appendSlice(allocator, ", .method_count = ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{method_count}) catch unreachable);
+        try out.appendSlice(allocator, ", .methods = ");
+        if (method_count > 0) {
+            try writeProtocolMethodsSym(out, allocator, i);
+        } else {
+            try out.appendSlice(allocator, "NULL");
+        }
+        try out.appendSlice(allocator, " },\n");
+    }
+    try out.appendSlice(allocator, "};\n\n");
+}
+
+/// Count the method rows of a descriptor: one per `.symbol` entry in the
+/// flat symbol/effect sequence.
+fn countProtocolMethods(pd: *const value_mod.ProtocolDescriptor) u32 {
+    var n: u32 = 0;
+    for (pd.methods) |entry| {
+        if (entry == .symbol) n += 1;
+    }
+    return n;
+}
+
+fn writeProtocolMethodNameSym(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    pd_idx: usize,
+    method_idx: u32,
+) Allocator.Error!void {
+    var buf: [64]u8 = undefined;
+    try out.appendSlice(allocator, std.fmt.bufPrint(&buf, "onez_image_pd_{d}_m{d}_name", .{ pd_idx, method_idx }) catch unreachable);
+}
+
+fn writeProtocolMethodsSym(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    pd_idx: usize,
+) Allocator.Error!void {
+    var buf: [48]u8 = undefined;
+    try out.appendSlice(allocator, std.fmt.bufPrint(&buf, "onez_image_pd_{d}_methods", .{pd_idx}) catch unreachable);
 }
 
 /// Emit the per-effect param arrays plus the `onez_image_stack_effects_storage[]`
@@ -2089,17 +2299,21 @@ fn emitEffectParamArray(
     try writeEffectParamArraySym(out, allocator, eff_idx, is_input);
     try out.appendSlice(allocator, "[] = {\n");
     for (params, 0..) |param, i| {
-        // Protocol-bound annotations are serialized as "no annotation" for
-        // now; the parallel slot table for descriptors lands with later AOT
-        // work. Drop them at emission so the binary still builds.
-        const has_concrete_type = if (param.type_annotation) |ann| ann == .type else false;
-        const has_type: u8 = if (has_concrete_type) 1 else 0;
+        // `annotation_kind` discriminates which slot table
+        // `annotation_slot` indexes: 1 = typevalue slots (1-based, 0
+        // doubles as a lookup miss), 2 = protocol descriptor slots
+        // (0-based). A protocol pointer missing from the intern table
+        // degrades to "no annotation" rather than emitting a dangling
+        // index.
+        const annotation: struct { kind: u8, slot: u32 } = if (param.type_annotation) |ann| switch (ann) {
+            .type => |tv| .{ .kind = 1, .slot = table.type_slot_index.get(tv) orelse 0 },
+            .protocol => |pd| if (table.lookupProtocolSlot(pd)) |slot|
+                .{ .kind = 2, .slot = slot }
+            else
+                .{ .kind = 0, .slot = 0 },
+        } else .{ .kind = 0, .slot = 0 };
         const has_quot: u8 = if (param.quotation_effect != null) 1 else 0;
         const is_row: u8 = if (param.is_row_variable) 1 else 0;
-        const type_slot: u32 = if (param.type_annotation) |ann| switch (ann) {
-            .type => |tv| table.type_slot_index.get(tv) orelse 0,
-            .protocol => 0,
-        } else 0;
         const quot_idx: u32 = if (param.quotation_effect) |nested|
             table.lookupEffect(nested)
         else
@@ -2110,12 +2324,12 @@ fn emitEffectParamArray(
         try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{param.name.len}) catch unreachable);
         try out.appendSlice(allocator, ", .is_row_variable = ");
         try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{is_row}) catch unreachable);
-        try out.appendSlice(allocator, ", .has_type_annotation = ");
-        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{has_type}) catch unreachable);
+        try out.appendSlice(allocator, ", .annotation_kind = ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{annotation.kind}) catch unreachable);
         try out.appendSlice(allocator, ", .has_quotation_effect = ");
         try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{has_quot}) catch unreachable);
-        try out.appendSlice(allocator, ", ._pad = 0, .typevalue_slot = ");
-        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{type_slot}) catch unreachable);
+        try out.appendSlice(allocator, ", ._reserved = 0, .annotation_slot = ");
+        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{annotation.slot}) catch unreachable);
         try out.appendSlice(allocator, ", .quotation_effect_idx = ");
         try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{quot_idx}) catch unreachable);
         try out.appendSlice(allocator, " },\n");
@@ -2252,10 +2466,14 @@ fn emitTypeDeclarations(
         \\    const char *name;
         \\    uint32_t name_len;
         \\    uint8_t  is_row_variable;
-        \\    uint8_t  has_type_annotation;
+        \\    uint8_t  annotation_kind;       /* 0 = none, 1 = type, 2 = protocol */
         \\    uint8_t  has_quotation_effect;
-        \\    uint8_t  _pad;
-        \\    uint32_t typevalue_slot;
+        \\    uint8_t  _reserved;
+        \\    uint32_t annotation_slot;       /* kind 1: index into onez_image_typevalue_slots   */
+        \\                                    /*         (1-based; 0 doubles as a lookup miss).  */
+        \\                                    /* kind 2: index into                              */
+        \\                                    /*         onez_image_protocoldescriptor_slots     */
+        \\                                    /*         (0-based; kind discriminates).         */
         \\    uint32_t quotation_effect_idx;
         \\} onez_image_stack_effect_param_t;
         \\
@@ -2424,6 +2642,28 @@ fn emitTypeDeclarations(
         \\    uint32_t       entries_bytecode_len;
         \\} onez_image_mutable_map_description_t;
         \\
+        \\/* One required method of a protocol. The effect index points into       */
+        \\/* onez_image_stack_effects_storage[]; 0 means no declared effect.        */
+        \\typedef struct onez_image_protocol_method {
+        \\    const char *name;
+        \\    uint32_t    name_len;
+        \\    uint32_t    stack_effect_idx;     /* 0 = no declared effect */
+        \\} onez_image_protocol_method_t;
+        \\
+        \\/* Per-slot description for protocol-bounded dispatch. The loader reuses  */
+        \\/* a same-named descriptor from the runtime context's protocol registry   */
+        \\/* when one exists; otherwise it reconstructs the descriptor from these   */
+        \\/* fields. Either way it patches                                          */
+        \\/* onez_image_protocoldescriptor_slots[slot] with the pointer.            */
+        \\typedef struct onez_image_protocoldescriptor_description {
+        \\    const char *name;
+        \\    uint32_t    name_len;
+        \\    uint32_t    slot;                 /* index into onez_image_protocoldescriptor_slots */
+        \\    uint32_t    protocol_id;          /* build-time intern key; preserved at load */
+        \\    uint32_t    method_count;
+        \\    const struct onez_image_protocol_method *methods;
+        \\} onez_image_protocoldescriptor_description_t;
+        \\
         \\typedef struct onez_image_header {
         \\    uint32_t format_version;
         \\    uint32_t module_count;
@@ -2437,6 +2677,7 @@ fn emitTypeDeclarations(
         \\    uint32_t parameter_slot_count;
         \\    uint32_t tagged_slot_count;
         \\    uint32_t mutable_map_slot_count;
+        \\    uint32_t protocoldescriptor_slot_count;
         \\    const struct onez_image_module *modules;
         \\    const struct onez_image_word *words;
         \\    const struct onez_image_marker *markers;
@@ -2448,6 +2689,7 @@ fn emitTypeDeclarations(
         \\    const struct onez_image_parameter_description *parameter_descriptions;
         \\    const struct onez_image_tagged_description *tagged_descriptions;
         \\    const struct onez_image_mutable_map_description *mutable_map_descriptions;
+        \\    const struct onez_image_protocoldescriptor_description *protocoldescriptor_descriptions;
         \\} onez_image_header_t;
         \\
         \\
@@ -2990,6 +3232,7 @@ fn emitHeader(
     const parameter_slot_count: u32 = effect_table.parameterSlotCount();
     const tagged_slot_count: u32 = effect_table.taggedSlotCount();
     const mutable_map_slot_count: u32 = effect_table.mutableMapSlotCount();
+    const protocoldescriptor_slot_count: u32 = effect_table.protocolSlotCount();
 
     const has_entries = manifest.entries.len > 0;
     const modules_ref: []const u8 = if (has_entries) "onez_image_modules_storage" else "NULL";
@@ -3003,6 +3246,7 @@ fn emitHeader(
     const parameter_descs_ref: []const u8 = if (parameter_slot_count > 0) "onez_image_parameter_descriptions_storage" else "NULL";
     const tagged_descs_ref: []const u8 = if (tagged_slot_count > 0) "onez_image_tagged_descriptions_storage" else "NULL";
     const mutable_map_descs_ref: []const u8 = if (mutable_map_slot_count > 0) "onez_image_mutable_map_descriptions_storage" else "NULL";
+    const protocoldescriptor_descs_ref: []const u8 = if (protocoldescriptor_slot_count > 0) "onez_image_protocoldescriptor_descriptions_storage" else "NULL";
 
     try out.appendSlice(allocator,
         \\__attribute__((used)) const onez_image_header_t onez_image_v1 = {
@@ -3031,6 +3275,8 @@ fn emitHeader(
     try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{tagged_slot_count}) catch unreachable);
     try out.appendSlice(allocator, ",\n    .mutable_map_slot_count = ");
     try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{mutable_map_slot_count}) catch unreachable);
+    try out.appendSlice(allocator, ",\n    .protocoldescriptor_slot_count = ");
+    try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{protocoldescriptor_slot_count}) catch unreachable);
     try out.appendSlice(allocator, ",\n    .modules = ");
     try out.appendSlice(allocator, modules_ref);
     try out.appendSlice(allocator, ",\n    .words = ");
@@ -3053,6 +3299,8 @@ fn emitHeader(
     try out.appendSlice(allocator, tagged_descs_ref);
     try out.appendSlice(allocator, ",\n    .mutable_map_descriptions = ");
     try out.appendSlice(allocator, mutable_map_descs_ref);
+    try out.appendSlice(allocator, ",\n    .protocoldescriptor_descriptions = ");
+    try out.appendSlice(allocator, protocoldescriptor_descs_ref);
     try out.appendSlice(allocator,
         \\,
         \\};
@@ -3098,7 +3346,7 @@ test "emitImageC: empty manifest emits header with zero counts and NULL tables" 
     try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_header_t") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_v1") != null);
 
-    try testing.expect(std.mem.indexOf(u8, out.items, ".format_version = 4") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, ".format_version = 7") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, ".module_count = 0") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, ".word_count = 0") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, ".modules = NULL") != null);
@@ -3377,6 +3625,11 @@ test "emitImageC: stack-effect table dedupes type slots and emits sentinel index
 
     // The nested-quotation param should reference an effect index >= 1.
     try testing.expect(std.mem.indexOf(u8, out.items, ".has_quotation_effect = 1") != null);
+
+    // Type-annotated params carry kind 1 with a 1-based slot; a kind-1
+    // row with slot 0 would mean the annotation lost its slot lookup.
+    try testing.expect(std.mem.indexOf(u8, out.items, ".annotation_kind = 1") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, ".annotation_kind = 1, .has_quotation_effect = 0, ._reserved = 0, .annotation_slot = 0,") == null);
 
     // Dedup is implied by the slot-count check above (baseline + 2);
     // tv_a appearing twice in the inputs would push the count to
@@ -4660,4 +4913,145 @@ test "emitImageC: dispatch entry quotation body interns referenced types" {
     // land in the slot table.
     try testing.expect(std.mem.indexOf(u8, out.items, "method-body-ref") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "dispatch-key-type") != null);
+}
+
+test "emitImageC: protocol annotation interns descriptor and emits full description row" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+    const arena = ctx.quotationAllocator();
+
+    // A protocol with one effect-carrying method and one bare method.
+    const cmp_inputs = try arena.dupe(StackEffectParam, &.{
+        .{ .name = "a" },
+        .{ .name = "b" },
+    });
+    const cmp_outputs = try arena.dupe(StackEffectParam, &.{
+        .{ .name = "r" },
+    });
+    const methods = [_]value_mod.Value{
+        .{ .symbol = "cmp" },
+        .{ .stack_effect = .{ .inputs = cmp_inputs, .outputs = cmp_outputs } },
+        .{ .symbol = "show" },
+    };
+    const pd = try ctx.createProtocolDescriptor("orderly", &methods);
+
+    // A word whose stack effect carries the protocol bound. The
+    // collection walk reaches the descriptor through registerParam.
+    const instrs = try arena.dupe(Instruction, &.{
+        .{ .op = .{ .push_literal = .{ .fixnum = 1 } }, .line = 0, .column = 0 },
+    });
+    const eff_inputs = try arena.dupe(StackEffectParam, &.{
+        .{ .name = "x", .type_annotation = .{ .protocol = pd } },
+    });
+    const eff_outputs = try arena.dupe(StackEffectParam, &.{});
+    const m = try arena.create(Module);
+    m.* = .{ .name = "demo", .words = .{} };
+    try m.words.put(arena, "bounded", .{
+        .action = .{ .compound = instrs },
+        .stack_effect = .{ .inputs = eff_inputs, .outputs = eff_outputs },
+    });
+    {
+        const cache_alloc = ctx.module_cache_value.header.allocator;
+        try ctx.module_cache_value.map.put(cache_alloc, try cache_alloc.dupe(u8, "demo"), .{ .module = m });
+    }
+
+    var manifest = try aot_image.buildImageManifest(&ctx, testing.allocator);
+    defer manifest.deinit(testing.allocator);
+    var lookup: std.StringHashMapUnmanaged(u32) = .{};
+    defer lookup.deinit(testing.allocator);
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(testing.allocator);
+
+    const stats = try emitImageC(&out, testing.allocator, &ctx, manifest, &lookup, .{});
+
+    try testing.expectEqual(@as(u32, 1), stats.protocoldescriptor_slot_count);
+    // Sentinel + the word's effect + the cmp method's effect.
+    try testing.expectEqual(@as(u32, 3), stats.stack_effect_count);
+
+    try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_protocoldescriptor_slots[1]") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_pd_0_name[] = \"orderly\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_pd_0_m0_name[] = \"cmp\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "onez_image_pd_0_m1_name[] = \"show\"") != null);
+
+    // The method array: cmp carries the interned effect index, show none.
+    try testing.expect(std.mem.indexOf(u8, out.items, ".name = onez_image_pd_0_m0_name, .name_len = 3, .stack_effect_idx = 2 }") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, ".name = onez_image_pd_0_m1_name, .name_len = 4, .stack_effect_idx = 0 }") != null);
+
+    // The description row carries the full reconstruction surface.
+    var row_buf: [128]u8 = undefined;
+    const row = std.fmt.bufPrint(
+        &row_buf,
+        ".slot = 0, .protocol_id = {d}, .method_count = 2, .methods = onez_image_pd_0_methods",
+        .{pd.protocol_id},
+    ) catch unreachable;
+    try testing.expect(std.mem.indexOf(u8, out.items, row) != null);
+
+    try testing.expect(std.mem.indexOf(u8, out.items, ".protocoldescriptor_slot_count = 1") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, ".protocoldescriptor_descriptions = onez_image_protocoldescriptor_descriptions_storage") != null);
+
+    // The bounded param row references the descriptor's slot with kind 2;
+    // the cmp method's bare params carry kind 0.
+    try testing.expect(std.mem.indexOf(u8, out.items, ".annotation_kind = 2, .has_quotation_effect = 0, ._reserved = 0, .annotation_slot = 0,") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, ".annotation_kind = 0") != null);
+}
+
+test "registerProtocolMethodEffects reaches protocols and TypeValues through method effects" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+    const arena = ctx.quotationAllocator();
+    const baseline = try baselineSlotCounts(&ctx);
+
+    // Protocol Q, reachable only through P's method-effect annotation.
+    const q = try ctx.createProtocolDescriptor("quaffable", &.{.{ .symbol = "quaff" }});
+
+    // A TypeValue reachable only through P's method-effect annotation.
+    const desc = try value_mod.createBuiltinTypeDescriptor(arena, .{});
+    const tv = try arena.create(value_mod.TypeValue);
+    tv.* = .{ .name = "goblet", .descriptor = desc };
+
+    const sip_inputs = try arena.dupe(StackEffectParam, &.{
+        .{ .name = "x", .type_annotation = .{ .protocol = q } },
+        .{ .name = "y", .type_annotation = .{ .type = tv } },
+    });
+    const sip_outputs = try arena.dupe(StackEffectParam, &.{});
+    const p_methods = [_]value_mod.Value{
+        .{ .symbol = "sip" },
+        .{ .stack_effect = .{ .inputs = sip_inputs, .outputs = sip_outputs } },
+    };
+    const p = try ctx.createProtocolDescriptor("sippable", &p_methods);
+
+    // Only P is annotated on a word; Q and the TypeValue must arrive
+    // through the fixed-point method-effect walk.
+    const instrs = try arena.dupe(Instruction, &.{
+        .{ .op = .{ .push_literal = .{ .fixnum = 1 } }, .line = 0, .column = 0 },
+    });
+    const eff_inputs = try arena.dupe(StackEffectParam, &.{
+        .{ .name = "x", .type_annotation = .{ .protocol = p } },
+    });
+    const eff_outputs = try arena.dupe(StackEffectParam, &.{});
+    const m = try arena.create(Module);
+    m.* = .{ .name = "demo", .words = .{} };
+    try m.words.put(arena, "bounded", .{
+        .action = .{ .compound = instrs },
+        .stack_effect = .{ .inputs = eff_inputs, .outputs = eff_outputs },
+    });
+    {
+        const cache_alloc = ctx.module_cache_value.header.allocator;
+        try ctx.module_cache_value.map.put(cache_alloc, try cache_alloc.dupe(u8, "demo"), .{ .module = m });
+    }
+
+    var manifest = try aot_image.buildImageManifest(&ctx, testing.allocator);
+    defer manifest.deinit(testing.allocator);
+    var lookup: std.StringHashMapUnmanaged(u32) = .{};
+    defer lookup.deinit(testing.allocator);
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(testing.allocator);
+
+    const stats = try emitImageC(&out, testing.allocator, &ctx, manifest, &lookup, .{});
+
+    try testing.expectEqual(@as(u32, 2), stats.protocoldescriptor_slot_count);
+    try testing.expectEqual(baseline.typevalue_slot_count + 1, stats.typevalue_slot_count);
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"sippable\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"quaffable\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"goblet\"") != null);
 }

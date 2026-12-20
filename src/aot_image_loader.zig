@@ -57,13 +57,21 @@ pub const Marker = extern struct {
 };
 
 pub const StackEffectParam = extern struct {
+    /// `annotation_kind` values, mirroring the C declaration.
+    pub const annotation_none: u8 = 0;
+    pub const annotation_type: u8 = 1;
+    pub const annotation_protocol: u8 = 2;
+
     name: [*]const u8,
     name_len: u32,
     is_row_variable: u8,
-    has_type_annotation: u8,
+    /// Discriminates which slot table `annotation_slot` indexes:
+    /// 0 = no annotation, 1 = typevalue slots (1-based; 0 doubles as
+    /// a lookup miss), 2 = protocol descriptor slots (0-based).
+    annotation_kind: u8,
     has_quotation_effect: u8,
-    _pad: u8,
-    typevalue_slot: u32,
+    _reserved: u8,
+    annotation_slot: u32,
     quotation_effect_idx: u32,
 };
 
@@ -223,6 +231,28 @@ pub const MutableMapDescription = extern struct {
     entries_bytecode_len: u32,
 };
 
+/// Zig mirror of `onez_image_protocol_method_t`. One required method of a
+/// protocol; `stack_effect_idx` indexes the image's stack-effect table and
+/// 0 means the method has no declared effect.
+pub const ProtocolMethod = extern struct {
+    name: [*]const u8,
+    name_len: u32,
+    stack_effect_idx: u32,
+};
+
+/// Zig mirror of `onez_image_protocoldescriptor_description_t`. One row per
+/// slot in `onez_image_protocoldescriptor_slots[]`. The loader reuses a
+/// same-named protocol from the runtime context when one exists, otherwise
+/// reconstructs the descriptor from these fields, and patches the slot.
+pub const ProtocolDescriptorDescription = extern struct {
+    name: [*]const u8,
+    name_len: u32,
+    slot: u32,
+    protocol_id: u32,
+    method_count: u32,
+    methods: ?[*]const ProtocolMethod,
+};
+
 pub const Header = extern struct {
     format_version: u32,
     module_count: u32,
@@ -236,6 +266,7 @@ pub const Header = extern struct {
     parameter_slot_count: u32,
     tagged_slot_count: u32,
     mutable_map_slot_count: u32,
+    protocoldescriptor_slot_count: u32,
     modules: ?[*]const Module,
     words: ?[*]const Word,
     markers: ?[*]const Marker,
@@ -247,6 +278,7 @@ pub const Header = extern struct {
     parameter_descriptions: ?[*]const ParameterDescription,
     tagged_descriptions: ?[*]const TaggedDescription,
     mutable_map_descriptions: ?[*]const MutableMapDescription,
+    protocoldescriptor_descriptions: ?[*]const ProtocolDescriptorDescription,
 };
 
 /// Slot table type matching the C declaration:
@@ -290,6 +322,13 @@ pub const TaggedSlotTable = [*]?*const value_mod.Value;
 /// is preserved.
 pub const MutableMapSlotTable = [*]?*value_mod.MutableMap;
 
+/// Slot table for `*ProtocolDescriptor` pointers at protocol-bounded call
+/// sites. Each slot is populated by the loader: a same-named protocol from
+/// the runtime context's registry when one exists, a descriptor
+/// reconstructed from the description row otherwise. Null when no bounded
+/// sites were emitted (zero-slot count).
+pub const ProtocolDescriptorSlotTable = [*]?*const value_mod.ProtocolDescriptor;
+
 /// All loader-populated slot tables, passed together so the
 /// `loadIntoContext` signature stays compact as new tables land. Any
 /// individual field may be null when its corresponding C symbol was
@@ -301,6 +340,7 @@ pub const SlotTables = struct {
     parameters: ?ParameterSlotTable = null,
     tagged: ?TaggedSlotTable = null,
     mutable_maps: ?MutableMapSlotTable = null,
+    protocol_descriptors: ?ProtocolDescriptorSlotTable = null,
 };
 
 /// PIC snapshot relocation entry. Each entry says "rewrite this
@@ -350,7 +390,13 @@ pub fn loadIntoContext(
     }
 
     ctx.runtime_image_loaded = true;
-    try populateModulesAndWords(ctx, header);
+    // Protocol descriptor slots populate before word decoding so the
+    // `.protocol` annotations in word stack effects resolve through the
+    // patched table. The reverse dependency does not exist: protocol
+    // reconstruction reads only the header's effect tables and the
+    // runtime's pre-image protocol registry.
+    try populateProtocolDescriptorSlots(ctx, header, slots.protocol_descriptors);
+    try populateModulesAndWords(ctx, header, slots.protocol_descriptors);
     try populateTypeValueSlots(ctx, header, slots.typevalues, slots.struct_types);
     try populateMarkerSlots(ctx, header, slots.markers);
     try populateParameterSlots(ctx, header, slots.parameters);
@@ -374,6 +420,8 @@ pub fn loadIntoContext(
     ctx.image_tagged_slot_count = header.tagged_slot_count;
     ctx.image_mutable_map_slots = slots.mutable_maps;
     ctx.image_mutable_map_slot_count = header.mutable_map_slot_count;
+    ctx.image_protocoldescriptor_slots = slots.protocol_descriptors;
+    ctx.image_protocoldescriptor_slot_count = header.protocoldescriptor_slot_count;
 
     // Mutable_map slots populate before tagged slots so a tagged
     // inner value carrying a `.mutable_map` resolves correctly.
@@ -389,7 +437,11 @@ pub fn loadIntoContext(
 
 // -- Module + word population ------------------------------------------
 
-fn populateModulesAndWords(ctx: *Context, header: *const Header) LoaderError!void {
+fn populateModulesAndWords(
+    ctx: *Context,
+    header: *const Header,
+    protocol_slots: ?ProtocolDescriptorSlotTable,
+) LoaderError!void {
     if (header.module_count == 0) return;
     const modules = header.modules orelse return;
     const words = header.words orelse return;
@@ -414,7 +466,7 @@ fn populateModulesAndWords(ctx: *Context, header: *const Header) LoaderError!voi
             const word_name = nameSlice(w.name, w.name_len);
 
             const markers_slice = try buildMarkerSlice(arena, w);
-            const stack_effect = try decodeStackEffect(arena, header, w.stack_effect_idx);
+            const stack_effect = try decodeStackEffect(arena, header, w.stack_effect_idx, protocol_slots);
             const body = try decodeWordBody(arena, w);
             const diag = decodeDiagnosticMetadata(w);
 
@@ -534,22 +586,25 @@ fn buildMarkerSlice(arena: Allocator, w: Word) LoaderError![]const *value_mod.Ma
 }
 
 /// Resolve a stack-effect index against the image's effect table and
-/// produce a runtime `StackEffect` allocated in the arena. Index 0 is
-/// the "no effect" sentinel; structural decoding only at M1 -- the
-/// type-annotation slot lookup yields a structural pointer if the
-/// blob loader has already filled the slot, NULL otherwise.
+/// produce a runtime `StackEffect` allocated in the arena. Protocol
+/// annotations resolve through `protocol_slots` (populated before any
+/// word decoding runs); a null table or a not-yet-patched slot leaves
+/// the annotation unrestored rather than failing the load, which
+/// covers self- and forward-references while
+/// `populateProtocolDescriptorSlots` is still patching the table.
 fn decodeStackEffect(
     arena: Allocator,
     header: *const Header,
     effect_idx: u32,
+    protocol_slots: ?ProtocolDescriptorSlotTable,
 ) LoaderError!?stack_effect_mod.StackEffect {
     if (effect_idx == 0) return null;
     if (effect_idx >= header.stack_effect_count) return LoaderError.BadStackEffectIndex;
     const effects = header.stack_effects orelse return LoaderError.BadStackEffectIndex;
     const eff = effects[effect_idx];
 
-    const inputs = try decodeStackEffectParams(arena, eff.inputs, eff.input_count);
-    const outputs = try decodeStackEffectParams(arena, eff.outputs, eff.output_count);
+    const inputs = try decodeStackEffectParams(arena, header, eff.inputs, eff.input_count, protocol_slots);
+    const outputs = try decodeStackEffectParams(arena, header, eff.outputs, eff.output_count, protocol_slots);
     return stack_effect_mod.StackEffect{
         .inputs = inputs,
         .outputs = outputs,
@@ -558,8 +613,10 @@ fn decodeStackEffect(
 
 fn decodeStackEffectParams(
     arena: Allocator,
+    header: *const Header,
     src: ?[*]const StackEffectParam,
     count: u32,
+    protocol_slots: ?ProtocolDescriptorSlotTable,
 ) LoaderError![]const stack_effect_mod.StackEffectParam {
     if (count == 0 or src == null) return &.{};
     const ptr = src.?;
@@ -568,15 +625,28 @@ fn decodeStackEffectParams(
     var i: u32 = 0;
     while (i < count) : (i += 1) {
         const ip = ptr[i];
+        const annotation: ?stack_effect_mod.TypeAnnotation = switch (ip.annotation_kind) {
+            // TypeValue annotations are deferred to future fidelity
+            // work; the row carries the slot index, but restoring it
+            // needs the typevalue slot table patched before word
+            // decoding, which the loader does not yet guarantee.
+            StackEffectParam.annotation_type => null,
+            StackEffectParam.annotation_protocol => blk: {
+                if (ip.annotation_slot >= header.protocoldescriptor_slot_count)
+                    return LoaderError.BadSlotIndex;
+                const table = protocol_slots orelse break :blk null;
+                const pd = table[ip.annotation_slot] orelse break :blk null;
+                break :blk .{ .protocol = pd };
+            },
+            else => null,
+        };
         out[i] = .{
             .name = nameSlice(ip.name, ip.name_len),
             .is_row_variable = ip.is_row_variable != 0,
-            // Quotation effects and type annotations are deferred to
-            // future fidelity work; M1 carries names + row-variable
-            // flag only. Slot-based annotations fill in lazily once
-            // the blob path patches the slot table (task 2/3).
+            // Quotation-effect restoration is deferred to future
+            // fidelity work; the row carries the effect index only.
             .quotation_effect = null,
-            .type_annotation = null,
+            .type_annotation = annotation,
         };
     }
     return out;
@@ -1273,6 +1343,85 @@ fn replaceWordBodyWithTypeValuePush(
     word_entry.action = .{ .compound = instrs };
 }
 
+// -- Protocol descriptor slot population --------------------------------
+
+/// Walk the protocol descriptor description table and patch
+/// `onez_image_protocoldescriptor_slots[]`. For each row, a same-named
+/// protocol already registered in `ctx.protocol_descriptors` is reused so
+/// identity stays single-sourced, mirroring the TypeValue reuse in
+/// `populateTypeValueSlots`. Otherwise the descriptor is reconstructed
+/// from the row's serialized fields (name, methods with optional declared
+/// effects, protocol_id) and registered, so the slot pointer is the same
+/// pointer the satisfies-memo and introspection see. The build-time
+/// `protocol_id` is preserved and `next_protocol_id` advanced past it so
+/// later runtime-created protocols cannot collide.
+fn populateProtocolDescriptorSlots(
+    ctx: *Context,
+    header: *const Header,
+    slots: ?ProtocolDescriptorSlotTable,
+) LoaderError!void {
+    if (header.protocoldescriptor_slot_count == 0) return;
+    const descs = header.protocoldescriptor_descriptions orelse return;
+    const slot_table = slots orelse return;
+    var i: u32 = 0;
+    while (i < header.protocoldescriptor_slot_count) : (i += 1) {
+        const row = descs[i];
+        if (row.slot >= header.protocoldescriptor_slot_count) return LoaderError.BadSlotIndex;
+        const name = nameSlice(row.name, row.name_len);
+        const existing: ?*value_mod.ProtocolDescriptor = blk: {
+            for (ctx.protocol_descriptors.items) |pd| {
+                if (std.mem.eql(u8, pd.name, name)) break :blk pd;
+            }
+            break :blk null;
+        };
+        const pd = existing orelse try reconstructProtocolDescriptor(ctx, header, row, slots);
+        slot_table[row.slot] = pd;
+    }
+}
+
+/// Allocate a runtime ProtocolDescriptor from a description row. Method
+/// rows decode into the flat symbol/effect Value sequence the
+/// satisfies-check walks: one `.symbol` per method, followed by a
+/// `.stack_effect` when the row carries a non-zero effect index. Method
+/// name slices point directly at the binary's static C data.
+///
+/// `protocol_slots` is the in-progress slot table: a method effect
+/// whose param references an already-patched slot restores its
+/// protocol annotation; a self- or forward-reference reads an
+/// unpatched slot and the annotation stays unrestored. No runtime
+/// consumer reads protocol annotations on protocol-method effects, so
+/// the partial restoration is acceptable.
+fn reconstructProtocolDescriptor(
+    ctx: *Context,
+    header: *const Header,
+    row: ProtocolDescriptorDescription,
+    protocol_slots: ?ProtocolDescriptorSlotTable,
+) LoaderError!*value_mod.ProtocolDescriptor {
+    const arena = ctx.quotationAllocator();
+    var methods: std.ArrayListUnmanaged(value_mod.Value) = .{};
+    defer methods.deinit(arena);
+    if (row.method_count > 0) {
+        const method_rows = row.methods orelse return LoaderError.BadStackEffectIndex;
+        var m: u32 = 0;
+        while (m < row.method_count) : (m += 1) {
+            const method = method_rows[m];
+            methods.append(arena, .{ .symbol = nameSlice(method.name, method.name_len) }) catch
+                return LoaderError.OutOfMemory;
+            if (method.stack_effect_idx != 0) {
+                const effect = (try decodeStackEffect(arena, header, method.stack_effect_idx, protocol_slots)) orelse
+                    return LoaderError.BadStackEffectIndex;
+                methods.append(arena, .{ .stack_effect = effect }) catch
+                    return LoaderError.OutOfMemory;
+            }
+        }
+    }
+    const pd = ctx.createProtocolDescriptor(nameSlice(row.name, row.name_len), methods.items) catch
+        return LoaderError.OutOfMemory;
+    pd.protocol_id = row.protocol_id;
+    _ = ctx.next_protocol_id.fetchMax(row.protocol_id + 1, .monotonic);
+    return pd;
+}
+
 // -- PIC relocation walk -----------------------------------------------
 
 fn resolvePicRelocations(
@@ -1376,6 +1525,8 @@ fn emptyHeader() Header {
         .parameter_descriptions = null,
         .tagged_descriptions = null,
         .mutable_map_descriptions = null,
+        .protocoldescriptor_slot_count = 0,
+        .protocoldescriptor_descriptions = null,
     };
 }
 
@@ -2199,4 +2350,282 @@ test "loadIntoContext: absent diagnostic metadata leaves ModuleWord fields null"
     try testing.expectEqual(@as(usize, 0), mw.source_line);
     try testing.expectEqual(@as(usize, 0), mw.source_column);
     try testing.expect(mw.provenance == null);
+}
+
+fn paramRow(name: []const u8) StackEffectParam {
+    return .{
+        .name = name.ptr,
+        .name_len = @intCast(name.len),
+        .is_row_variable = 0,
+        .annotation_kind = StackEffectParam.annotation_none,
+        .has_quotation_effect = 0,
+        ._reserved = 0,
+        .annotation_slot = 0,
+        .quotation_effect_idx = 0,
+    };
+}
+
+fn protocolParamRow(name: []const u8, slot: u32) StackEffectParam {
+    var row = paramRow(name);
+    row.annotation_kind = StackEffectParam.annotation_protocol;
+    row.annotation_slot = slot;
+    return row;
+}
+
+test "loadIntoContext: protocol descriptor slot reconstructs from description row" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    // Effect index 1 for the cmp method: ( a b -- r ).
+    const cmp_inputs = [_]StackEffectParam{ paramRow("a"), paramRow("b") };
+    const cmp_outputs = [_]StackEffectParam{paramRow("r")};
+    const effects = [_]StackEffect{
+        .{ .inputs = null, .input_count = 0, .outputs = null, .output_count = 0 },
+        .{ .inputs = &cmp_inputs, .input_count = 2, .outputs = &cmp_outputs, .output_count = 1 },
+    };
+
+    const pd_name = "orderly";
+    const method_rows = [_]ProtocolMethod{
+        .{ .name = "cmp", .name_len = 3, .stack_effect_idx = 1 },
+        .{ .name = "show", .name_len = 4, .stack_effect_idx = 0 },
+    };
+    const descs = [_]ProtocolDescriptorDescription{.{
+        .name = pd_name.ptr,
+        .name_len = pd_name.len,
+        .slot = 0,
+        .protocol_id = 7,
+        .method_count = 2,
+        .methods = &method_rows,
+    }};
+
+    var header = emptyHeader();
+    header.stack_effect_count = 2;
+    header.stack_effects = &effects;
+    header.protocoldescriptor_slot_count = 1;
+    header.protocoldescriptor_descriptions = &descs;
+
+    var slots = [_]?*const value_mod.ProtocolDescriptor{null};
+    try loadIntoContext(&ctx, &header, .{ .protocol_descriptors = &slots }, null);
+
+    const pd = slots[0] orelse return error.TestExpectedDescriptor;
+    try testing.expectEqualStrings("orderly", pd.name);
+    try testing.expectEqual(@as(u32, 7), pd.protocol_id);
+
+    // Flat symbol/effect sequence: cmp + its effect, then bare show.
+    try testing.expectEqual(@as(usize, 3), pd.methods.len);
+    try testing.expectEqualStrings("cmp", pd.methods[0].symbol);
+    try testing.expect(pd.methods[1] == .stack_effect);
+    try testing.expectEqual(@as(usize, 2), pd.methods[1].stack_effect.inputs.len);
+    try testing.expectEqual(@as(usize, 1), pd.methods[1].stack_effect.outputs.len);
+    try testing.expectEqualStrings("show", pd.methods[2].symbol);
+
+    // The slot pointer is the registered descriptor: identity is
+    // single-sourced for the satisfies-memo and introspection.
+    try testing.expectEqual(@as(usize, 1), ctx.protocol_descriptors.items.len);
+    try testing.expectEqual(@as(*const value_mod.ProtocolDescriptor, ctx.protocol_descriptors.items[0]), pd);
+
+    // next_protocol_id advanced past the serialized id.
+    try testing.expect(ctx.next_protocol_id.load(.monotonic) >= 8);
+}
+
+test "loadIntoContext: protocol descriptor slot reuses same-named runtime descriptor" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    const existing = try ctx.createProtocolDescriptor("orderly", &.{.{ .symbol = "cmp" }});
+
+    const pd_name = "orderly";
+    const descs = [_]ProtocolDescriptorDescription{.{
+        .name = pd_name.ptr,
+        .name_len = pd_name.len,
+        .slot = 0,
+        .protocol_id = 9,
+        .method_count = 0,
+        .methods = null,
+    }};
+
+    var header = emptyHeader();
+    header.protocoldescriptor_slot_count = 1;
+    header.protocoldescriptor_descriptions = &descs;
+
+    var slots = [_]?*const value_mod.ProtocolDescriptor{null};
+    try loadIntoContext(&ctx, &header, .{ .protocol_descriptors = &slots }, null);
+
+    // The slot points at the pre-existing descriptor; nothing new was
+    // registered and the serialized fields were ignored.
+    try testing.expectEqual(@as(?*const value_mod.ProtocolDescriptor, existing), slots[0]);
+    try testing.expectEqual(@as(usize, 1), ctx.protocol_descriptors.items.len);
+    try testing.expect(existing.protocol_id != 9);
+}
+
+test "loadIntoContext: protocol method with out-of-range effect index errors" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    const pd_name = "orderly";
+    const method_rows = [_]ProtocolMethod{
+        .{ .name = "cmp", .name_len = 3, .stack_effect_idx = 9 },
+    };
+    const descs = [_]ProtocolDescriptorDescription{.{
+        .name = pd_name.ptr,
+        .name_len = pd_name.len,
+        .slot = 0,
+        .protocol_id = 1,
+        .method_count = 1,
+        .methods = &method_rows,
+    }};
+
+    var header = emptyHeader();
+    header.protocoldescriptor_slot_count = 1;
+    header.protocoldescriptor_descriptions = &descs;
+
+    var slots = [_]?*const value_mod.ProtocolDescriptor{null};
+    try testing.expectError(
+        LoaderError.BadStackEffectIndex,
+        loadIntoContext(&ctx, &header, .{ .protocol_descriptors = &slots }, null),
+    );
+}
+
+test "loadIntoContext: word effect param restores protocol annotation through slot table" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    // Effect index 1: ( x: orderly -- ) referencing protocol slot 0.
+    const bounded_inputs = [_]StackEffectParam{protocolParamRow("x", 0)};
+    const effects = [_]StackEffect{
+        .{ .inputs = null, .input_count = 0, .outputs = null, .output_count = 0 },
+        .{ .inputs = &bounded_inputs, .input_count = 1, .outputs = null, .output_count = 0 },
+    };
+
+    const pd_name = "orderly";
+    const descs = [_]ProtocolDescriptorDescription{.{
+        .name = pd_name.ptr,
+        .name_len = pd_name.len,
+        .slot = 0,
+        .protocol_id = 3,
+        .method_count = 0,
+        .methods = null,
+    }};
+
+    const w_name = "bounded";
+    const m_name = "demo";
+    var w = wordRow(w_name, 1, 0);
+    w.stack_effect_idx = 1;
+    const words = [_]Word{w};
+    const modules = [_]Module{
+        .{ .name = m_name.ptr, .name_len = m_name.len, .word_start_idx = 0, .word_count = 1 },
+    };
+
+    var header = emptyHeader();
+    header.module_count = 1;
+    header.word_count = 1;
+    header.modules = &modules;
+    header.words = &words;
+    header.stack_effect_count = 2;
+    header.stack_effects = &effects;
+    header.protocoldescriptor_slot_count = 1;
+    header.protocoldescriptor_descriptions = &descs;
+
+    var slots = [_]?*const value_mod.ProtocolDescriptor{null};
+    try loadIntoContext(&ctx, &header, .{ .protocol_descriptors = &slots }, null);
+
+    const pd = slots[0] orelse return error.TestExpectedDescriptor;
+    const entry = ctx.module_cache_value.map.get(m_name) orelse return error.TestExpectedModule;
+    const mw = entry.module.words.get(w_name) orelse return error.TestExpectedWord;
+    const effect = mw.stack_effect orelse return error.TestExpectedEffect;
+    try testing.expectEqual(@as(usize, 1), effect.inputs.len);
+    const annotation = effect.inputs[0].type_annotation orelse return error.TestExpectedAnnotation;
+    // Pointer identity into the slot table: the annotation is the same
+    // descriptor the satisfies-memo and the dispatch helper see.
+    try testing.expect(annotation == .protocol);
+    try testing.expectEqual(pd, annotation.protocol);
+}
+
+test "loadIntoContext: protocol method effect referencing its own slot loads" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    // Effect index 1: ( a: orderly -- ) where slot 0 is the protocol
+    // being reconstructed -- a self-reference read while the slot is
+    // still unpatched.
+    const cmp_inputs = [_]StackEffectParam{protocolParamRow("a", 0)};
+    const effects = [_]StackEffect{
+        .{ .inputs = null, .input_count = 0, .outputs = null, .output_count = 0 },
+        .{ .inputs = &cmp_inputs, .input_count = 1, .outputs = null, .output_count = 0 },
+    };
+
+    const pd_name = "orderly";
+    const method_rows = [_]ProtocolMethod{
+        .{ .name = "cmp", .name_len = 3, .stack_effect_idx = 1 },
+    };
+    const descs = [_]ProtocolDescriptorDescription{.{
+        .name = pd_name.ptr,
+        .name_len = pd_name.len,
+        .slot = 0,
+        .protocol_id = 4,
+        .method_count = 1,
+        .methods = &method_rows,
+    }};
+
+    var header = emptyHeader();
+    header.stack_effect_count = 2;
+    header.stack_effects = &effects;
+    header.protocoldescriptor_slot_count = 1;
+    header.protocoldescriptor_descriptions = &descs;
+
+    var slots = [_]?*const value_mod.ProtocolDescriptor{null};
+    try loadIntoContext(&ctx, &header, .{ .protocol_descriptors = &slots }, null);
+
+    const pd = slots[0] orelse return error.TestExpectedDescriptor;
+    try testing.expectEqualStrings("orderly", pd.name);
+    // The self-referencing method param stays unrestored.
+    try testing.expectEqual(@as(usize, 2), pd.methods.len);
+    try testing.expect(pd.methods[1] == .stack_effect);
+    try testing.expect(pd.methods[1].stack_effect.inputs[0].type_annotation == null);
+}
+
+test "loadIntoContext: word effect param with out-of-range protocol slot errors" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    const bounded_inputs = [_]StackEffectParam{protocolParamRow("x", 5)};
+    const effects = [_]StackEffect{
+        .{ .inputs = null, .input_count = 0, .outputs = null, .output_count = 0 },
+        .{ .inputs = &bounded_inputs, .input_count = 1, .outputs = null, .output_count = 0 },
+    };
+
+    const pd_name = "orderly";
+    const descs = [_]ProtocolDescriptorDescription{.{
+        .name = pd_name.ptr,
+        .name_len = pd_name.len,
+        .slot = 0,
+        .protocol_id = 5,
+        .method_count = 0,
+        .methods = null,
+    }};
+
+    const w_name = "bounded";
+    const m_name = "demo";
+    var w = wordRow(w_name, 1, 0);
+    w.stack_effect_idx = 1;
+    const words = [_]Word{w};
+    const modules = [_]Module{
+        .{ .name = m_name.ptr, .name_len = m_name.len, .word_start_idx = 0, .word_count = 1 },
+    };
+
+    var header = emptyHeader();
+    header.module_count = 1;
+    header.word_count = 1;
+    header.modules = &modules;
+    header.words = &words;
+    header.stack_effect_count = 2;
+    header.stack_effects = &effects;
+    header.protocoldescriptor_slot_count = 1;
+    header.protocoldescriptor_descriptions = &descs;
+
+    var slots = [_]?*const value_mod.ProtocolDescriptor{null};
+    try testing.expectError(
+        LoaderError.BadSlotIndex,
+        loadIntoContext(&ctx, &header, .{ .protocol_descriptors = &slots }, null),
+    );
 }

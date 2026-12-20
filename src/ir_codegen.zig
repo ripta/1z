@@ -515,6 +515,15 @@ pub const AotWordDesc = struct {
     /// AOT codegen uses this to format the qualified asm-name override as `<parent>/<name>`;
     /// a null or empty parent falls back to a bare-name asm-name.
     parent: ?[]const u8 = null,
+    /// Dispatch ID for protocol-bounded call sites. Zero when the word is not a
+    /// protocol-bounded generic.
+    bounded_dispatch_id: u32 = 0,
+    /// When non-null, this word is a protocol-bounded generic. AOT codegen emits
+    /// the satisfies-and-dispatch helper at call sites, referencing the descriptor
+    /// via a slot-table index instead of a process-local pointer.
+    bounded_protocol: ?*const value_mod.ProtocolDescriptor = null,
+    /// Arity for the bounded dispatch. Meaningful only when `bounded_protocol` is non-null.
+    bounded_arity: dispatch_helpers.ProtocolArity = .unary,
 };
 
 const supported_binary_ops = [_][]const u8{ "+", "-", "*", "/", "div", "rem", "%" };
@@ -862,6 +871,19 @@ pub const ResolvedWord = struct {
     /// The compiler emits a terminal return after the call instead of
     /// continuing control flow in the current block.
     never_returns: bool = false,
+    /// Monotonic dispatch ID of the callee, used by the protocol-bounded
+    /// dispatch helper to resolve the concrete-type method.
+    dispatch_id: u32 = 0,
+    /// When non-null, this call is a protocol-bounded generic dispatch site:
+    /// the compiler emits `satisfiesAndDispatch` instead of installing a PIC
+    /// or an ordinary dispatch. Carries the bound protocol and arity.
+    bounded_protocol: ?*const value_mod.ProtocolDescriptor = null,
+    bounded_arity: dispatch_helpers.ProtocolArity = .unary,
+    /// Diagnostic identity (`satisfies-and-dispatch[<protocol>]`) baked into
+    /// the helper call so word traces, scheduler dumps, and error backtraces
+    /// name the bounded site by its protocol. Set whenever `bounded_protocol`
+    /// is set.
+    bounded_trace_name: ?[]const u8 = null,
 };
 
 /// Callback interface for resolving word names to dispatch table IDs.
@@ -1731,6 +1753,7 @@ pub const AotImageSlotMaps = struct {
     parameter_slot_index: *const std.AutoHashMapUnmanaged(*const value_mod.Parameter, u32),
     tagged_slot_index: *const std.AutoHashMapUnmanaged(ibc.TaggedKey, u32),
     mutable_map_slot_index: *const std.AutoHashMapUnmanaged(*const value_mod.MutableMap, u32),
+    protocol_slot_index: *const std.AutoHashMapUnmanaged(*const value_mod.ProtocolDescriptor, u32),
 };
 
 /// Resolution result for a typed-literal slot lookup. Carries the
@@ -1840,6 +1863,12 @@ const CompileState = struct {
     retain_slot_fn: c.ir_ref = c.IR_UNUSED,
     release_slot_fn: c.ir_ref = c.IR_UNUSED,
     validate_params_fn: c.ir_ref = c.IR_UNUSED,
+    /// Function ref for `jitSatisfiesAndDispatch`, emitted at protocol-bounded
+    /// generic dispatch sites. JIT-only; left unused in AOT mode.
+    satisfies_dispatch_fn: c.ir_ref = c.IR_UNUSED,
+    /// Function ref for `aotSatisfiesAndDispatch`, emitted at protocol-bounded
+    /// generic dispatch sites in AOT mode. JIT mode uses satisfies_dispatch_fn.
+    aot_satisfies_dispatch_fn: c.ir_ref = c.IR_UNUSED,
     interp_ctx: ?*const Context = null,
     /// Interpreter PIC table for the word being compiled. Each instruction
     /// index maps to a PolymorphicCache recording observed type pairs.
@@ -5381,6 +5410,31 @@ fn compileInstructions(
                                 resetStackToPhysical(stack, sp.*);
                             }
                         }
+                    } else if (state.aot_mode and resolved.bounded_protocol != null and state.aot_slot_maps != null) {
+                        // AOT protocol-bounded generic dispatch: emit the
+                        // slot-indexed helper that satisfies-checks the
+                        // operand(s) and dispatches the concrete-type method.
+                        // Uses slot-table index instead of a process-local
+                        // descriptor pointer so the AOT binary works across
+                        // process boundaries.
+                        if (sp.* < effective_in) return IrCodegenError.StackUnderflow;
+
+                        try materializeQuotations(state, stack, sp.*);
+                        flushToPhysicalStack(state, stack, sp.*);
+                        _ = emitCallbackPreamble(state, sp.*);
+
+                        emitAotSatisfiesAndDispatch(state, resolved.dispatch_id, resolved.bounded_protocol.?, resolved.bounded_arity, instr.line);
+
+                        if (exitFallsThrough(state.exit_kind)) {
+                            const had_row = sp.* > 0 and stack[0].isRowRegion();
+                            sp.* = sp.* - effective_in + effective_out;
+                            if (had_row and sp.* == 0) {
+                                reloadBaseAfterDynamicCall(state);
+                                sp.* = 1;
+                            } else {
+                                resetStackToPhysical(stack, sp.*);
+                            }
+                        }
                     } else if (state.aot_mode) {
                         // AOT mode: direct call by name or interpreter fallback
                         if (sp.* < effective_in) return IrCodegenError.StackUnderflow;
@@ -5394,6 +5448,34 @@ fn compileInstructions(
                         }
 
                         emitAotWordCall(state, ctx_val, name, resolved, instr.line);
+
+                        if (exitFallsThrough(state.exit_kind)) {
+                            const had_row = sp.* > 0 and stack[0].isRowRegion();
+                            sp.* = sp.* - effective_in + effective_out;
+                            if (had_row and sp.* == 0) {
+                                reloadBaseAfterDynamicCall(state);
+                                sp.* = 1;
+                            } else {
+                                resetStackToPhysical(stack, sp.*);
+                            }
+                        }
+                    } else if (resolved.bounded_protocol != null) {
+                        // Protocol-bounded generic dispatch: emit the helper that
+                        // satisfies-checks the operand(s) and dispatches the
+                        // concrete-type method in one call. No PIC is installed,
+                        // and the protocol bound is checked exactly once (by the
+                        // helper) rather than re-validated. The emission predicate
+                        // guarantees the bound protocol requires this generic, so a
+                        // satisfying operand always resolves a method -- the helper
+                        // never reaches its raise-on-miss path, matching the
+                        // interpreter's behavior.
+                        if (sp.* < effective_in) return IrCodegenError.StackUnderflow;
+
+                        try materializeQuotations(state, stack, sp.*);
+                        flushToPhysicalStack(state, stack, sp.*);
+                        _ = emitCallbackPreamble(state, sp.*);
+
+                        emitSatisfiesAndDispatch(state, resolved.dispatch_id, @intFromPtr(resolved.bounded_protocol.?), resolved.bounded_arity, resolved.bounded_trace_name orelse name, instr.line);
 
                         if (exitFallsThrough(state.exit_kind)) {
                             const had_row = sp.* > 0 and stack[0].isRowRegion();
@@ -5611,12 +5693,14 @@ const PreScanFlags = struct {
     needs_param_validation: bool = false,
     needs_poly_fallback: bool = false,
     needs_pic_dispatch: bool = false,
+    needs_satisfies_dispatch: bool = false,
 
     fn needsErrorPropagation(self: PreScanFlags) bool {
         return self.needs_error_handling or self.needs_safepoint or
             self.needs_dynamic_vars or self.needs_iterators or
             self.needs_native_call or self.needs_dispatch or
-            self.needs_param_validation or self.needs_poly_fallback;
+            self.needs_param_validation or self.needs_poly_fallback or
+            self.needs_satisfies_dispatch;
     }
 };
 
@@ -5664,6 +5748,9 @@ fn preScanInstructions(
                             }
                             if (resolved.stack_effect_ptr != null) {
                                 flags.needs_param_validation = true;
+                            }
+                            if (resolved.bounded_protocol != null) {
+                                flags.needs_satisfies_dispatch = true;
                             }
                         } else if (!in_quotation) {
                             return IrCodegenError.NotCompilable;
@@ -5840,6 +5927,11 @@ fn compileWordPass(
     else
         c.IR_UNUSED;
 
+    const satisfies_dispatch_fn = if (scan_flags.needs_satisfies_dispatch)
+        c.ir_const_addr(&ctx, @intFromPtr(&jitSatisfiesAndDispatch))
+    else
+        c.IR_UNUSED;
+
     const bail_status = c.ir_const_i32(&ctx, 1);
     const ok_status = c.ir_const_i32(&ctx, 0);
     const error_propagate_status = c.ir_const_i32(&ctx, 2);
@@ -5945,6 +6037,7 @@ fn compileWordPass(
         .retain_slot_fn = retain_slot_fn,
         .release_slot_fn = release_slot_fn,
         .validate_params_fn = validate_params_fn,
+        .satisfies_dispatch_fn = satisfies_dispatch_fn,
         .interp_ctx = interp_ctx,
         .pic_table = pic_table,
         .error_propagate_status = error_propagate_status,
@@ -6423,6 +6516,13 @@ fn emitWordCAotPass(
     const native_word_call_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "jitNativeWordCall"), proto_3arg);
 
     const proto_4arg = c.ir_proto_4(&ctx, 0, c.IR_I32, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR);
+    const proto_5arg = c.ir_proto_5(&ctx, 0, c.IR_I32, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR, c.IR_ADDR);
+
+    const aot_satisfies_dispatch_fn = if (scan_flags.needs_satisfies_dispatch)
+        c.ir_const_func(&ctx, c.ir_str(&ctx, "aotSatisfiesAndDispatch"), proto_5arg)
+    else
+        c.IR_UNUSED;
+
     const pic_dispatch_fn = if (scan_flags.needs_native_call or interp_ctx_param != null)
         c.ir_const_func(&ctx, c.ir_str(&ctx, "jitPicDispatch"), proto_4arg)
     else
@@ -6563,6 +6663,7 @@ fn emitWordCAotPass(
         .retain_slot_fn = retain_slot_fn,
         .release_slot_fn = release_slot_fn,
         .validate_params_fn = validate_params_fn,
+        .aot_satisfies_dispatch_fn = aot_satisfies_dispatch_fn,
         .pic_table = pic_table,
         .pic_stats = pic_stats_out,
         .aot_fallback_emit_count = aot_fallback_emit_count_out,
@@ -6897,6 +6998,7 @@ pub const AotMetadata = struct {
     runtime_image_parameter_slot_count: u32 = 0,
     runtime_image_tagged_slot_count: u32 = 0,
     runtime_image_mutable_map_slot_count: u32 = 0,
+    runtime_image_protocoldescriptor_slot_count: u32 = 0,
     /// Optional toolchain provenance. An empty slice means the field
     /// was unavailable at build time and must not appear in the
     /// embedded metadata or in `1z inspect` output.
@@ -6991,7 +7093,8 @@ pub fn emitProgramC(
         \\extern void onez_deinit(void *rt);
         \\extern int onez_set_static_libs(void *rt, const char **names, unsigned int count);
         \\extern int32_t onez_set_interpreter_fallback(void *rt, _Bool allowed);
-        \\extern int onez_load_runtime_image(void *rt, const void *header, void *typevalue_slots, void *struct_type_slots, void *marker_slots, void *parameter_slots, void *tagged_slots, void *mutable_map_slots);
+        \\extern int32_t onez_set_trace_words(void *rt, const char *pattern);
+        \\extern int onez_load_runtime_image(void *rt, const void *header, void *typevalue_slots, void *struct_type_slots, void *marker_slots, void *parameter_slots, void *tagged_slots, void *mutable_map_slots, void *protocoldescriptor_slots);
         \\
         \\
     );
@@ -7016,6 +7119,9 @@ pub fn emitProgramC(
                 .never_returns = entry.never_returns,
                 .is_native = entry.is_native,
                 .native_fn_ptr = entry.native_fn_ptr,
+                .dispatch_id = entry.bounded_dispatch_id,
+                .bounded_protocol = entry.bounded_protocol,
+                .bounded_arity = entry.bounded_arity,
             };
             if (entry.stack_effect) |*eff| {
                 if (stack_effect_mod.hasAnyRowVariable(eff.*)) {
@@ -7076,6 +7182,12 @@ pub fn emitProgramC(
             .{ .metadata_only = false },
             extra_bodies.items,
         );
+        // Intern every protocol-bounded descriptor from the word list so
+        // the slot table covers all bounded call sites in this build.
+        for (words) |w| {
+            if (w.bounded_protocol) |pd|
+                _ = try image_collection.?.effect_table.internProtocol(pd);
+        }
         image_slot_maps = .{
             .typevalue_slot_index = &image_collection.?.effect_table.type_slot_index,
             .struct_type_slot_index = &image_collection.?.struct_index,
@@ -7083,6 +7195,7 @@ pub fn emitProgramC(
             .parameter_slot_index = &image_collection.?.effect_table.parameter_slot_index,
             .tagged_slot_index = &image_collection.?.effect_table.tagged_slot_index,
             .mutable_map_slot_index = &image_collection.?.effect_table.mutable_map_slot_index,
+            .protocol_slot_index = &image_collection.?.effect_table.protocol_slot_index,
         };
     }
     const slot_maps_ptr: ?*const AotImageSlotMaps = if (image_slot_maps) |*m| m else null;
@@ -7545,6 +7658,7 @@ pub fn emitProgramC(
     try out.appendSlice(allocator, "static inline int32_t onez_push_tagged_slot(uintptr_t ctx, uintptr_t slot) { return jitPushTaggedSlot(ctx, slot); }\n");
     try out.appendSlice(allocator, "extern int32_t jitPushMutableMapSlot(uintptr_t ctx, uintptr_t slot);\n");
     try out.appendSlice(allocator, "static inline int32_t onez_push_mutable_map_slot(uintptr_t ctx, uintptr_t slot) { return jitPushMutableMapSlot(ctx, slot); }\n");
+    try out.appendSlice(allocator, "extern int32_t aotSatisfiesAndDispatch(uintptr_t ctx, uintptr_t dispatch_id, uintptr_t slot_idx, uintptr_t arity, uintptr_t line);\n");
     try out.appendSlice(allocator, "\n");
 
     // 4a. Forward declarations (only for successfully compiled words)
@@ -7744,6 +7858,7 @@ pub fn emitProgramC(
         meta.runtime_image_struct_type_slot_count = stats.struct_type_slot_count;
         meta.runtime_image_marker_slot_count = stats.marker_slot_count;
         meta.runtime_image_mutable_map_slot_count = stats.mutable_map_slot_count;
+        meta.runtime_image_protocoldescriptor_slot_count = stats.protocoldescriptor_slot_count;
         meta.runtime_image_parameter_slot_count = stats.parameter_slot_count;
         meta.runtime_image_tagged_slot_count = stats.tagged_slot_count;
     }
@@ -7907,6 +8022,12 @@ pub fn emitProgramC(
                 \\
             );
         }
+        if (meta.runtime_image_protocoldescriptor_slot_count > 0) {
+            try out.appendSlice(allocator,
+                \\    extern struct onez_protocoldescriptor *onez_image_protocoldescriptor_slots[];
+                \\
+            );
+        }
 
         try out.appendSlice(allocator, "    if (onez_load_runtime_image(rt, &onez_image_v1, onez_image_typevalue_slots, ");
         try out.appendSlice(allocator, if (meta.runtime_image_struct_type_slot_count > 0)
@@ -7926,7 +8047,11 @@ pub fn emitProgramC(
         else
             "NULL, ");
         try out.appendSlice(allocator, if (meta.runtime_image_mutable_map_slot_count > 0)
-            "onez_image_mutable_map_slots"
+            "onez_image_mutable_map_slots, "
+        else
+            "NULL, ");
+        try out.appendSlice(allocator, if (meta.runtime_image_protocoldescriptor_slot_count > 0)
+            "onez_image_protocoldescriptor_slots"
         else
             "NULL");
         try out.appendSlice(allocator,
@@ -8010,6 +8135,20 @@ pub fn emitProgramC(
                 \\
             );
         }
+    }
+
+    // Word tracing. The env var mirrors the CLI's `--trace-words` flag: set
+    // but empty traces every word, a non-empty value is the comma-separated
+    // pattern filter. Freestanding builds have no getenv, so the knob is
+    // dropped there along with the fallback sniff.
+    if (!meta.freestanding) {
+        try out.appendSlice(allocator,
+            \\    {
+            \\        const char *trace_env = getenv("ONEZ_TRACE_WORDS");
+            \\        if (trace_env) onez_set_trace_words(rt, trace_env);
+            \\    }
+            \\
+        );
     }
 
     // Format dispatch table size
@@ -8784,6 +8923,73 @@ fn emitParamValidation(state: *CompileState, effect_ptr: usize) void {
     emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
 }
 
+/// Emit a protocol-bounded generic dispatch call at the current IR position.
+/// Calls `jitSatisfiesAndDispatch`, which satisfies-checks the dispatched
+/// operand(s) against `descriptor_ptr` and then resolves and runs the
+/// concrete-type method by `dispatch_id`. This replaces both the protocol
+/// re-check and the ordinary dispatch at a bounded site -- no PIC is installed.
+/// JIT-only: the descriptor pointer is process-local, so AOT (which runs in a
+/// fresh process) keeps its own path.
+fn emitSatisfiesAndDispatch(
+    state: *CompileState,
+    dispatch_id: u32,
+    descriptor_ptr: usize,
+    arity: dispatch_helpers.ProtocolArity,
+    trace_name: []const u8,
+    line: usize,
+) void {
+    if (state.satisfies_dispatch_fn == c.IR_UNUSED) return;
+    if (state.aot_mode) return;
+    const ctx_val = if (state.preloaded_ctx_val != c.IR_UNUSED)
+        state.preloaded_ctx_val
+    else blk: {
+        JitContextLayout.ensureInit();
+        const ctx_off = c.ir_const_addr(state.ctx, JitContextLayout.ctx_offset);
+        const ctx_addr = c.ir_fold2(state.ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.jit_ctx_ptr, ctx_off);
+        break :blk c._ir_LOAD(state.ctx, c.IR_ADDR, ctx_addr);
+    };
+    // The trace-name pointer is process-local memory composed and memoized at
+    // compile time, so baking it as a constant is sound on the JIT-only path
+    // this helper guards.
+    var args = [_]c.ir_ref{
+        ctx_val,
+        c.ir_const_addr(state.ctx, dispatch_id),
+        c.ir_const_addr(state.ctx, descriptor_ptr),
+        c.ir_const_addr(state.ctx, @intFromEnum(arity)),
+        c.ir_const_addr(state.ctx, @intFromPtr(trace_name.ptr)),
+        c.ir_const_addr(state.ctx, trace_name.len),
+        c.ir_const_addr(state.ctx, line),
+    };
+    const call_result = c._ir_CALL_N(state.ctx, c.IR_I32, state.satisfies_dispatch_fn, args.len, &args);
+    emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
+}
+
+/// AOT counterpart of emitSatisfiesAndDispatch. Looks up the protocol
+/// descriptor's slot index and emits a 5-arg call to `aotSatisfiesAndDispatch`,
+/// which dereferences the slot at runtime to get the descriptor. This avoids
+/// baking process-local descriptor pointers into the AOT binary.
+fn emitAotSatisfiesAndDispatch(
+    state: *CompileState,
+    dispatch_id: u32,
+    protocol: *const value_mod.ProtocolDescriptor,
+    arity: dispatch_helpers.ProtocolArity,
+    line: usize,
+) void {
+    if (state.aot_satisfies_dispatch_fn == c.IR_UNUSED) return;
+    const maps = state.aot_slot_maps orelse return;
+    const slot_idx = maps.protocol_slot_index.get(protocol) orelse return;
+    const ctx_val = state.preloaded_ctx_val;
+    var args = [_]c.ir_ref{
+        ctx_val,
+        c.ir_const_addr(state.ctx, dispatch_id),
+        c.ir_const_addr(state.ctx, slot_idx),
+        c.ir_const_addr(state.ctx, @intFromEnum(arity)),
+        c.ir_const_addr(state.ctx, line),
+    };
+    const call_result = c._ir_CALL_N(state.ctx, c.IR_I32, state.aot_satisfies_dispatch_fn, args.len, &args);
+    emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
+}
+
 // =============================================================================
 // Trampoline
 // =============================================================================
@@ -8866,6 +9072,71 @@ export fn jitValidateParamEffects(ctx_raw: usize, effect_ptr_raw: usize) callcon
         return 2;
     };
     ctx.validateTypeAnnotations(effect) catch |err| {
+        ctx.jit_pending_error = err;
+        return 2;
+    };
+    return 0;
+}
+
+/// Protocol-bounded generic dispatch helper emitted at bounded call sites.
+/// Satisfies-checks the dispatched operand(s) against the protocol descriptor
+/// and dispatches the concrete-type method by `dispatch_id`, raising on a
+/// non-satisfying operand.
+export fn jitSatisfiesAndDispatch(
+    ctx_raw: usize,
+    dispatch_id_raw: usize,
+    descriptor_ptr_raw: usize,
+    arity_raw: usize,
+    name_ptr_raw: usize,
+    name_len_raw: usize,
+    line_raw: usize,
+) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const descriptor: *const value_mod.ProtocolDescriptor = @ptrFromInt(descriptor_ptr_raw);
+    const arity = std.meta.intToEnum(dispatch_helpers.ProtocolArity, arity_raw) catch return 1;
+    const trace_name: []const u8 = if (name_len_raw > 0 and name_ptr_raw != 0)
+        @as([*]const u8, @ptrFromInt(name_ptr_raw))[0..name_len_raw]
+    else
+        "satisfies-and-dispatch";
+    dispatch_helpers.satisfiesAndDispatch(ctx, @intCast(dispatch_id_raw), descriptor, arity, trace_name, @intCast(line_raw)) catch |err| {
+        ctx.jit_pending_error = err;
+        return 2;
+    };
+    return 0;
+}
+
+/// AOT counterpart of jitSatisfiesAndDispatch. Looks up the protocol descriptor
+/// through the runtime-image slot table and dispatches the concrete-type method.
+/// Slot-indexed so the AOT binary does not bake process-local pointers.
+export fn aotSatisfiesAndDispatch(
+    ctx_raw: usize,
+    dispatch_id_raw: usize,
+    slot_idx_raw: usize,
+    arity_raw: usize,
+    line_raw: usize,
+) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const slots = ctx.image_protocoldescriptor_slots orelse {
+        ctx.jit_pending_error = error.UserThrown;
+        return 2;
+    };
+    if (slot_idx_raw >= ctx.image_protocoldescriptor_slot_count) {
+        ctx.jit_pending_error = error.UserThrown;
+        return 2;
+    }
+    const descriptor = slots[slot_idx_raw] orelse {
+        ctx.jit_pending_error = error.UserThrown;
+        return 2;
+    };
+    const arity = std.meta.intToEnum(dispatch_helpers.ProtocolArity, arity_raw) catch {
+        ctx.jit_pending_error = error.UserThrown;
+        return 2;
+    };
+    var trace_buf: [128]u8 = undefined;
+    const trace_name = std.fmt.bufPrint(&trace_buf, "satisfies-and-dispatch[{s}]", .{descriptor.name}) catch "satisfies-and-dispatch";
+    dispatch_helpers.satisfiesAndDispatch(ctx, @intCast(dispatch_id_raw), descriptor, arity, trace_name, @intCast(line_raw)) catch |err| {
         ctx.jit_pending_error = err;
         return 2;
     };
@@ -10301,6 +10572,8 @@ test "emitProgramC: hosted preamble contains libc includes and main shim" {
     try testing.expect(std.mem.indexOf(u8, source, "int main(int argc, char **argv)") != null);
     try testing.expect(std.mem.indexOf(u8, source, "onez_set_args(rt, argc, argv)") != null);
     try testing.expect(std.mem.indexOf(u8, source, "getenv(\"ONEZ_INTERPRETER_FALLBACK\")") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "getenv(\"ONEZ_TRACE_WORDS\")") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "onez_set_trace_words(rt, trace_env)") != null);
     try testing.expect(std.mem.indexOf(u8, source, "fprintf(stderr,") != null);
     try testing.expect(std.mem.indexOf(u8, source, "kernel_main") == null);
 }
@@ -13829,4 +14102,63 @@ test "verifyAotFallbackInventory counts call sites without an extern" {
     try testing.expect(check.populated);
     try testing.expectEqual(@as(u32, 1), check.observed_jit_interpreted_calls);
     try testing.expectEqual(@as(u32, 0), check.expected_jit_interpreted_calls);
+}
+
+test "aotSatisfiesAndDispatch dispatches through a populated slot table" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    try ctx.defineWord("describe", .{ .name = "describe", .action = .{ .compound = &[_]Instruction{} } });
+    const did = ctx.resolveDispatchId("describe").?;
+
+    const body = &[_]Instruction{
+        .{ .op = .{ .call_word = "inspect" }, .line = 0 },
+    };
+    try ctx.registerDispatch(
+        .{ .dispatch_id = did, .type_a = fixnum_tv.descriptor.?, .type_b = ctx.getDispatchUnarySentinel().descriptor.? },
+        .{ .body = .{ .quotation = body } },
+        false,
+    );
+
+    const descriptor = try ctx.createProtocolDescriptor("describable", &[_]Value{.{ .symbol = "describe" }});
+    var slots = [_]?*const value_mod.ProtocolDescriptor{descriptor};
+    ctx.image_protocoldescriptor_slots = &slots;
+    ctx.image_protocoldescriptor_slot_count = 1;
+
+    try ctx.stack.push(.{ .fixnum = 42 });
+    const rc = aotSatisfiesAndDispatch(@intFromPtr(&ctx), did, 0, @intFromEnum(dispatch_helpers.ProtocolArity.unary), 0);
+    try testing.expectEqual(@as(i32, 0), rc);
+    try testing.expectEqualStrings("42", (try ctx.stack.pop()).string);
+}
+
+test "aotSatisfiesAndDispatch rejects an out-of-range slot index" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    const descriptor = try ctx.createProtocolDescriptor("describable", &[_]Value{.{ .symbol = "describe" }});
+    var slots = [_]?*const value_mod.ProtocolDescriptor{descriptor};
+    ctx.image_protocoldescriptor_slots = &slots;
+    ctx.image_protocoldescriptor_slot_count = 1;
+
+    const rc = aotSatisfiesAndDispatch(@intFromPtr(&ctx), 0, 5, @intFromEnum(dispatch_helpers.ProtocolArity.unary), 0);
+    try testing.expectEqual(@as(i32, 2), rc);
+    try testing.expectEqual(error.UserThrown, ctx.jit_pending_error.?);
+}
+
+test "aotSatisfiesAndDispatch rejects a null slot entry and a missing table" {
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    // Missing table: the loader never populated the slots.
+    var rc = aotSatisfiesAndDispatch(@intFromPtr(&ctx), 0, 0, @intFromEnum(dispatch_helpers.ProtocolArity.unary), 0);
+    try testing.expectEqual(@as(i32, 2), rc);
+
+    // Present table, unpatched slot.
+    var slots = [_]?*const value_mod.ProtocolDescriptor{null};
+    ctx.image_protocoldescriptor_slots = &slots;
+    ctx.image_protocoldescriptor_slot_count = 1;
+    rc = aotSatisfiesAndDispatch(@intFromPtr(&ctx), 0, 0, @intFromEnum(dispatch_helpers.ProtocolArity.unary), 0);
+    try testing.expectEqual(@as(i32, 2), rc);
+    try testing.expectEqual(error.UserThrown, ctx.jit_pending_error.?);
 }

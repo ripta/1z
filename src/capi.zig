@@ -333,6 +333,7 @@ export fn onez_load_runtime_image(
     parameter_slots_ptr: ?*anyopaque,
     tagged_slots_ptr: ?*anyopaque,
     mutable_map_slots_ptr: ?*anyopaque,
+    protocoldescriptor_slots_ptr: ?*anyopaque,
 ) c_int {
     const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
     const ctx = handle.ctx;
@@ -367,6 +368,10 @@ export fn onez_load_runtime_image(
         @ptrCast(@alignCast(sp))
     else
         null;
+    const protocoldescriptor_slots: ?aot_image_loader.ProtocolDescriptorSlotTable = if (protocoldescriptor_slots_ptr) |sp|
+        @ptrCast(@alignCast(sp))
+    else
+        null;
 
     aot_image_loader.loadIntoContext(ctx, header, .{
         .typevalues = typevalue_slots,
@@ -375,6 +380,7 @@ export fn onez_load_runtime_image(
         .parameters = parameter_slots,
         .tagged = tagged_slots,
         .mutable_maps = mutable_map_slots,
+        .protocol_descriptors = protocoldescriptor_slots,
     }, null) catch |err| {
         captureError(handle, err);
         return ONEZ_ERR_LOAD_FAILED;
@@ -1535,6 +1541,32 @@ export fn onez_set_static_libs(ptr: ?*anyopaque, names: [*]const [*:0]const u8, 
 export fn onez_set_interpreter_fallback(ptr: ?*anyopaque, allowed: bool) c_int {
     const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
     handle.ctx.allow_interpreted_fallback = allowed;
+    return ONEZ_OK;
+}
+
+// =====================================================================
+// Tracing
+// =====================================================================
+
+/// Enable word tracing, optionally filtered by a comma-separated pattern.
+///
+/// This carries the same shape shape as the CLI's `--trace-words=` flag. A NULL or empty pattern
+/// traces every word, matching the bare flag.
+export fn onez_set_trace_words(ptr: ?*anyopaque, pattern: ?[*:0]const u8) c_int {
+    const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
+    handle.ctx.trace.trace_words = true;
+    if (pattern) |p| {
+        const span = std.mem.span(p);
+        if (span.len > 0) {
+            const copy = handle.ctx.quotationAllocator().dupe(u8, span) catch {
+                setLastError(handle, "allocation failure copying trace pattern", .{});
+                return ONEZ_ERR_ALLOC;
+            };
+
+            handle.ctx.trace.trace_words_pattern = copy;
+        }
+    }
+
     return ONEZ_OK;
 }
 

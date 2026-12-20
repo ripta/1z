@@ -1,12 +1,25 @@
 const std = @import("std");
 const Context = @import("../context.zig").Context;
 const dispatch_mod = @import("../dispatch.zig");
+
 const pic_mod = @import("../pic.zig");
 const PolymorphicCache = pic_mod.PolymorphicCache;
-const value_mod = @import("../value.zig");
+
 const container_backing = @import("../container_backing.zig");
+
+const value_mod = @import("../value.zig");
 const Instruction = value_mod.Instruction;
 const Value = value_mod.Value;
+const ProtocolDescriptor = value_mod.ProtocolDescriptor;
+const Marker = value_mod.Marker;
+
+const stack_effect_mod = @import("../stack_effect.zig");
+const StackEffect = stack_effect_mod.StackEffect;
+
+const protocols_mod = @import("protocols.zig");
+const markers_mod = @import("markers.zig");
+const helpers = @import("helpers.zig");
+const trace_mod = @import("../trace.zig");
 
 /// Execute a dispatch entry body, handling both quotation and native_fn variants.
 pub fn executeDispatchBody(ctx: *Context, body: dispatch_mod.DispatchBody) !void {
@@ -393,6 +406,159 @@ pub fn tryDispatchGenericById(ctx: *Context, dispatch_id: u32, pic: ?*Polymorphi
     return false;
 }
 
+/// Operand arity of a protocol-bounded call site, as known statically by the caller. Selects how
+/// many operands the satisfies-check guards and which dispatch lookup runs.
+pub const ProtocolArity = enum { unary, binary };
+
+/// Verify the dispatched operand satisfies `descriptor`. Mirrors the interpreter's per-parameter
+/// check in `Context.validateTypeAnnotations`: a value whose type cannot be resolved, or has no
+/// descriptor, is left to the dispatch lookup rather than failing the bound. A non-satisfying
+/// operand raises `protocol-error`.
+fn checkOperand(ctx: *Context, val: Value, descriptor: *const ProtocolDescriptor) !void {
+    const val_tv = helpers.resolveValueTypeValue(ctx, val) orelse return;
+    if (val_tv.descriptor == null) return;
+    if (try protocols_mod.satisfiesByDescriptor(ctx, val_tv, descriptor)) return;
+
+    const msg = std.fmt.allocPrint(
+        ctx.arena.allocator(),
+        "type '{s}' does not satisfy protocol '{s}'",
+        .{ val_tv.name, descriptor.name },
+    ) catch "protocol mismatch";
+    return protocols_mod.raiseProtocolError(ctx, msg);
+}
+
+/// Protocol-bounded dispatch helper emitted by compiled code at a call site whose parameter is
+/// protocol-bound. Every operand the dispatch consumes is satisfies-checked against `descriptor`
+/// first; a non-satisfying operand raises `protocol-error`.
+///
+/// On success the existing dispatch lookup resolves the concrete-type method and transfers into
+/// it, leaving the operands on the stack for the body to consume. No polymorphic inline cache is
+/// consulted or installed at bounded sites.
+pub fn satisfiesAndDispatch(
+    ctx: *Context,
+    dispatch_id: u32,
+    descriptor: *const ProtocolDescriptor,
+    arity: ProtocolArity,
+    trace_name: []const u8,
+    line: usize,
+) !void {
+    // Name the bounded site by its protocol for the duration of the dispatch.
+    // The frame makes the site visible to scheduler task dumps when a body
+    // parks here and to call-stack-based error backtraces; the live event
+    // mirrors the interpreter's `--trace-words` output for an ordinary word.
+    const source = ctx.jit_trace_source orelse ctx.current_source;
+    ctx.pushCallFrame(trace_name, source, line, 0);
+    defer ctx.popCallFrame();
+    if (ctx.trace.trace_words and trace_mod.matchesPattern(trace_name, ctx.trace.trace_words_pattern)) {
+        var tw = trace_mod.TraceWriter.init();
+        trace_mod.traceWord(&tw, trace_name, source, line, &ctx.stack);
+    }
+    switch (arity) {
+        .binary => {
+            if (ctx.stack.depth() < 2) return error.StackUnderflow;
+            const a = try ctx.stack.peekN(1);
+            const b = try ctx.stack.peek();
+            try checkOperand(ctx, a, descriptor);
+            try checkOperand(ctx, b, descriptor);
+
+            if (lookupBinaryWithFallback(ctx, dispatch_id, a, b)) |result| {
+                if (result.unwrap_a or result.unwrap_b) {
+                    try autoUnwrapBinaryOperands(ctx, result.unwrap_a, result.unwrap_b);
+                }
+                try executeDispatchBody(ctx, result.entry.body);
+                return;
+            }
+        },
+        .unary => {
+            if (ctx.stack.depth() < 1) return error.StackUnderflow;
+            const a = try ctx.stack.peek();
+            try checkOperand(ctx, a, descriptor);
+
+            if (lookupUnaryWithFallback(ctx, dispatch_id, a)) |result| {
+                if (result.unwrap_a) {
+                    try autoUnwrapTopOperand(ctx);
+                }
+                try executeDispatchBody(ctx, result.entry.body);
+                return;
+            }
+        },
+    }
+
+    // Operands satisfied the bound but no concrete-type method resolved. This is reachable for a
+    // binary site whose mixed operand pair has no registered method; surface the same failure the
+    // interpreter's generic dispatch does.
+    ctx.pending_error_message = "no method found for generic word";
+    return error.TypeError;
+}
+
+/// True when `descriptor`'s method list names `method_name`. The methods array is a flat sequence
+/// of method-name symbols, each optionally followed by a stack-effect entry; only the symbols are
+/// method names.
+pub fn protocolRequiresMethod(descriptor: *const ProtocolDescriptor, method_name: []const u8) bool {
+    for (descriptor.methods) |entry| {
+        switch (entry) {
+            .symbol => |s| if (std.mem.eql(u8, s, method_name)) return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+/// The bound protocol and dispatch arity of a protocol-bounded generic call site.
+pub const BoundedDispatch = struct {
+    descriptor: *const ProtocolDescriptor,
+    arity: ProtocolArity,
+};
+
+/// Decide whether a call to word `name` with stack effect `effect` and `markers` is a
+/// protocol-bounded generic dispatch site that compiled code should lower to `satisfiesAndDispatch`
+/// rather than the usual dispatch path. Returns the bound protocol and dispatch arity when:
+///
+///   1. the word is generic (carries the `generic` marker),
+///   2. it has no row-variable inputs and exactly one or two concrete inputs,
+///   3. every concrete input is bound by the *same* protocol descriptor P, and
+///   4. P requires `name` as one of its methods.
+///
+/// Condition 4 guarantees that any operand satisfying P has a registered method for `name`, so the
+/// dispatch can never miss and the helper's raise-on-miss path is unreachable. That keeps compiled
+/// behavior identical to the interpreter, which would otherwise run the generic's fallback body on
+/// a miss. Mixed-protocol or otherwise non-conforming generics return null and keep the existing
+/// dispatch path.
+pub fn boundedDispatchFor(
+    effect: *const StackEffect,
+    markers: []const *Marker,
+    name: []const u8,
+) ?BoundedDispatch {
+    const is_generic = for (markers) |mk| {
+        if (markers_mod.isGenericMarker(mk)) break true;
+    } else false;
+    if (!is_generic) return null;
+
+    if (stack_effect_mod.hasAnyRowVariable(effect.*)) return null;
+
+    const n = effect.inputs.len;
+    if (n != 1 and n != 2) return null;
+
+    var descriptor: ?*const ProtocolDescriptor = null;
+    for (effect.inputs) |param| {
+        const ann = param.type_annotation orelse return null;
+        const pd = switch (ann) {
+            .protocol => |p| p,
+            .type => return null,
+        };
+        if (descriptor) |d| {
+            if (d != pd) return null;
+        } else {
+            descriptor = pd;
+        }
+    }
+
+    const d = descriptor orelse return null;
+    if (!protocolRequiresMethod(d, name)) return null;
+
+    return .{ .descriptor = d, .arity = if (n == 2) .binary else .unary };
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -690,4 +856,243 @@ test "tryDispatchGenericWithPic caches unary dispatch" {
     try std.testing.expectEqual(@as(u8, 1), cache.count);
     try std.testing.expectEqual(fixnum_tv.descriptor.?, cache.entries[0].type_a);
     try std.testing.expectEqual(ctx.getDispatchUnarySentinel().descriptor.?, cache.entries[0].type_b);
+}
+
+/// Define a generic word `name`, so that it has a dispatch_id resolvable by the protocol
+/// satisfies-check, and return that dispatch_id.
+fn defineGenericForTest(ctx: *Context, name: []const u8) !u32 {
+    try ctx.defineWord(name, .{ .name = name, .action = .{ .compound = &[_]Instruction{} } });
+    return ctx.resolveDispatchId(name).?;
+}
+
+test "satisfiesAndDispatch dispatches a satisfying type" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    const did = try defineGenericForTest(&ctx, "describe");
+
+    const body = &[_]Instruction{
+        .{ .op = .{ .call_word = "inspect" }, .line = 0 },
+    };
+    try ctx.registerDispatch(
+        .{ .dispatch_id = did, .type_a = fixnum_tv.descriptor.?, .type_b = ctx.getDispatchUnarySentinel().descriptor.? },
+        .{ .body = .{ .quotation = body } },
+        false,
+    );
+
+    const descriptor = try ctx.createProtocolDescriptor("describable", &[_]Value{.{ .symbol = "describe" }});
+
+    try ctx.stack.push(.{ .fixnum = 42 });
+    const frames_before = ctx.call_stack.items.len;
+    try satisfiesAndDispatch(&ctx, did, descriptor, .unary, ctx.boundedDispatchTraceName(descriptor), 0);
+
+    // The diagnostic frame is pushed for the dispatch and popped on the way
+    // out, leaving the call stack balanced.
+    try std.testing.expectEqual(frames_before, ctx.call_stack.items.len);
+    try std.testing.expectEqual(@as(usize, 1), ctx.stack.depth());
+    try std.testing.expectEqualStrings("42", (try ctx.stack.pop()).string);
+}
+
+test "satisfiesAndDispatch raises protocol-error for a non-satisfying type" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    const did = try defineGenericForTest(&ctx, "describe");
+
+    // describe is registered only for fixnum, so a boolean does not satisfy.
+    const body = &[_]Instruction{
+        .{ .op = .{ .call_word = "inspect" }, .line = 0 },
+    };
+    try ctx.registerDispatch(
+        .{ .dispatch_id = did, .type_a = fixnum_tv.descriptor.?, .type_b = ctx.getDispatchUnarySentinel().descriptor.? },
+        .{ .body = .{ .quotation = body } },
+        false,
+    );
+
+    const descriptor = try ctx.createProtocolDescriptor("describable", &[_]Value{.{ .symbol = "describe" }});
+
+    try ctx.stack.push(.{ .boolean = true });
+    const frames_before = ctx.call_stack.items.len;
+    const result = satisfiesAndDispatch(&ctx, did, descriptor, .unary, ctx.boundedDispatchTraceName(descriptor), 0);
+    try std.testing.expectError(error.UserThrown, result);
+
+    // The diagnostic frame is popped even on the protocol-error path.
+    try std.testing.expectEqual(frames_before, ctx.call_stack.items.len);
+
+    const thrown = ctx.thrown_error.?;
+    try std.testing.expectEqualStrings("protocol-error", thrown.error_type);
+}
+
+test "satisfiesAndDispatch reaches a method registered after a failed check" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    const did = try defineGenericForTest(&ctx, "describe");
+    const descriptor = try ctx.createProtocolDescriptor("describable", &[_]Value{.{ .symbol = "describe" }});
+
+    // No method yet: the check fails and memoizes the negative answer.
+    try ctx.stack.push(.{ .fixnum = 42 });
+    try std.testing.expectError(error.UserThrown, satisfiesAndDispatch(&ctx, did, descriptor, .unary, ctx.boundedDispatchTraceName(descriptor), 0));
+    try ctx.stack.popAndRelease();
+
+    // Registering the method invalidates the satisfies memo coarsely, so the
+    // next call re-checks, satisfies, and dispatches the new entry.
+    const body = &[_]Instruction{
+        .{ .op = .{ .call_word = "inspect" }, .line = 0 },
+    };
+    try ctx.registerDispatch(
+        .{ .dispatch_id = did, .type_a = fixnum_tv.descriptor.?, .type_b = ctx.getDispatchUnarySentinel().descriptor.? },
+        .{ .body = .{ .quotation = body } },
+        false,
+    );
+
+    try ctx.stack.push(.{ .fixnum = 42 });
+    try satisfiesAndDispatch(&ctx, did, descriptor, .unary, ctx.boundedDispatchTraceName(descriptor), 0);
+    try std.testing.expectEqualStrings("42", (try ctx.stack.pop()).string);
+}
+
+test "satisfiesAndDispatch handles a binary satisfying pair" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const fixnum_tv = ctx.lookupBuiltinTypeValue("fixnum").?;
+    const did = try defineGenericForTest(&ctx, "cmp");
+
+    const body = &[_]Instruction{
+        .{ .op = .{ .call_word = "+" }, .line = 0 },
+    };
+    try ctx.registerDispatch(
+        .{ .dispatch_id = did, .type_a = fixnum_tv.descriptor.?, .type_b = fixnum_tv.descriptor.? },
+        .{ .body = .{ .quotation = body } },
+        false,
+    );
+
+    const descriptor = try ctx.createProtocolDescriptor("comparable", &[_]Value{.{ .symbol = "cmp" }});
+
+    try ctx.stack.push(.{ .fixnum = 3 });
+    try ctx.stack.push(.{ .fixnum = 5 });
+    try satisfiesAndDispatch(&ctx, did, descriptor, .binary, ctx.boundedDispatchTraceName(descriptor), 0);
+
+    try std.testing.expectEqual(@as(usize, 1), ctx.stack.depth());
+    try std.testing.expectEqual(@as(i64, 8), (try ctx.stack.pop()).fixnum);
+}
+
+const StackEffectParam = stack_effect_mod.StackEffectParam;
+
+fn genericMarkers() [1]*Marker {
+    return [1]*Marker{@constCast(&markers_mod.generic_marker)};
+}
+
+test "boundedDispatchFor: unary generic bounded by a requiring protocol" {
+    const pd = ProtocolDescriptor{ .name = "flyable", .methods = &[_]Value{.{ .symbol = "soar" }}, .protocol_id = 0 };
+    const effect = StackEffect{
+        .inputs = &[_]StackEffectParam{.{ .name = "x", .type_annotation = .{ .protocol = &pd } }},
+        .outputs = &[_]StackEffectParam{.{ .name = "y" }},
+    };
+    const markers = genericMarkers();
+    const result = boundedDispatchFor(&effect, &markers, "soar").?;
+    try std.testing.expectEqual(&pd, result.descriptor);
+    try std.testing.expectEqual(ProtocolArity.unary, result.arity);
+}
+
+test "boundedDispatchFor: binary generic with one protocol on both operands" {
+    const pd = ProtocolDescriptor{ .name = "comparable", .methods = &[_]Value{.{ .symbol = "cmp" }}, .protocol_id = 0 };
+    const effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "a", .type_annotation = .{ .protocol = &pd } },
+            .{ .name = "b", .type_annotation = .{ .protocol = &pd } },
+        },
+        .outputs = &[_]StackEffectParam{.{ .name = "o" }},
+    };
+    const markers = genericMarkers();
+    const result = boundedDispatchFor(&effect, &markers, "cmp").?;
+    try std.testing.expectEqual(&pd, result.descriptor);
+    try std.testing.expectEqual(ProtocolArity.binary, result.arity);
+}
+
+test "boundedDispatchFor: non-generic word returns null" {
+    const pd = ProtocolDescriptor{ .name = "flyable", .methods = &[_]Value{.{ .symbol = "soar" }}, .protocol_id = 0 };
+    const effect = StackEffect{
+        .inputs = &[_]StackEffectParam{.{ .name = "x", .type_annotation = .{ .protocol = &pd } }},
+        .outputs = &[_]StackEffectParam{.{ .name = "y" }},
+    };
+    const markers = [_]*Marker{};
+    try std.testing.expectEqual(@as(?BoundedDispatch, null), boundedDispatchFor(&effect, &markers, "soar"));
+}
+
+test "boundedDispatchFor: protocol not requiring the generic returns null" {
+    const pd = ProtocolDescriptor{ .name = "flyable", .methods = &[_]Value{.{ .symbol = "fly" }}, .protocol_id = 0 };
+    const effect = StackEffect{
+        .inputs = &[_]StackEffectParam{.{ .name = "x", .type_annotation = .{ .protocol = &pd } }},
+        .outputs = &[_]StackEffectParam{.{ .name = "y" }},
+    };
+    const markers = genericMarkers();
+    // `flyable` requires `fly`, not the dispatched generic `soar`.
+    try std.testing.expectEqual(@as(?BoundedDispatch, null), boundedDispatchFor(&effect, &markers, "soar"));
+}
+
+test "boundedDispatchFor: mixed protocols return null" {
+    const fly = ProtocolDescriptor{ .name = "flyable", .methods = &[_]Value{.{ .symbol = "go" }}, .protocol_id = 0 };
+    const swim = ProtocolDescriptor{ .name = "swimmable", .methods = &[_]Value{.{ .symbol = "go" }}, .protocol_id = 1 };
+    const effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "a", .type_annotation = .{ .protocol = &fly } },
+            .{ .name = "b", .type_annotation = .{ .protocol = &swim } },
+        },
+        .outputs = &[_]StackEffectParam{.{ .name = "o" }},
+    };
+    const markers = genericMarkers();
+    try std.testing.expectEqual(@as(?BoundedDispatch, null), boundedDispatchFor(&effect, &markers, "go"));
+}
+
+test "boundedDispatchFor: concrete-type annotation returns null" {
+    var tv = value_mod.TypeValue{ .name = "fixnum", .descriptor = null };
+    const effect = StackEffect{
+        .inputs = &[_]StackEffectParam{.{ .name = "x", .type_annotation = .{ .type = &tv } }},
+        .outputs = &[_]StackEffectParam{.{ .name = "y" }},
+    };
+    const markers = genericMarkers();
+    try std.testing.expectEqual(@as(?BoundedDispatch, null), boundedDispatchFor(&effect, &markers, "soar"));
+}
+
+test "boundedDispatchFor: more than two inputs returns null" {
+    const pd = ProtocolDescriptor{ .name = "p", .methods = &[_]Value{.{ .symbol = "m" }}, .protocol_id = 0 };
+    const effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "a", .type_annotation = .{ .protocol = &pd } },
+            .{ .name = "b", .type_annotation = .{ .protocol = &pd } },
+            .{ .name = "c", .type_annotation = .{ .protocol = &pd } },
+        },
+        .outputs = &[_]StackEffectParam{.{ .name = "o" }},
+    };
+    const markers = genericMarkers();
+    try std.testing.expectEqual(@as(?BoundedDispatch, null), boundedDispatchFor(&effect, &markers, "m"));
+}
+
+test "boundedDispatchFor: unannotated input returns null" {
+    const pd = ProtocolDescriptor{ .name = "p", .methods = &[_]Value{.{ .symbol = "m" }}, .protocol_id = 0 };
+    const effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "a", .type_annotation = .{ .protocol = &pd } },
+            .{ .name = "b" },
+        },
+        .outputs = &[_]StackEffectParam{.{ .name = "o" }},
+    };
+    const markers = genericMarkers();
+    try std.testing.expectEqual(@as(?BoundedDispatch, null), boundedDispatchFor(&effect, &markers, "m"));
+}
+
+test "protocolRequiresMethod: skips stack-effect entries" {
+    const empty = StackEffect{ .inputs = &.{}, .outputs = &.{} };
+    const pd = ProtocolDescriptor{
+        .name = "p",
+        .methods = &[_]Value{ .{ .symbol = "m" }, .{ .stack_effect = empty }, .{ .symbol = "n" } },
+        .protocol_id = 0,
+    };
+    try std.testing.expect(protocolRequiresMethod(&pd, "m"));
+    try std.testing.expect(protocolRequiresMethod(&pd, "n"));
+    try std.testing.expect(!protocolRequiresMethod(&pd, "missing"));
 }

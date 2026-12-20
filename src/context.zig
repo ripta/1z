@@ -64,6 +64,11 @@ pub const prelude_source = @embedFile("prelude.1z");
 
 pub const CompileMode = enum { off, eager, hybrid };
 
+/// Scope for `validateTypeAnnotationsScoped`: `all` validates every annotation,
+/// `except_protocols` skips protocol bounds (used at compiled protocol-bounded
+/// dispatch sites, where the dispatch helper checks the bound itself).
+pub const AnnotationScope = enum { all, except_protocols };
+
 /// Native stack a task keeps free below its overflow guard. The overflow message counts it as part
 /// of the task's total, so it must be the same value the task allocator uses.
 const task_stack_reserve = @import("primitives/tasks.zig").task_stack_reserve;
@@ -428,12 +433,14 @@ pub const Context = struct {
     image_parameter_slots: ?[*]?*value_mod.Parameter = null,
     image_tagged_slots: ?[*]?*const value_mod.Value = null,
     image_mutable_map_slots: ?[*]?*value_mod.MutableMap = null,
+    image_protocoldescriptor_slots: ?[*]?*const value_mod.ProtocolDescriptor = null,
     image_typevalue_slot_count: u32 = 0,
     image_struct_type_slot_count: u32 = 0,
     image_marker_slot_count: u32 = 0,
     image_parameter_slot_count: u32 = 0,
     image_tagged_slot_count: u32 = 0,
     image_mutable_map_slot_count: u32 = 0,
+    image_protocoldescriptor_slot_count: u32 = 0,
     /// Set true when `aot_image_loader.loadIntoContext` has populated
     /// this context from an AOT runtime image. Gates the module-cache
     /// fallback in `lookupWordForExecution` so the fallback only fires
@@ -541,6 +548,15 @@ pub const Context = struct {
         bool,
         ProtocolSatisfiesKeyContext,
         80,
+    ) = .{},
+    /// Memo of the diagnostic identity (`satisfies-and-dispatch[<protocol>]`)
+    /// shown for protocol-bounded dispatch sites in word traces, scheduler
+    /// dumps, and error backtraces. Keyed by protocol descriptor so all call
+    /// sites bound by the same protocol share one program-lifetime string;
+    /// populated during compilation, never on the runtime hot path.
+    bounded_dispatch_trace_names: std.AutoHashMapUnmanaged(
+        *const value_mod.ProtocolDescriptor,
+        []const u8,
     ) = .{},
     /// Registry of known pragma keys and their validation rules.
     pragma_registry: std.StringHashMapUnmanaged(PragmaRegistration) = .{},
@@ -992,6 +1008,7 @@ pub const Context = struct {
         self.anonymous_union_type_values.deinit(self.allocator);
         self.protocol_descriptors.deinit(self.allocator);
         self.protocol_satisfies_cache.deinit(self.allocator);
+        self.bounded_dispatch_trace_names.deinit(self.allocator);
         self.dispatch.deinit();
         self.jit_dispatch.deinit();
         var pic_iter = self.pic_cache.iterator();
@@ -2529,6 +2546,26 @@ pub const Context = struct {
         return desc;
     }
 
+    /// Return the diagnostic identity for a protocol-bounded dispatch site
+    /// bound by `descriptor`: `satisfies-and-dispatch[<protocol>]`. Composed
+    /// once per protocol with the program-lifetime quotation allocator and
+    /// memoized, so every bounded call site shares the string and no runtime
+    /// allocation occurs. Returns a stable fallback if composition fails.
+    pub fn boundedDispatchTraceName(
+        self: *Context,
+        descriptor: *const value_mod.ProtocolDescriptor,
+    ) []const u8 {
+        if (self.bounded_dispatch_trace_names.get(descriptor)) |name| return name;
+        const alloc = self.quotationAllocator();
+        const name = std.fmt.allocPrint(
+            alloc,
+            "satisfies-and-dispatch[{s}]",
+            .{descriptor.name},
+        ) catch return "satisfies-and-dispatch";
+        self.bounded_dispatch_trace_names.put(self.allocator, descriptor, name) catch return name;
+        return name;
+    }
+
     /// Look up a cached satisfies-check result for `(type_desc, protocol_desc)`.
     /// Returns `null` if no entry exists yet or the cache was invalidated
     /// since the last write. The lock-free read pattern matches `pic_cache`.
@@ -3074,7 +3111,7 @@ pub const Context = struct {
     }
 
     /// Pop a call frame from the call stack.
-    fn popCallFrame(self: *Context) void {
+    pub fn popCallFrame(self: *Context) void {
         if (self.call_stack.items.len > 0) {
             _ = self.call_stack.pop();
         }
@@ -3700,6 +3737,15 @@ pub const Context = struct {
     /// For each annotated input, check that the actual stack value's type
     /// matches the declared TypeValue via pointer identity.
     pub fn validateTypeAnnotations(self: *Context, effect: *const StackEffect) !void {
+        return self.validateTypeAnnotationsScoped(effect, .all);
+    }
+
+    /// Validate type annotations, optionally skipping protocol bounds. Compiled
+    /// code at a protocol-bounded generic dispatch site performs the satisfies-
+    /// check inside the dispatch helper, so it validates the remaining (concrete
+    /// type) annotations with `.except_protocols` to avoid checking the bound
+    /// twice.
+    pub fn validateTypeAnnotationsScoped(self: *Context, effect: *const StackEffect, scope: AnnotationScope) !void {
         // Check pragma for opt-out
         if (self.getPragma("type-check")) |pv| {
             if (pv == .string and std.mem.eql(u8, pv.string, "off")) return;
@@ -3745,6 +3791,8 @@ pub const Context = struct {
                     }
                 },
                 .protocol => |descriptor| {
+                    if (scope == .except_protocols) continue;
+
                     const val_tv = helpers.resolveValueTypeValue(self, val) orelse continue;
                     if (val_tv.descriptor == null) continue;
 
@@ -3763,11 +3811,7 @@ pub const Context = struct {
                         var tw = trace_mod.TraceWriter.init();
                         tw.print("warning: {s}\n", .{msg});
                     } else {
-                        self.thrown_error = value_mod.boxErrorObject(self.quotationAllocator(), .{
-                            .error_type = "protocol-error",
-                            .message = msg,
-                        }) catch null;
-                        return error.UserThrown;
+                        return protocols_mod.raiseProtocolError(self, msg);
                     }
                 },
             }
@@ -4677,6 +4721,7 @@ fn resolveWordForDispatch(name: []const u8, user_data: *anyopaque) ?ir_codegen.R
                 .is_native = true,
                 .native_fn_ptr = @intFromPtr(func),
                 .never_returns = hasNeverReturnsMarker(callee.markers),
+                .dispatch_id = callee.dispatch_id,
             };
             if (stack_effect_mod.hasAnyRowVariable(effect)) {
                 result.callee_effect = ctx.lookupWordStackEffectPtr(name);
@@ -4694,11 +4739,17 @@ fn resolveWordForDispatch(name: []const u8, user_data: *anyopaque) ?ir_codegen.R
         break :blk id;
     };
 
+    const bounded = dispatch_helpers.boundedDispatchFor(&effect, callee.markers, name);
+
     var result = ir_codegen.ResolvedWord{
         .word_id = word_id,
         .input_count = @intCast(effect.inputs.len),
         .output_count = @intCast(effect.outputs.len),
         .never_returns = hasNeverReturnsMarker(callee.markers),
+        .dispatch_id = callee.dispatch_id,
+        .bounded_protocol = if (bounded) |b| b.descriptor else null,
+        .bounded_arity = if (bounded) |b| b.arity else .unary,
+        .bounded_trace_name = if (bounded) |b| ctx.boundedDispatchTraceName(b.descriptor) else null,
     };
     if (stack_effect_mod.hasAnyRowVariable(effect)) {
         result.callee_effect = ctx.lookupWordStackEffectPtr(name);
@@ -5245,6 +5296,47 @@ test "protocol satisfies cache miss returns null" {
     };
 
     try std.testing.expectEqual(@as(?bool, null), ctx.lookupProtocolSatisfies(key));
+}
+
+test "validateTypeAnnotationsScoped except_protocols skips protocol bounds" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const methods = [_]value_mod.Value{.{ .symbol = "no-such-method" }};
+    const desc = try ctx.createProtocolDescriptor("needy", &methods);
+
+    const effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "x", .type_annotation = .{ .protocol = desc } },
+        },
+        .outputs = &[_]StackEffectParam{.{ .name = "y" }},
+    };
+
+    try ctx.stack.push(.{ .fixnum = 42 });
+
+    // `.all` checks the bound; fixnum does not satisfy `needy`, so it raises.
+    try std.testing.expectError(error.UserThrown, ctx.validateTypeAnnotationsScoped(&effect, .all));
+
+    // `.except_protocols` skips the bound, so the same input passes.
+    try ctx.validateTypeAnnotationsScoped(&effect, .except_protocols);
+}
+
+test "validateTypeAnnotationsScoped except_protocols still checks concrete types" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const string_tv = ctx.lookupBuiltinTypeValue("string").?;
+    const effect = StackEffect{
+        .inputs = &[_]StackEffectParam{
+            .{ .name = "x", .type_annotation = .{ .type = string_tv } },
+        },
+        .outputs = &[_]StackEffectParam{.{ .name = "y" }},
+    };
+
+    try ctx.stack.push(.{ .fixnum = 42 });
+
+    // Concrete-type annotations are still validated under `.except_protocols`.
+    try std.testing.expectError(error.TypeError, ctx.validateTypeAnnotationsScoped(&effect, .except_protocols));
 }
 
 test "protocol satisfies cache invalidated by method registration" {
