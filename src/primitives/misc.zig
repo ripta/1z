@@ -18,6 +18,7 @@ const ir_codegen = @import("../ir_codegen.zig");
 const stack_effect_mod = @import("../stack_effect.zig");
 const container_backing = @import("../container_backing.zig");
 const dict_mod = @import("../dictionary.zig");
+const embedded_stdlib = @import("../embedded_stdlib.zig");
 
 const popString = helpers.popString;
 
@@ -32,6 +33,7 @@ pub const primitives = [_]Primitive{
     .{ .name = "export", .stack_effect = "name --", .doc = "Promote an imported word to a public definition in the current scope.", .func = nativeExport },
     .{ .name = "compile!", .stack_effect = "sym --", .doc = "JIT-compile a word for integer arithmetic. Throws if the word is not found or not compilable.", .func = nativeCompile, .markers = &.{ @constCast(&markers_mod.interpreter_dependent_marker), @constCast(&markers_mod.dynamic_compile_marker) } },
     .{ .name = "load-file", .stack_effect = "cache filename -- module", .doc = "Load a 1z source file unconditionally (no cache check) and store the result in the given M{} cache. Restricted to the primary worker; throws `non-primary-worker` when invoked from any other worker task.", .func = nativeLoadFile, .capability = .io_fs, .markers = &.{ @constCast(&markers_mod.interpreter_dependent_marker), @constCast(&markers_mod.dynamic_load_marker) } },
+    .{ .name = "reload-file", .stack_effect = "cache filename -- module", .doc = "Reload a 1z source file, pinned to its original source kind. Reuses the resolved path of an already-cached module instead of re-running the resolver chain, so a module first loaded from the embedded stdlib bundle reloads from the bundle even after a filesystem stdlib becomes available later in the session. Falls back to a fresh resolve when no cached entry exists. Restricted to the primary worker.", .func = nativeReloadFile, .capability = .io_fs, .markers = &.{ @constCast(&markers_mod.interpreter_dependent_marker), @constCast(&markers_mod.dynamic_load_marker) } },
 };
 
 const RegistryEntry = @import("types.zig").RegistryEntry;
@@ -171,6 +173,16 @@ pub fn resolveLoadPath(ctx: *Context, filename: []const u8, alloc: std.mem.Alloc
         }
     }
 
+    // Embedded stdlib fallback. Triggers only after every filesystem source has failed, and only
+    // for search-mode names. Virtual paths are diagnostic-only. A path-mode lookup of the value
+    // `"<stdlib>/strings.1z" load` keeps failing because path mode goes through realpath, which
+    // doesn't know about the bundle.
+    if (embedded_stdlib.findEntry(filename) != null) {
+        return std.fmt.allocPrint(alloc, "{s}{s}{s}", .{
+            embedded_stdlib.virtual_prefix, filename, embedded_stdlib.virtual_suffix,
+        }) catch return null;
+    }
+
     return null;
 }
 
@@ -192,25 +204,132 @@ fn nativeResolveLoadPath(ctx: *Context) anyerror!void {
     try ctx.stack.push(.{ .string = resolved });
 }
 
-pub fn nativeLoadImpl(ctx: *Context, cache: *value_mod.MutableMap, filename: []const u8, alloc: std.mem.Allocator, resolved: []const u8) anyerror!void {
-    if (ctx.trace.trace_modules) {
+/// Internal representation of a module source resolved by `load-file` et al.
+///
+/// A `.file` is backed by a filesystem path.
+///
+/// An `.embedded` is backed by an `@embedFile` byte slice. The virtual `<stdlib>/...` path used as
+/// the cache key and in diagnostics.
+pub const ResolvedModule = union(enum) {
+    file: struct { path: []const u8 },
+    embedded: struct { virtual_path: []const u8, source: []const u8 },
+
+    pub fn resolvedPath(self: ResolvedModule) []const u8 {
+        return switch (self) {
+            .file => |f| f.path,
+            .embedded => |e| e.virtual_path,
+        };
+    }
+};
+
+/// Classify a resolved path string into a `ResolvedModule`.
+///
+/// Returns `null` when the path has the `<stdlib>/<name>.1z` shape but no matching entry exists in
+/// the embedded bundle, which the caller then surfaces as `file-not-found`.
+///
+/// Anything not matching the virtual shape is treated as a filesystem path.
+pub fn classifyResolved(resolved: []const u8) ?ResolvedModule {
+    if (embedded_stdlib.parseVirtualPath(resolved)) |name| {
+        if (embedded_stdlib.findEntry(name)) |entry| {
+            return .{ .embedded = .{ .virtual_path = resolved, .source = entry.source } };
+        }
+        return null;
+    }
+    return .{ .file = .{ .path = resolved } };
+}
+
+/// Map a resolved module to the source-kind label used by `--trace-module-source`.
+pub fn moduleSourceKindOf(resolved_module: ResolvedModule) trace_mod.ModuleSourceKind {
+    return switch (resolved_module) {
+        .file => .filesystem,
+        .embedded => .embedded,
+    };
+}
+
+fn feedOneLine(
+    ctx: *Context,
+    alloc: std.mem.Allocator,
+    processor: *StatementProcessor,
+    line: []const u8,
+    file_line: usize,
+) anyerror!void {
+    processor.trackLine(file_line);
+    if (processor.start_line > 0) {
+        ctx.parse_line_offset = processor.start_line - 1;
+    }
+    switch (processor.feedLine(alloc, line, ctx)) {
+        .needs_more_input => {},
+        .parse_error => |err| return err,
+        .complete => |instrs| {
+            if (instrs.len > 0 and (!ctx.check_mode or Context.isDefinitionStatement(instrs))) {
+                try ctx.executeQuotation(.{ .instructions = instrs });
+            }
+            processor.reset();
+        },
+    }
+}
+
+fn flushProcessor(
+    ctx: *Context,
+    alloc: std.mem.Allocator,
+    processor: *StatementProcessor,
+) anyerror!void {
+    switch (processor.flush(alloc, ctx)) {
+        .needs_more_input => {},
+        .parse_error => |e| return e,
+        .complete => |instrs| {
+            if (instrs.len > 0 and (!ctx.check_mode or Context.isDefinitionStatement(instrs))) {
+                try ctx.executeQuotation(.{ .instructions = instrs });
+            }
+        },
+    }
+}
+
+/// Parse, execute, and cache a resolved module source.
+///
+/// `filename` is the user-facing string used as `ctx.current_source` for the duration of the
+/// load and recorded in import history; `resolved_module` carries the dispatch.
+///
+/// - A `.file` reads source lines from disk through a buffered reader and sets `ctx.current_source_dir`
+///   to the file's parent so relative `use` statements work.
+/// - An `.embedded` iterates the in-memory byte slice and clears `current_source_dir` so relative
+///   imports out of the bundle are filesystem-only.
+///
+/// The cache is keyed by the resolved path: either the canonical filesystem path, or the virtual
+/// `<stdlib>/...` path -- and is only written on first load. Existing entries are left untouched.
+///
+/// This word pushse the constructed module onto the stack on success.
+pub fn nativeLoadImpl(ctx: *Context, cache: *value_mod.MutableMap, filename: []const u8, alloc: std.mem.Allocator, resolved_module: ResolvedModule) anyerror!void {
+    const resolved = resolved_module.resolvedPath();
+
+    if (ctx.trace.trace_modules.lifecycle) {
         var tw = trace_mod.TraceWriter.init();
         trace_mod.traceModuleLoad(&tw, filename, resolved);
     }
 
-    const file = std.fs.cwd().openFile(resolved, .{}) catch {
-        // Add error context for FileNotFound
-        const msg = std.fmt.allocPrint(alloc, "path '{s}'", .{filename}) catch "path '<unknown>'";
-        ctx.error_details.append(ctx.allocator, .{
-            .error_type = "file-not-found",
-            .message = msg,
-            .source = ctx.ownedCurrentSource(),
-            .line = if (ctx.call_stack.items.len > 0) ctx.call_stack.items[ctx.call_stack.items.len - 1].line else 0,
-            .word_name = "load",
-        }) catch {};
-        return error.FileNotFound;
-    };
-    defer file.close();
+    if (ctx.trace.trace_modules.source) {
+        var tw = trace_mod.TraceWriter.init();
+        trace_mod.traceModuleSourceLoad(&tw, moduleSourceKindOf(resolved_module), filename, resolved);
+    }
+
+    var file_handle: ?std.fs.File = null;
+    defer if (file_handle) |f| f.close();
+    switch (resolved_module) {
+        .file => |f| {
+            file_handle = std.fs.cwd().openFile(f.path, .{}) catch {
+                const msg = std.fmt.allocPrint(alloc, "path '{s}'", .{filename}) catch "path '<unknown>'";
+                ctx.error_details.append(ctx.allocator, .{
+                    .error_type = "file-not-found",
+                    .message = msg,
+                    .source = ctx.ownedCurrentSource(),
+                    .line = if (ctx.call_stack.items.len > 0) ctx.call_stack.items[ctx.call_stack.items.len - 1].line else 0,
+                    .word_name = "load",
+                }) catch {};
+                return error.FileNotFound;
+            };
+        },
+        .embedded => {},
+    }
 
     const old_source = ctx.current_source;
     ctx.current_source = filename;
@@ -220,13 +339,15 @@ pub fn nativeLoadImpl(ctx: *Context, cache: *value_mod.MutableMap, filename: []c
     ctx.load_file_source = filename;
     defer ctx.load_file_source = old_load_file_source;
 
-    // Save/restore current_source_dir around file execution
+    // Save/restore current_source_dir around file execution. Embedded
+    // modules have no meaningful base directory; relative-path imports
+    // out of an embedded module remain filesystem-only.
     const old_source_dir = ctx.current_source_dir;
-    ctx.current_source_dir = std.fs.path.dirname(resolved);
+    ctx.current_source_dir = switch (resolved_module) {
+        .file => |f| std.fs.path.dirname(f.path),
+        .embedded => null,
+    };
     defer ctx.current_source_dir = old_source_dir;
-
-    var file_buf: [4096]u8 = undefined;
-    var reader = file.reader(&file_buf);
 
     try ctx.pushLocalFrame();
     errdefer ctx.popLocalFrame();
@@ -256,40 +377,33 @@ pub fn nativeLoadImpl(ctx: *Context, cache: *value_mod.MutableMap, filename: []c
     defer ctx.parse_line_offset = old_line_offset;
 
     var processor: StatementProcessor = .{};
-    var file_line: usize = 0;
-    while (true) {
-        const line = reader.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
-            error.EndOfStream => {
-                switch (processor.flush(alloc, ctx)) {
-                    .needs_more_input => {},
-                    .parse_error => |e| return e,
-                    .complete => |instrs| {
-                        if (instrs.len > 0 and (!ctx.check_mode or Context.isDefinitionStatement(instrs))) {
-                            try ctx.executeQuotation(.{ .instructions = instrs });
-                        }
+    switch (resolved_module) {
+        .file => {
+            var file_buf: [4096]u8 = undefined;
+            var reader = file_handle.?.reader(&file_buf);
+            var file_line: usize = 0;
+            while (true) {
+                const line = reader.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
+                    error.EndOfStream => {
+                        try flushProcessor(ctx, alloc, &processor);
+                        break;
                     },
-                }
-                break;
-            },
-            else => return error.FileReadFailed,
-        };
+                    else => return error.FileReadFailed,
+                };
 
-        file_line += 1;
-        processor.trackLine(file_line);
-        if (processor.start_line > 0) {
-            ctx.parse_line_offset = processor.start_line - 1;
-        }
-
-        switch (processor.feedLine(alloc, line, ctx)) {
-            .needs_more_input => continue,
-            .parse_error => |err| return err,
-            .complete => |instrs| {
-                if (instrs.len > 0 and (!ctx.check_mode or Context.isDefinitionStatement(instrs))) {
-                    try ctx.executeQuotation(.{ .instructions = instrs });
-                }
-                processor.reset();
-            },
-        }
+                file_line += 1;
+                try feedOneLine(ctx, alloc, &processor, line, file_line);
+            }
+        },
+        .embedded => |e| {
+            var lines = std.mem.splitScalar(u8, e.source, '\n');
+            var file_line: usize = 0;
+            while (lines.next()) |line| {
+                file_line += 1;
+                try feedOneLine(ctx, alloc, &processor, line, file_line);
+            }
+            try flushProcessor(ctx, alloc, &processor);
+        },
     }
 
     // Validate deferred protocol obligations before finalizing the module.
@@ -335,14 +449,14 @@ pub fn nativeLoadImpl(ctx: *Context, cache: *value_mod.MutableMap, filename: []c
             try module.deps.put(alloc, entry.key_ptr.*, mod_word);
         } else {
             try module.words.put(alloc, entry.key_ptr.*, mod_word);
-            if (ctx.trace.trace_modules) {
+            if (ctx.trace.trace_modules.define) {
                 var tw = trace_mod.TraceWriter.init();
                 trace_mod.traceModuleDefine(&tw, filename, entry.key_ptr.*, mod_word);
             }
         }
     }
 
-    if (ctx.trace.trace_modules) {
+    if (ctx.trace.trace_modules.lifecycle) {
         var tw = trace_mod.TraceWriter.init();
         trace_mod.traceModuleLoadEnd(&tw, filename, module.words.count());
     }
@@ -407,7 +521,7 @@ pub fn importWord(ctx: *Context, name: []const u8, mod_word: ModuleWord, module:
             .host_callback => |host| .{ .host_callback = host },
         },
     });
-    if (ctx.trace.trace_modules) {
+    if (ctx.trace.trace_modules.import) {
         var tw = trace_mod.TraceWriter.init();
         trace_mod.traceModuleImport(&tw, ctx.current_source, name, module.name);
     }
@@ -986,7 +1100,106 @@ fn nativeLoadFile(ctx: *Context) anyerror!void {
         return error.FileNotFound;
     };
 
-    return nativeLoadImpl(ctx, cache, filename, alloc, resolved);
+    const resolved_module = classifyResolved(resolved) orelse {
+        const msg = std.fmt.allocPrint(alloc, "path '{s}'", .{filename}) catch "path '<unknown>'";
+        ctx.error_details.append(ctx.allocator, .{
+            .error_type = "file-not-found",
+            .message = msg,
+            .source = ctx.ownedCurrentSource(),
+            .line = if (ctx.call_stack.items.len > 0) ctx.call_stack.items[ctx.call_stack.items.len - 1].line else 0,
+            .word_name = "load-file",
+        }) catch {};
+        return error.FileNotFound;
+    };
+
+    return nativeLoadImpl(ctx, cache, filename, alloc, resolved_module);
+}
+
+/// Find the cache entry whose `Module.name` equals `filename`, returning the
+/// resolved-path key under which it lives. The returned slice is owned by
+/// the cache and remains valid for the lifetime of the entry.
+///
+/// Used by `reload-file` to pin a reload to the original source kind:
+/// the cached key is either a filesystem realpath or a `<stdlib>/...`
+/// virtual path, so reusing it preserves the bundle-vs-disk discriminator.
+fn findCachedResolvedPath(cache: *value_mod.MutableMap, filename: []const u8) ?[]const u8 {
+    var iter = cache.map.iterator();
+    while (iter.next()) |entry| {
+        const cached = switch (entry.value_ptr.*) {
+            .module => |m| m,
+            else => continue,
+        };
+        if (std.mem.eql(u8, cached.name, filename)) {
+            return entry.key_ptr.*;
+        }
+    }
+    return null;
+}
+
+/// reload-file ( cache filename -- module ) - Reload a file, pinned to its original source kind
+///
+/// Like `load-file`, but reuses the resolved path of an already-cached
+/// module instead of re-running the resolver chain. The cached key carries
+/// the source-kind discriminator (filesystem realpath vs `<stdlib>/...`
+/// virtual path), so a module first loaded from the embedded bundle
+/// reloads from the bundle even after a filesystem stdlib becomes
+/// available later in the session. When no cached entry exists, falls
+/// back to the same fresh resolve `load-file` performs.
+///
+/// Restricted to the primary worker; throws `non-primary-worker` when
+/// invoked from any other worker task.
+fn nativeReloadFile(ctx: *Context) anyerror!void {
+    if (ctx.scheduler) |sched| {
+        if (sched.isBackgroundWorker()) {
+            ctx.thrown_error = try value_mod.boxErrorObject(ctx.quotationAllocator(), .{
+                .error_type = "non-primary-worker",
+                .message = "reload-file cannot be called from a non-primary worker",
+            });
+            return error.UserThrown;
+        }
+    }
+
+    const alloc = ctx.quotationAllocator();
+
+    const filename = try popString(ctx);
+    const cache_val = try ctx.stack.pop();
+    defer container_backing.releaseValue(cache_val);
+    const cache: *value_mod.MutableMap = switch (cache_val) {
+        .mutable_map => |m| m,
+        else => {
+            helpers.setTypeMismatchError(ctx, "mutable-map", cache_val);
+            return error.TypeMismatch;
+        },
+    };
+
+    const resolved = blk: {
+        if (findCachedResolvedPath(cache, filename)) |pinned| break :blk pinned;
+        break :blk resolveLoadPath(ctx, filename, alloc) orelse {
+            const msg = std.fmt.allocPrint(alloc, "path '{s}'", .{filename}) catch "path '<unknown>'";
+            ctx.error_details.append(ctx.allocator, .{
+                .error_type = "file-not-found",
+                .message = msg,
+                .source = ctx.ownedCurrentSource(),
+                .line = if (ctx.call_stack.items.len > 0) ctx.call_stack.items[ctx.call_stack.items.len - 1].line else 0,
+                .word_name = "reload-file",
+            }) catch {};
+            return error.FileNotFound;
+        };
+    };
+
+    const resolved_module = classifyResolved(resolved) orelse {
+        const msg = std.fmt.allocPrint(alloc, "path '{s}'", .{filename}) catch "path '<unknown>'";
+        ctx.error_details.append(ctx.allocator, .{
+            .error_type = "file-not-found",
+            .message = msg,
+            .source = ctx.ownedCurrentSource(),
+            .line = if (ctx.call_stack.items.len > 0) ctx.call_stack.items[ctx.call_stack.items.len - 1].line else 0,
+            .word_name = "reload-file",
+        }) catch {};
+        return error.FileNotFound;
+    };
+
+    return nativeLoadImpl(ctx, cache, filename, alloc, resolved_module);
 }
 
 /// load-check-file ( cache filename -- module ) - Load a file in check mode (definitions only)
@@ -1030,7 +1243,7 @@ fn nativeLoadCheckFile(ctx: *Context) anyerror!void {
     const prev_check_mode = ctx.check_mode;
     ctx.check_mode = true;
     defer ctx.check_mode = prev_check_mode;
-    return nativeLoadImpl(ctx, cache, filename, alloc, resolved);
+    return nativeLoadImpl(ctx, cache, filename, alloc, .{ .file = .{ .path = resolved } });
 }
 
 /// module-cache-value ( -- cache ) - Push the current module cache M{}
@@ -1153,4 +1366,349 @@ fn nativeModuleName(ctx: *Context) anyerror!void {
         },
     };
     try ctx.stack.push(.{ .string = module.name });
+}
+
+const build_options = @import("build_options");
+
+test "classifyResolved treats non-virtual paths as file" {
+    const rm = classifyResolved("/tmp/foo.1z") orelse return error.UnexpectedNull;
+    try std.testing.expect(rm == .file);
+    try std.testing.expectEqualStrings("/tmp/foo.1z", rm.file.path);
+}
+
+test "classifyResolved treats relative paths as file" {
+    const rm = classifyResolved("./local.1z") orelse return error.UnexpectedNull;
+    try std.testing.expect(rm == .file);
+}
+
+test "classifyResolved returns embedded for matching virtual path" {
+    if (!build_options.embed_stdlib) return error.SkipZigTest;
+
+    const rm = classifyResolved("<stdlib>/strings.1z") orelse return error.UnexpectedNull;
+    try std.testing.expect(rm == .embedded);
+    try std.testing.expectEqualStrings("<stdlib>/strings.1z", rm.embedded.virtual_path);
+    try std.testing.expect(rm.embedded.source.len > 0);
+}
+
+test "classifyResolved returns null for virtual path with no entry" {
+    if (!build_options.embed_stdlib) return error.SkipZigTest;
+
+    try std.testing.expectEqual(@as(?ResolvedModule, null), classifyResolved("<stdlib>/no-such-module.1z"));
+}
+
+test "moduleSourceKindOf maps file to filesystem" {
+    const rm: ResolvedModule = .{ .file = .{ .path = "/abs/path/lib/strings.1z" } };
+    try std.testing.expectEqual(trace_mod.ModuleSourceKind.filesystem, moduleSourceKindOf(rm));
+}
+
+test "moduleSourceKindOf maps embedded to embedded" {
+    const rm: ResolvedModule = .{ .embedded = .{ .virtual_path = "<stdlib>/strings.1z", .source = "" } };
+    try std.testing.expectEqual(trace_mod.ModuleSourceKind.embedded, moduleSourceKindOf(rm));
+}
+
+test "resolveLoadPath falls back to embedded for top-level name" {
+    if (!build_options.embed_stdlib) return error.SkipZigTest;
+
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.stdlib_path = null;
+    ctx.load_paths.clearRetainingCapacity();
+
+    const alloc = ctx.quotationAllocator();
+    const resolved = resolveLoadPath(&ctx, "strings", alloc) orelse return error.UnexpectedNull;
+    try std.testing.expectEqualStrings("<stdlib>/strings.1z", resolved);
+}
+
+test "resolveLoadPath falls back to embedded for nested name" {
+    if (!build_options.embed_stdlib) return error.SkipZigTest;
+
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.stdlib_path = null;
+    ctx.load_paths.clearRetainingCapacity();
+
+    const alloc = ctx.quotationAllocator();
+    const resolved = resolveLoadPath(&ctx, "math/grid", alloc) orelse return error.UnexpectedNull;
+    try std.testing.expectEqualStrings("<stdlib>/math/grid.1z", resolved);
+}
+
+test "resolveLoadPath rejects virtual path under path mode" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.stdlib_path = null;
+    ctx.load_paths.clearRetainingCapacity();
+
+    const alloc = ctx.quotationAllocator();
+    try std.testing.expectEqual(@as(?[]const u8, null), resolveLoadPath(&ctx, "<stdlib>/strings.1z", alloc));
+}
+
+test "resolveLoadPath returns null for search-mode miss with embed enabled" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.stdlib_path = null;
+    ctx.load_paths.clearRetainingCapacity();
+
+    const alloc = ctx.quotationAllocator();
+    try std.testing.expectEqual(@as(?[]const u8, null), resolveLoadPath(&ctx, "no-such-module-xyz", alloc));
+}
+
+test "load-file caches embedded module under virtual path" {
+    if (!build_options.embed_stdlib) return error.SkipZigTest;
+
+    var ctx = Context.initWithPrelude(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.stdlib_path = null;
+    ctx.load_paths.clearRetainingCapacity();
+
+    try ctx.stack.push(.{ .mutable_map = ctx.module_cache_value });
+    try ctx.stack.push(.{ .string = "sequences" });
+    try nativeLoadFile(&ctx);
+
+    const top = try ctx.stack.pop();
+    defer container_backing.releaseValue(top);
+    try std.testing.expect(top == .module);
+    try std.testing.expectEqualStrings("sequences", top.module.name);
+
+    const entry = ctx.module_cache_value.map.get("<stdlib>/sequences.1z") orelse return error.MissingCacheEntry;
+    try std.testing.expect(entry == .module);
+    try std.testing.expectEqualStrings("sequences", entry.module.name);
+}
+
+test "reload-file pins embedded module across mid-session filesystem availability" {
+    if (!build_options.embed_stdlib) return error.SkipZigTest;
+
+    var ctx = Context.initWithPrelude(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.stdlib_path = null;
+    ctx.load_paths.clearRetainingCapacity();
+
+    // Initial load: no filesystem stdlib, fall back to embedded bundle.
+    try ctx.stack.push(.{ .mutable_map = ctx.module_cache_value });
+    try ctx.stack.push(.{ .string = "sequences" });
+    try nativeLoadFile(&ctx);
+    {
+        const initial = try ctx.stack.pop();
+        defer container_backing.releaseValue(initial);
+        try std.testing.expect(initial == .module);
+    }
+    try std.testing.expect(ctx.module_cache_value.map.contains("<stdlib>/sequences.1z"));
+
+    // Stage a same-named file on disk and register its directory as a load
+    // path, simulating a filesystem stdlib that became available
+    // mid-session after the embedded fallback was already used.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sub_file = try tmp.dir.createFile("sequences.1z", .{});
+    sub_file.close();
+    const tmp_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+    const tmp_path_owned = try ctx.quotationAllocator().dupe(u8, tmp_path);
+    try ctx.load_paths.append(ctx.allocator, tmp_path_owned);
+
+    // Sanity check: a fresh resolveLoadPath now prefers the disk version.
+    const fresh = resolveLoadPath(&ctx, "sequences", ctx.quotationAllocator()) orelse return error.UnexpectedNull;
+    try std.testing.expect(!std.mem.startsWith(u8, fresh, "<stdlib>/"));
+
+    // Reload: must stay pinned to the embedded virtual path.
+    try ctx.stack.push(.{ .mutable_map = ctx.module_cache_value });
+    try ctx.stack.push(.{ .string = "sequences" });
+    try nativeReloadFile(&ctx);
+    const reloaded = try ctx.stack.pop();
+    defer container_backing.releaseValue(reloaded);
+    try std.testing.expect(reloaded == .module);
+    try std.testing.expectEqualStrings("sequences", reloaded.module.name);
+
+    try std.testing.expect(ctx.module_cache_value.map.contains("<stdlib>/sequences.1z"));
+    try std.testing.expect(!ctx.module_cache_value.map.contains(fresh));
+}
+
+test "reload-file pins filesystem module across mid-session unavailability" {
+    var ctx = Context.initWithPrelude(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.stdlib_path = null;
+    ctx.load_paths.clearRetainingCapacity();
+
+    // Stage a temp lib directory with a minimal module file.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sub_file = try tmp.dir.createFile("foo.1z", .{});
+    sub_file.close();
+    const tmp_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+    const tmp_path_owned = try ctx.quotationAllocator().dupe(u8, tmp_path);
+    try ctx.load_paths.append(ctx.allocator, tmp_path_owned);
+
+    // Initial load: resolves to the disk file.
+    try ctx.stack.push(.{ .mutable_map = ctx.module_cache_value });
+    try ctx.stack.push(.{ .string = "foo" });
+    try nativeLoadFile(&ctx);
+    {
+        const initial = try ctx.stack.pop();
+        defer container_backing.releaseValue(initial);
+        try std.testing.expect(initial == .module);
+    }
+
+    // Capture the disk-path cache key set at first load.
+    var disk_key: ?[]const u8 = null;
+    var iter = ctx.module_cache_value.map.iterator();
+    while (iter.next()) |entry| {
+        const cached_mod = switch (entry.value_ptr.*) {
+            .module => |m| m,
+            else => continue,
+        };
+        if (std.mem.eql(u8, cached_mod.name, "foo")) {
+            disk_key = entry.key_ptr.*;
+            break;
+        }
+    }
+    try std.testing.expect(disk_key != null);
+    try std.testing.expect(!std.mem.startsWith(u8, disk_key.?, "<stdlib>/"));
+
+    // Reload: still pinned to the disk path, never regresses to embedded.
+    try ctx.stack.push(.{ .mutable_map = ctx.module_cache_value });
+    try ctx.stack.push(.{ .string = "foo" });
+    try nativeReloadFile(&ctx);
+    const reloaded = try ctx.stack.pop();
+    defer container_backing.releaseValue(reloaded);
+    try std.testing.expect(reloaded == .module);
+    try std.testing.expectEqualStrings("foo", reloaded.module.name);
+
+    try std.testing.expect(!ctx.module_cache_value.map.contains("<stdlib>/foo.1z"));
+}
+
+test "resolveLoadPath prefers configured stdlib_path over embedded" {
+    if (!build_options.embed_stdlib) return error.SkipZigTest;
+
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.stdlib_path = null;
+    ctx.load_paths.clearRetainingCapacity();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sub_file = try tmp.dir.createFile("strings.1z", .{});
+    sub_file.close();
+    const tmp_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+    ctx.stdlib_path = try ctx.quotationAllocator().dupe(u8, tmp_path);
+
+    const alloc = ctx.quotationAllocator();
+    const resolved = resolveLoadPath(&ctx, "strings", alloc) orelse return error.UnexpectedNull;
+    try std.testing.expect(!std.mem.startsWith(u8, resolved, "<stdlib>/"));
+    try std.testing.expect(std.mem.endsWith(u8, resolved, "strings.1z"));
+}
+
+test "resolveLoadPath prefers load_paths over stdlib_path" {
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.stdlib_path = null;
+    ctx.load_paths.clearRetainingCapacity();
+
+    // Two directories each carry a same-named probe module so the only thing
+    // distinguishing the resolved path is which slot the resolver picked.
+    var first_tmp = std.testing.tmpDir(.{});
+    defer first_tmp.cleanup();
+    var first_file = try first_tmp.dir.createFile("precedence-probe.1z", .{});
+    first_file.close();
+    const first_path = try first_tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(first_path);
+
+    var second_tmp = std.testing.tmpDir(.{});
+    defer second_tmp.cleanup();
+    var second_file = try second_tmp.dir.createFile("precedence-probe.1z", .{});
+    second_file.close();
+    const second_path = try second_tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(second_path);
+
+    const load_owned = try ctx.quotationAllocator().dupe(u8, first_path);
+    try ctx.load_paths.append(ctx.allocator, load_owned);
+    ctx.stdlib_path = try ctx.quotationAllocator().dupe(u8, second_path);
+
+    const alloc = ctx.quotationAllocator();
+    const resolved = resolveLoadPath(&ctx, "precedence-probe", alloc) orelse return error.UnexpectedNull;
+    try std.testing.expect(std.mem.startsWith(u8, resolved, first_path));
+}
+
+test "resolveLoadPath prefers load_paths over embedded" {
+    if (!build_options.embed_stdlib) return error.SkipZigTest;
+
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.stdlib_path = null;
+    ctx.load_paths.clearRetainingCapacity();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sub_file = try tmp.dir.createFile("strings.1z", .{});
+    sub_file.close();
+    const tmp_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+    const tmp_owned = try ctx.quotationAllocator().dupe(u8, tmp_path);
+    try ctx.load_paths.append(ctx.allocator, tmp_owned);
+
+    const alloc = ctx.quotationAllocator();
+    const resolved = resolveLoadPath(&ctx, "strings", alloc) orelse return error.UnexpectedNull;
+    try std.testing.expect(!std.mem.startsWith(u8, resolved, "<stdlib>/"));
+    try std.testing.expect(std.mem.endsWith(u8, resolved, "strings.1z"));
+}
+
+test "resolveLoadPath falls through to embedded when stdlib_path is an empty dir" {
+    if (!build_options.embed_stdlib) return error.SkipZigTest;
+
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.stdlib_path = null;
+    ctx.load_paths.clearRetainingCapacity();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+    ctx.stdlib_path = try ctx.quotationAllocator().dupe(u8, tmp_path);
+
+    const alloc = ctx.quotationAllocator();
+    const resolved = resolveLoadPath(&ctx, "strings", alloc) orelse return error.UnexpectedNull;
+    try std.testing.expectEqualStrings("<stdlib>/strings.1z", resolved);
+}
+
+test "resolveLoadPath falls through to embedded when stdlib_path does not exist" {
+    if (!build_options.embed_stdlib) return error.SkipZigTest;
+
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.load_paths.clearRetainingCapacity();
+    ctx.stdlib_path = try ctx.quotationAllocator().dupe(u8, "/no/such/dir/onez-precedence-test");
+
+    const alloc = ctx.quotationAllocator();
+    const resolved = resolveLoadPath(&ctx, "strings", alloc) orelse return error.UnexpectedNull;
+    try std.testing.expectEqualStrings("<stdlib>/strings.1z", resolved);
+}
+
+test "resolveLoadPath returns null without embed and without stdlib_path" {
+    if (build_options.embed_stdlib) return error.SkipZigTest;
+
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.stdlib_path = null;
+    ctx.load_paths.clearRetainingCapacity();
+
+    const alloc = ctx.quotationAllocator();
+    try std.testing.expectEqual(@as(?[]const u8, null), resolveLoadPath(&ctx, "strings", alloc));
+}
+
+test "resolveLoadPath returns null without embed when stdlib_path is empty" {
+    if (build_options.embed_stdlib) return error.SkipZigTest;
+
+    var ctx = Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.load_paths.clearRetainingCapacity();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(tmp_path);
+    ctx.stdlib_path = try ctx.quotationAllocator().dupe(u8, tmp_path);
+
+    const alloc = ctx.quotationAllocator();
+    try std.testing.expectEqual(@as(?[]const u8, null), resolveLoadPath(&ctx, "strings", alloc));
 }
