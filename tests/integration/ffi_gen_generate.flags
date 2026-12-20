@@ -1,2 +1,2 @@
 --no-show-stack
---test-timeout=30
+--case-timeout=30

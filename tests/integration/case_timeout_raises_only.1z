@@ -1,0 +1,9 @@
+\ The `.flags` sidecar asks for a one-second case timeout, below the global per-case timeout. A sidecar only raises
+\ the harness budget, so the global timeout still applies and this sleep finishes.
+use "testing" ;
+use "time" ;
+
+[
+  [ 1500 milliseconds sleep t ] spawn await
+  "a case timeout below the global timeout does not lower it" assert-true
+] task-scope
