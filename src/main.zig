@@ -28,6 +28,7 @@ const ProfileConfig = profile.ProfileConfig;
 const CountingAllocator = benchmark.CountingAllocator;
 const memory_limit = @import("memory_limit.zig");
 const MemoryLimitAllocator = memory_limit.MemoryLimitAllocator;
+const container_limits = @import("container_limits.zig");
 const trace_mod = @import("trace.zig");
 const call_graph = @import("call_graph.zig");
 const effect_inference = @import("effect_inference.zig");
@@ -222,6 +223,22 @@ const GlobalFlags = struct {
     }
 };
 
+/// Resolve the default memory cap when --max-memory was not given on the CLI.
+/// ONEZ_MAX_MEMORY wins over cgroup detection; cgroup detection wins over the
+/// 256 MiB hard default already in `max_memory_bytes`.
+fn resolveMemoryDefault(global: *GlobalFlags, trace_enabled: bool) void {
+    if (global.cli_set_max_memory) return;
+    if (std.posix.getenv("ONEZ_MAX_MEMORY")) |env_val| {
+        if (memory_limit.parseSize(env_val)) |bytes| {
+            global.max_memory_bytes = bytes;
+        }
+        // env var present: honor the user's intent, skip cgroup detection
+        return;
+    }
+    const det = container_limits.detectMemory(trace_enabled);
+    if (det.source != .fallback) global.max_memory_bytes = det.cap;
+}
+
 /// Shared state for flags that affect the runtime environment regardless of which subcommand is running.
 const ExecutionFlags = struct {
     show_stack: bool = false,
@@ -382,6 +399,10 @@ fn parseExecutionFlag(
         state.trace_config.trace_pic = true;
         return .consumed;
     }
+    if (std.mem.eql(u8, arg, "--trace-container-detect")) {
+        state.trace_config.trace_container_detect = true;
+        return .consumed;
+    }
     if (std.mem.startsWith(u8, arg, "--dump-scope=")) {
         state.trace_config.dump_scope = arg["--dump-scope=".len..];
         return .consumed;
@@ -425,6 +446,10 @@ fn parseExecutionFlag(
     }
     if (std.mem.startsWith(u8, arg, "--threads=")) {
         const value = arg["--threads=".len..];
+        if (std.mem.eql(u8, value, "auto")) {
+            state.worker_count = 0; // 0 means auto-detect from CPU/cgroup count
+            return .consumed;
+        }
         const n = std.fmt.parseUnsigned(usize, value, 10) catch {
             err_writer.print("Error: invalid value for --threads: '{s}'\n", .{value}) catch {};
             err_writer.flush() catch {};
@@ -501,7 +526,7 @@ fn printUsage() void {
         \\  --prelude=PATH          Override prelude file path
         \\
         \\Execution options (run, eval, repl, check):
-        \\  --threads=N             Number of worker threads (default: CPU count)
+        \\  --threads=N|auto        Worker threads, or 'auto' to detect (default: auto)
         \\  (see `1z <subcommand> --help` for more)
         \\
         \\Bare forms:
@@ -523,7 +548,7 @@ fn printUsage() void {
 
 const execution_flags_help =
     \\  --show-stack              Print the stack after execution
-    \\  --threads=N               Number of worker threads (default: CPU count)
+    \\  --threads=N|auto          Worker threads, or 'auto' to detect (default: auto)
     \\  --debug                   Start in the interactive debugger
     \\  --break=WORD              Set a breakpoint on WORD (implies --debug)
     \\  --allow-all-recursion     Suppress non-tail recursion warnings
@@ -534,6 +559,7 @@ const execution_flags_help =
     \\  --trace-modules           Trace module loading
     \\  --trace-jit               Trace JIT compilation
     \\  --trace-pic               Trace inline PIC hits
+    \\  --trace-container-detect  Trace container CPU/memory detection fallbacks
     \\  --dump-scope=WORD         Dump scope after loading WORD
     \\  --deadlock-detect[=SECS]  Enable deadlock detection (default 5s)
     \\  --test-timeout=SECS       Set test timeout in seconds
@@ -597,7 +623,7 @@ fn printCheckHelp() void {
     w.writeAll("The following execution flags are NOT accepted by `check`:\n") catch {};
     w.writeAll("  --compile=MODE, --benchmark, --benchmark=verbose, --benchmark=json, --profile, --profile-top=N\n\n") catch {};
     w.writeAll("Execution options:\n") catch {};
-    w.writeAll("  --threads=N               Number of worker threads (default: CPU count)\n\n") catch {};
+    w.writeAll("  --threads=N|auto          Worker threads, or 'auto' to detect (default: auto)\n\n") catch {};
     w.writeAll("Global options:\n") catch {};
     w.writeAll(global_flags_help) catch {};
     w.writeAll("\n") catch {};
@@ -710,13 +736,7 @@ const ExecutionContext = struct {
         exec: *ExecutionFlags,
         err_writer: anytype,
     ) !*ExecutionContext {
-        if (!global.cli_set_max_memory) {
-            if (std.posix.getenv("ONEZ_MAX_MEMORY")) |env_val| {
-                if (memory_limit.parseSize(env_val)) |bytes| {
-                    global.max_memory_bytes = bytes;
-                }
-            }
-        }
+        resolveMemoryDefault(global, exec.trace_config.trace_container_detect);
         if (!exec.cli_set_compile) {
             if (std.posix.getenv("ONEZ_COMPILE")) |env_val| {
                 if (std.mem.eql(u8, env_val, "off")) {
@@ -1447,14 +1467,7 @@ fn handleFmt(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
         };
     }
 
-    if (!global.cli_set_max_memory) {
-        if (std.posix.getenv("ONEZ_MAX_MEMORY")) |env_val| {
-            if (memory_limit.parseSize(env_val)) |bytes| {
-                global.max_memory_bytes = bytes;
-            }
-            // Silently ignore invalid env var values.
-        }
-    }
+    resolveMemoryDefault(&global, false);
 
     var mem_limit = MemoryLimitAllocator.init(base_allocator, global.max_memory_bytes);
     const allocator = mem_limit.allocator();
@@ -1616,13 +1629,7 @@ fn handleLint(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
         };
     }
 
-    if (!global.cli_set_max_memory) {
-        if (std.posix.getenv("ONEZ_MAX_MEMORY")) |env_val| {
-            if (memory_limit.parseSize(env_val)) |bytes| {
-                global.max_memory_bytes = bytes;
-            }
-        }
-    }
+    resolveMemoryDefault(&global, false);
 
     if (paths.items.len == 0) {
         err_writer.writeAll("Usage: 1z lint [options] <file|dir...>\n") catch {};
@@ -2082,13 +2089,7 @@ fn handleHighlight(base_allocator: std.mem.Allocator, args: []const []const u8) 
         file_path = arg;
     }
 
-    if (!global.cli_set_max_memory) {
-        if (std.posix.getenv("ONEZ_MAX_MEMORY")) |env_val| {
-            if (memory_limit.parseSize(env_val)) |bytes| {
-                global.max_memory_bytes = bytes;
-            }
-        }
-    }
+    resolveMemoryDefault(&global, false);
 
     // program_args: [path-or-"-", "ansi"/"html", theme-path-or-""]
     const path_arg = file_path orelse "-";
@@ -2229,15 +2230,7 @@ fn handleBuild(base_allocator: std.mem.Allocator, args: []const []const u8) u8 {
         return 1;
     }
 
-    // Apply ONEZ_MAX_MEMORY fallback if --max-memory was not set.
-    if (!global.cli_set_max_memory) {
-        if (std.posix.getenv("ONEZ_MAX_MEMORY")) |env_val| {
-            if (memory_limit.parseSize(env_val)) |bytes| {
-                global.max_memory_bytes = bytes;
-            }
-            // Silently ignore invalid env var values.
-        }
-    }
+    resolveMemoryDefault(&global, false);
 
     // Wrap the allocator in a memory limit for the rest of the build.
     var mem_limit = MemoryLimitAllocator.init(base_allocator, global.max_memory_bytes);
@@ -3850,6 +3843,7 @@ test {
     _ = @import("benchmark.zig");
     _ = @import("profile.zig");
     _ = @import("memory_limit.zig");
+    _ = @import("container_limits.zig");
     _ = @import("container_backing.zig");
     _ = @import("line_editor.zig");
     _ = @import("debugger/mod.zig");
