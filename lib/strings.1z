@@ -8,6 +8,9 @@
 use "sequences" ;
 use "scanner" ;
 
+\\ Recursively scan str for delim starting at pos, pushing each segment onto
+\\ vec; once no further delimiter is found, push the trailing segment and
+\\ freeze vec into an array.
 (split-scan): stack-recursive ( str delim vec pos -- array ) [
   3 pick-n 3 pick-n 2 pick-n #index-of-from
   dup
@@ -28,13 +31,15 @@ use "scanner" ;
   if
 ] ;
 
-\ Split string by delimiter (any string), keeping empty segments
-\ Examples:
-\   "a,b,c" "," split        →  { "a" "b" "c" }
-\   "a,,b" "," split          →  { "a" "" "b" }
-\   "hello" "," split         →  { "hello" }
-\   "" "," split              →  { "" }
-\   "a::b::c" "::" split      →  { "a" "b" "c" }
+\\ Split string by delimiter (any string), keeping empty segments.
+\\
+\\ Examples:
+\\
+\\   "a,b,c" "," split      →  { "a" "b" "c" }
+\\   "a,,b" "," split       →  { "a" "" "b" }
+\\   "hello" "," split      →  { "hello" }
+\\   "" "," split           →  { "" }
+\\   "a::b::c" "::" split   →  { "a" "b" "c" }
 split: ( str delim -- array ) [
   dup #len 0 =
   [ drop 1array ]
@@ -47,39 +52,82 @@ split: ( str delim -- array ) [
   if
 ] ;
 
-(join-append): ( sep acc item -- sep acc' ) [
-  >string
-  swap      \ sep item acc
-  2 pick-n  \ sep item acc sep
-  #append   \ sep item acc+sep
-  swap      \ sep acc+sep item
-  #append   \ sep acc+sep+item
+\\ Reduce step for #join: coerce item to a string, then push the separator
+\\ and that string onto the accumulator vector.
+(join-push): ( sep vec item -- sep vec ) [
+  >string              \ sep vec itemstr
+  [ over #push! ] dip  \ push separator before this element
+  #push!               \ push the element's string
 ] ;
 
-\ Join array of values into string with separator
-\ Examples:
-\   { "a" "b" "c" } ", " #join  →  "a, b, c"
-\   { 1 2 3 } "-" #join         →  "1-2-3"
-\   { } ", " #join              →  ""
-\   { "only" } ", " #join       →  "only"
-\ ( sep acc item -- sep acc+sep+item )
-\ Always prepends sep -- callers must seed acc with the first element
-\ to avoid a leading separator on the result.
+\\ Join array of values into string with separator.
+\\
+\\ Collects the fragments into a vector, then concatenates once. A single
+\\ #append over the whole vector is O(total length); repeated pairwise
+\\ #append would re-copy the growing accumulator on every element.
+\\
+\\ Examples:
+\\
+\\   { "a" "b" "c" } ", " #join  →  "a, b, c"
+\\   { 1 2 3 } "-" #join         →  "1-2-3"
+\\   { } ", " #join              →  ""
+\\   { "only" } ", " #join       →  "only"
 #join: ( array sep -- string ) [
   over #len 0 = [ 2drop "" ] [
     over #len 1 = [ drop #first >string ] [
-      swap                       \ sep array
-      dup #first >string         \ sep array first-str
-      swap                       \ sep first-str array
-      1 over #len #slice         \ sep first-str rest
-      swap                       \ sep rest first-str
-      [ (join-append) ] #reduce  \ sep result
-      nip                        \ result
+      swap                     \ sep array
+      dup #first >string       \ sep array first-str
+      V{ } swap #push!         \ sep array vec   (vec = [ first-str ])
+      swap                     \ sep vec array
+      1 over #len #slice       \ sep vec rest    (array[1..])
+      swap                     \ sep rest vec
+      [ (join-push) ] #reduce  \ sep vec         (all fragments collected)
+      "" swap #append          \ sep result      (single O(total) concat)
+      nip                      \ result
     ] if
   ] if
 ] ;
 
-\ Helper for repeat.
+\\ Concatenate a sequence of string fragments into one string.
+\\
+\\ A single #append over the whole sequence is O(total length); building the
+\\ result with repeated pairwise #append would re-copy the growing accumulator
+\\ on every fragment. Fragments must already be strings; coerce with >string
+\\ first if needed.
+\\
+\\ Examples:
+\\
+\\   { "a" "b" "c" } #concat  →  "abc"
+\\   { "only" } #concat       →  "only"
+\\   { } #concat              →  ""
+#concat: ( seq -- string ) [ "" swap #append ] ;
+
+\\ Create a write-only in-memory string stream with initial capacity n.
+<sized-string-builder>: ( n -- stream ) [ <string-stream> ] ;
+
+\\ Create a write-only in-memory string stream with a 256-byte reservation.
+<string-builder>: ( -- stream ) [ 256 <sized-string-builder> ] ;
+
+\ Construct a string-builder, run quot with the builder threaded in (quot has
+\ effect ( stream -- )), then drain it with drain-quot. If quot or the drain
+\ throws, the builder is closed and the error re-raised, so its buffer is never
+\ leaked.
+(with-builder-drain): ( quot drain-quot -- result ) [
+  <string-builder>
+  dup [ stream-close rethrow ] curry
+  [ -rot> [ bi ] curry curry curry ] dip
+  recover
+] ;
+
+\\ Run quot with a fresh in-memory string-builder threaded in (quot has effect
+\\ ( stream -- )) and return the accumulated string. The builder is closed even
+\\ if quot throws.
+using-string-builder: ( quot -- string ) [ [ >string! ] (with-builder-drain) ] ;
+
+\\ As `using-string-builder`, but returns the accumulated bytes as a byte-array.
+using-string-builder(bytes): ( quot -- byte-array ) [ [ >bytes! ] (with-builder-drain) ] ;
+
+\\ Append pattern to result n more times, recurring until n reaches zero.
 repeat-loop: ( pattern result n -- pattern result ) [
   dup 0 >
   [
@@ -91,7 +139,12 @@ repeat-loop: ( pattern result n -- pattern result ) [
   if
 ] ;
 
-\ Repeat string n times
+\\ Repeat string n times.
+\\
+\\ Examples:
+\\
+\\   "ab" 3 repeat  →  "ababab"
+\\   "x" 0 repeat   →  ""
 repeat: ( str n -- str ) [
   dup 1 < [ 2drop "" ] [
     \ Stack: str n (n >= 1)

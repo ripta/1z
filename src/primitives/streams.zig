@@ -11,8 +11,10 @@ const StreamVTable = value_mod.StreamVTable;
 const BufferingMode = value_mod.BufferingMode;
 const ByteArray = value_mod.ByteArray;
 
-const Primitive = @import("types.zig").Primitive;
-const Capability = @import("types.zig").Capability;
+const types_mod = @import("types.zig");
+const Primitive = types_mod.Primitive;
+const RegistryEntry = types_mod.RegistryEntry;
+const Capability = types_mod.Capability;
 const helpers = @import("helpers.zig");
 const error_mapping = @import("error_mapping.zig");
 const container_backing = @import("../container_backing.zig");
@@ -60,8 +62,16 @@ pub const primitives = [_]Primitive{
     .{ .name = "stream>fd", .stack_effect = "stream -- int", .doc = "Get file descriptor from stream (Unix only).", .func = nativeStreamToFd, .capability = .io },
     .{ .name = "fd>stream", .stack_effect = "fd -- stream", .doc = "Create stream from file descriptor (Unix only). Opens in read-write mode.", .func = nativeFdToStream, .capability = .io },
     .{ .name = "<pipe>", .stack_effect = "-- rd wr", .doc = "Create a Unix pipe, returning read-end and write-end streams.", .func = nativePipe, .capability = .io },
+    .{ .name = "<string-stream>", .stack_effect = "n -- stream", .doc = "Create a write-only in-memory stream with initial capacity n.", .func = nativeStringStream, .capability = .io },
     .{ .name = ">char", .stack_effect = "codepoint -- str", .doc = "Convert Unicode codepoint to single-character string.", .func = nativeChr },
     .{ .name = ">codepoint", .stack_effect = "str -- int", .doc = "Convert single-character string to Unicode codepoint.", .func = nativeToCodepoint },
+};
+
+/// Internal natives reached via `native.` and wrapped by the prelude generics
+/// `>string!` / `>bytes!`; deliberately kept out of the global dictionary.
+pub const registry_entries = [_]RegistryEntry{
+    .{ .name = "string-stream>bytes!", .func = nativeStringStreamToBytes, .stack_effect = "stream -- bytes", .capability = .io },
+    .{ .name = "string-stream>string!", .func = nativeStringStreamToString, .stack_effect = "stream -- str", .capability = .io },
 };
 
 // =============================================================================
@@ -165,6 +175,135 @@ pub fn createFileStream(fd: std.posix.fd_t, mode: StreamMode, name: []const u8) 
         .mode = mode,
         .name = name,
     };
+}
+
+// =============================================================================
+// In-memory stream vtable
+// =============================================================================
+
+/// Growable byte buffer behind an in-memory stream, held in `Stream.impl`.
+/// Backed by the general-purpose allocator so geometric growth frees old
+/// buffers immediately and the buffer can later be moved into a refcounted
+/// byte-array on a zero-copy drain.
+const MemBuffer = struct {
+    list: std.ArrayListUnmanaged(u8) = .{},
+    allocator: std.mem.Allocator,
+};
+
+pub const in_memory_vtable = StreamVTable{
+    .read = memRead,
+    .write = memWrite,
+    .close = memClose,
+    .flush = memFlush,
+};
+
+/// Append to the in-memory buffer. Pure synchronous append; never touches the
+/// scheduler or fd.
+fn memWrite(stream: *Stream, bytes: []const u8, _: *Context) anyerror!usize {
+    const buf: *MemBuffer = @ptrCast(@alignCast(stream.impl.?));
+    try buf.list.appendSlice(buf.allocator, bytes);
+    return bytes.len;
+}
+
+/// Reads error: the in-memory stream is a write-only sink.
+fn memRead(_: *Stream, _: []u8, _: *Context) anyerror!usize {
+    return error.NotOpenForReading;
+}
+
+/// Release the buffer. The `closed` flag is set by the caller.
+fn memClose(stream: *Stream) void {
+    const buf: *MemBuffer = @ptrCast(@alignCast(stream.impl.?));
+    buf.list.deinit(buf.allocator);
+    buf.allocator.destroy(buf);
+    stream.impl = null;
+}
+
+fn memFlush(_: *Stream) anyerror!void {}
+
+/// <string-stream> ( n -- stream ) - Create a write-only in-memory stream
+/// with initial capacity n.
+pub fn nativeStringStream(ctx: *Context) anyerror!void {
+    const n = try popFixnum(ctx);
+    if (n < 0) {
+        return error.InvalidArgument;
+    }
+
+    // Buffer is GPA-backed; the Stream object lives in the quotation arena like
+    // every other stream value.
+    const buf = ctx.allocator.create(MemBuffer) catch return error.OutOfMemory;
+    buf.* = .{ .allocator = ctx.allocator };
+    buf.list.ensureTotalCapacity(ctx.allocator, @intCast(n)) catch {
+        ctx.allocator.destroy(buf);
+        return error.OutOfMemory;
+    };
+
+    const alloc = ctx.quotationAllocator();
+    const stream = alloc.create(Stream) catch return error.OutOfMemory;
+    stream.* = Stream{
+        .vtable = &in_memory_vtable,
+        // Invalid fd sentinel: an in-memory stream has no OS resource. The
+        // fd-based positioning words guard against a negative fd and error.
+        .fd = -1,
+        .mode = .write,
+        .name = "string-stream",
+        .impl = buf,
+    };
+    // The .io capability tracks the write path (stream-write / print already
+    // require .io), not an intrinsic need to construct an in-memory stream.
+    // Revisit if the write path stops requiring .io.
+    try ctx.stack.push(.{ .stream = stream });
+}
+
+/// Reject any stream that is not an in-memory string-stream, leaving its
+/// reference on the stack untouched for the caller's error handling.
+fn requireMemStream(ctx: *Context, stream: *Stream) !void {
+    if (stream.vtable != &in_memory_vtable) {
+        helpers.setTypeMismatchError(ctx, "in-memory string-builder stream", .{ .stream = stream });
+        return error.TypeMismatch;
+    }
+}
+
+/// string-stream>bytes! ( stream -- bytes ) - Drain an in-memory stream into a
+/// byte-array and close it. Zero-copy: the buffer's growable list is moved into
+/// the refcounted byte-array, so the geometric capacity slack rides along and
+/// is freed through the byte-array's header allocator. A later write throws
+/// ClosedStream.
+pub fn nativeStringStreamToBytes(ctx: *Context) anyerror!void {
+    const stream = try popStream(ctx);
+    try ensureStreamOpen(stream);
+    try requireMemStream(ctx, stream);
+
+    const buf: *MemBuffer = @ptrCast(@alignCast(stream.impl.?));
+    // Header allocator is the GPA that backs the buffer, so destroyByteArray
+    // frees the moved allocation correctly.
+    const ba = ByteArray.create(buf.allocator) catch return error.OutOfMemory;
+    ba.owned_items = buf.list;
+    ba.refreshOwnedView();
+    // Empty the buffer's view so close releases nothing the byte-array now owns.
+    buf.list = .{};
+
+    stream.vtable.close(stream);
+    stream.closed = true;
+    // create gives one owning reference; transfer it to the stack slot rather
+    // than retaining a second.
+    try ctx.stack.pushMoved(.{ .byte_array = ba });
+}
+
+/// string-stream>string! ( stream -- str ) - Drain an in-memory stream into a
+/// string and close it. The live bytes are copied into the quotation arena
+/// because 1z strings are never freed individually, and the GPA buffer is
+/// released. A later write throws ClosedStream.
+pub fn nativeStringStreamToString(ctx: *Context) anyerror!void {
+    const stream = try popStream(ctx);
+    try ensureStreamOpen(stream);
+    try requireMemStream(ctx, stream);
+
+    const buf: *MemBuffer = @ptrCast(@alignCast(stream.impl.?));
+    const out = ctx.quotationAllocator().dupe(u8, buf.list.items) catch return error.OutOfMemory;
+
+    stream.vtable.close(stream);
+    stream.closed = true;
+    try ctx.stack.push(.{ .string = out });
 }
 
 // =============================================================================
@@ -445,6 +584,7 @@ pub fn nativeStreamReadAll(ctx: *Context) anyerror!void {
 pub fn nativeStreamTell(ctx: *Context) anyerror!void {
     const stream = try popStream(ctx);
     try ensureStreamOpen(stream);
+    if (stream.fd < 0) return error.NotSeekable;
 
     const file = std.fs.File{ .handle = stream.fd };
     const pos = file.getPos() catch |err| {
@@ -459,6 +599,7 @@ pub fn nativeStreamSeek(ctx: *Context) anyerror!void {
     const pos = try popFixnum(ctx);
     const stream = try popStream(ctx);
     try ensureStreamOpen(stream);
+    if (stream.fd < 0) return error.NotSeekable;
 
     if (pos < 0) {
         return error.InvalidArgument;
@@ -475,6 +616,7 @@ pub fn nativeStreamSeekEnd(ctx: *Context) anyerror!void {
     const offset = try popFixnum(ctx);
     const stream = try popStream(ctx);
     try ensureStreamOpen(stream);
+    if (stream.fd < 0) return error.NotSeekable;
 
     const file = std.fs.File{ .handle = stream.fd };
     file.seekFromEnd(offset) catch |err| {
