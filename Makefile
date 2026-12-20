@@ -1,4 +1,4 @@
-.PHONY: all build release run fmt test test-threads-1 test-threads-auto unit-test integration-test lib-test eager-test fmt-test leak-goldens-check lsp-test aot-test aot-run aot-interpreter-strip-check bail-stats update-golden update-fmt-golden update-aot-golden update-lsp-golden benchmark benchmark-fib benchmark-quotation benchmark-ffi-gen-filter benchmark-word-resolution profiles build-example clean help docs docker-build docker-test
+.PHONY: all build release run fmt test test-threads-1 test-threads-auto unit-test integration-test lib-test eager-test fmt-test leak-goldens-check lsp-test aot-test aot-run aot-interpreter-strip-check aot-line-directives-check aot-asm-name-check aot-symbol-verify aot-symbol-verify-linux bail-stats ir-check ir-check-upstream ir-vendor update-golden update-fmt-golden update-aot-golden update-lsp-golden benchmark benchmark-fib benchmark-quotation benchmark-ffi-gen-filter benchmark-word-resolution profiles build-example clean help docs docker-build docker-test
 
 export DEVELOPER_DIR := /Library/Developer/CommandLineTools
 SHELL := /bin/bash
@@ -116,8 +116,203 @@ aot-run: build ## AOT-compile and run a 1z file (FILE= ARGS= AOT_TIMEOUT=10)
 	chmod +x $(_aot_tmp) && \
 	timeout $(AOT_TIMEOUT) $(_aot_tmp)
 
-aot-test: aot-interpreter-strip-check ## Run AOT build integration tests
+aot-test: aot-interpreter-strip-check aot-line-directives-check aot-asm-name-check ## Run AOT build integration tests
 	timeout $(TARGET_TIMEOUT) $(ZIG) build aot-test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT) $(TEST_FILTER_ARG)
+
+aot-line-directives-check: build ## Verify AOT-emitted C carries `#line` directives at word and quotation function entries
+	$(eval _bin := $(shell mktemp /tmp/1z-line-directives-XXXXXX))
+	$(eval _stderr := $(shell mktemp /tmp/1z-line-directives-stderr-XXXXXX))
+	@trap 'rm -f $(_bin) $(_stderr)' EXIT; \
+	./$(ZIG_PREFIX)/bin/1z build --save-temps -o $(_bin) tests/aot/aot_line_directives.1z 2>$(_stderr); \
+	saved=$$(grep -m1 '^Saved: ' $(_stderr) | sed 's/^Saved: //'); \
+	if [ -z "$$saved" ]; then \
+		echo "FAIL: build did not report a saved C file (missing --save-temps output)"; \
+		cat $(_stderr); exit 1; \
+	fi; \
+	trap "rm -f $(_bin) $(_stderr) $$saved" EXIT; \
+	if ! grep -qE '^#line 6 "tests/aot/aot_line_directives.1z"' "$$saved"; then \
+		echo "FAIL: missing #line for user-defined word 'double' (expected line 6)"; \
+		grep '^#line.*aot_line_directives' "$$saved" || true; exit 1; \
+	fi; \
+	if ! grep -qE '^#line 9 "tests/aot/aot_line_directives.1z"' "$$saved"; then \
+		echo "FAIL: missing #line for inline quotation (expected line 9)"; \
+		grep '^#line.*aot_line_directives' "$$saved" || true; exit 1; \
+	fi; \
+	if ! grep -qE '^#line [0-9]+ "src/prelude.1z"' "$$saved"; then \
+		echo "FAIL: missing #line for a prelude word (expected src/prelude.1z path)"; \
+		grep '^#line.*prelude' "$$saved" | head -5 || true; exit 1; \
+	fi; \
+	abs_body=$$(awk '/^int32_t onez_w_abs\(uintptr_t jit_ctx\)$$/,/^\}/' "$$saved"); \
+	if ! echo "$$abs_body" | grep -qE '^#line 16 "tests/aot/aot_line_directives.1z"'; then \
+		echo "FAIL: missing #line 16 inside onez_w_abs (if-true arm body)"; \
+		echo "$$abs_body" | grep '^#line' || true; exit 1; \
+	fi; \
+	if ! echo "$$abs_body" | grep -qE '^#line 17 "tests/aot/aot_line_directives.1z"'; then \
+		echo "FAIL: missing #line 17 inside onez_w_abs (if-false arm body)"; \
+		echo "$$abs_body" | grep '^#line' || true; exit 1; \
+	fi; \
+	entry_body=$$(awk '/^int32_t onez_w___entry__\(uintptr_t jit_ctx\)$$/,/^\}/' "$$saved"); \
+	if ! echo "$$entry_body" | grep -qE '^#line 26 "tests/aot/aot_line_directives.1z"'; then \
+		echo "FAIL: missing #line 26 inside onez_w___entry__ (multi-line loop body)"; \
+		echo "$$entry_body" | grep '^#line' || true; exit 1; \
+	fi; \
+	echo "PASS: AOT-emitted C carries #line directives for user words, quotations, prelude, if arms, and loop bodies"
+
+aot-asm-name-check: build ## Verify AOT-emitted C carries `asm("...")` overrides so linker symbols show verbatim 1z names
+	$(eval _bin := $(shell mktemp /tmp/1z-asm-name-XXXXXX))
+	$(eval _stderr := $(shell mktemp /tmp/1z-asm-name-stderr-XXXXXX))
+	@trap 'rm -f $(_bin) $(_stderr)' EXIT; \
+	./$(ZIG_PREFIX)/bin/1z build --save-temps -o $(_bin) tests/aot/aot_asm_names.1z 2>$(_stderr); \
+	saved=$$(grep -m1 '^Saved: ' $(_stderr) | sed 's/^Saved: //'); \
+	if [ -z "$$saved" ]; then \
+		echo "FAIL: build did not report a saved C file (missing --save-temps output)"; \
+		cat $(_stderr); exit 1; \
+	fi; \
+	trap "rm -f $(_bin) $(_stderr) $$saved" EXIT; \
+	if ! grep -qE 'int32_t onez_w_parse_json_Q\(uintptr_t jit_ctx\) asm\("parse-json\?"\);' "$$saved"; then \
+		echo "FAIL: missing asm-name clause for user-defined word 'parse-json?'"; \
+		grep -E '^int32_t onez_w_.* asm\(' "$$saved" || true; exit 1; \
+	fi; \
+	if ! grep -qE 'int32_t onez_w__Gfoo\(uintptr_t jit_ctx\) asm\(">foo"\);' "$$saved"; then \
+		echo "FAIL: missing asm-name clause for user-defined word '>foo'"; \
+		grep -E '^int32_t onez_w_.* asm\(' "$$saved" || true; exit 1; \
+	fi; \
+	if ! grep -qE 'int32_t onez_w_print_line\(uintptr_t jit_ctx\) asm\("print-line"\);' "$$saved"; then \
+		echo "FAIL: missing asm-name clause for prelude word 'print-line'"; \
+		grep -E '^int32_t onez_w_.* asm\(' "$$saved" || true; exit 1; \
+	fi; \
+	if ! grep -qE 'int32_t onez_q_[0-9]+\(uintptr_t jit_ctx\) asm\("pick-quot/quot@17:1"\);' "$$saved"; then \
+		echo "FAIL: missing asm-name for compiled quotation pick-quot/quot@17:1"; \
+		grep -E '^int32_t onez_q_.* asm\(' "$$saved" || true; exit 1; \
+	fi; \
+	if ! grep -qE 'int32_t onez_q_[0-9]+\(uintptr_t jit_ctx\) asm\("pick-quot/quot@18:1"\);' "$$saved"; then \
+		echo "FAIL: missing asm-name for compiled quotation pick-quot/quot@18:1"; \
+		grep -E '^int32_t onez_q_.* asm\(' "$$saved" || true; exit 1; \
+	fi; \
+	if ! grep -qE 'int32_t onez_q_[0-9]+\(uintptr_t jit_ctx\) asm\("flip/quot@26:18"\);' "$$saved"; then \
+		echo "FAIL: missing asm-name for compiled quotation flip/quot@26:18 (same-line sibling)"; \
+		grep -E '^int32_t onez_q_.* asm\(' "$$saved" || true; exit 1; \
+	fi; \
+	if ! grep -qE 'int32_t onez_q_[0-9]+\(uintptr_t jit_ctx\) asm\("flip/quot@26:38"\);' "$$saved"; then \
+		echo "FAIL: missing asm-name for compiled quotation flip/quot@26:38 (same-line sibling)"; \
+		grep -E '^int32_t onez_q_.* asm\(' "$$saved" || true; exit 1; \
+	fi; \
+	if ! grep -qE 'int32_t onez_w_id_G_G\(uintptr_t jit_ctx\) asm\("person/id>>"\);' "$$saved"; then \
+		echo "FAIL: missing asm-name clause for struct field accessor 'person/id>>'"; \
+		grep -E '^int32_t onez_w_.* asm\(' "$$saved" || true; exit 1; \
+	fi; \
+	if ! grep -qE 'int32_t onez_w_status_Q\(uintptr_t jit_ctx\) asm\("status/status\?"\);' "$$saved"; then \
+		echo "FAIL: missing asm-name clause for enum aggregate predicate 'status/status?'"; \
+		grep -E '^int32_t onez_w_.* asm\(' "$$saved" || true; exit 1; \
+	fi; \
+	if ! nm $(_bin) | grep -qE ' T parse-json\?$$'; then \
+		echo "FAIL: nm did not report 'parse-json?' as a linker symbol"; \
+		nm $(_bin) | grep -E ' T (parse-json|>foo|print-line)' || true; exit 1; \
+	fi; \
+	if ! nm $(_bin) | grep -qE ' T >foo$$'; then \
+		echo "FAIL: nm did not report '>foo' as a linker symbol"; \
+		nm $(_bin) | grep -E ' T (parse-json|>foo|print-line)' || true; exit 1; \
+	fi; \
+	if ! nm $(_bin) | grep -qE ' T print-line$$'; then \
+		echo "FAIL: nm did not report 'print-line' as a linker symbol (prelude)"; \
+		nm $(_bin) | grep -E ' T (parse-json|>foo|print-line)' || true; exit 1; \
+	fi; \
+	if ! nm $(_bin) | grep -qE ' T pick-quot/quot@17:1$$'; then \
+		echo "FAIL: nm did not report 'pick-quot/quot@17:1' as a linker symbol"; \
+		nm $(_bin) | grep -E ' T (pick-quot|flip)/quot@' || true; exit 1; \
+	fi; \
+	if ! nm $(_bin) | grep -qE ' T flip/quot@26:38$$'; then \
+		echo "FAIL: nm did not report 'flip/quot@26:38' as a linker symbol"; \
+		nm $(_bin) | grep -E ' T (pick-quot|flip)/quot@' || true; exit 1; \
+	fi; \
+	if ! nm $(_bin) | grep -qE ' T person/id>>$$'; then \
+		echo "FAIL: nm did not report 'person/id>>' as a linker symbol (struct field accessor)"; \
+		nm $(_bin) | grep -E ' T (person|status)/' || true; exit 1; \
+	fi; \
+	if ! nm $(_bin) | grep -qE ' T status/status\?$$'; then \
+		echo "FAIL: nm did not report 'status/status?' as a linker symbol (enum aggregate predicate)"; \
+		nm $(_bin) | grep -E ' T (person|status)/' || true; exit 1; \
+	fi; \
+	echo "PASS: AOT-emitted C carries asm-name overrides for user words, prelude words, compiled quotations, and generated words; nm shows verbatim symbols"
+
+aot-symbol-verify: build ## Verify nm + samply + perf consume verbatim 1z names from AOT binaries
+	$(eval _bin := $(shell mktemp /tmp/1z-symbol-verify-XXXXXX))
+	$(eval _samply_profile := $(shell mktemp /tmp/1z-symbol-verify-samply-XXXXXX).json.gz)
+	$(eval _samply_log := $(shell mktemp /tmp/1z-symbol-verify-samply-log-XXXXXX))
+	$(eval _perf_data := $(shell mktemp /tmp/1z-symbol-verify-perf-XXXXXX))
+	$(eval _perf_report := $(shell mktemp /tmp/1z-symbol-verify-perf-report-XXXXXX))
+	@trap 'rm -f $(_bin) $(_samply_profile) $(_samply_profile).syms.json $(_samply_log) $(_perf_data) $(_perf_report)' EXIT; \
+	./$(ZIG_PREFIX)/bin/1z build -o $(_bin) tests/aot/aot_symbol_verify_workload.1z > /dev/null 2>&1; \
+	echo "--- nm ---"; \
+	for name in 'parse-json?' '>foo' 'pick-quot'; do \
+		if nm $(_bin) | awk -v n="$$name" '$$2=="T" && $$3==n {found=1} END {exit !found}'; then \
+			echo "PASS nm: $$name present"; \
+		else \
+			echo "FAIL nm: $$name missing from symbol table"; exit 1; \
+		fi; \
+	done; \
+	if nm $(_bin) | awk '$$2=="T" && $$3 ~ /\/quot@[0-9]+:[0-9]+$$/ {found=1} END {exit !found}'; then \
+		echo "PASS nm: compiled-quotation /quot@<line>:<col> symbols preserved (Mach-O)"; \
+	elif nm $(_bin) | awk '$$2=="T" && $$3 ~ /\/quot$$/ {found=1} END {exit !found}'; then \
+		echo "NOTE nm: compiled-quotation symbols collapsed to bare /quot (ELF strips @<line>:<col> as version syntax)"; \
+	else \
+		echo "FAIL nm: no compiled-quotation symbols visible at all"; exit 1; \
+	fi; \
+	echo "--- samply ---"; \
+	if command -v samply > /dev/null 2>&1; then \
+		if samply record --unstable-presymbolicate --save-only --no-open -o $(_samply_profile) -- $(_bin) > $(_samply_log) 2>&1; then \
+			syms="$(_samply_profile).syms.json"; \
+			if [ ! -f "$$syms" ]; then \
+				echo "FAIL samply: --unstable-presymbolicate did not emit $$syms"; \
+				ls -lh $(_samply_profile)* || true; exit 1; \
+			fi; \
+			for name in 'parse-json?' '>foo' 'pick-quot'; do \
+				if grep -qF "\"$$name\"" "$$syms"; then \
+					echo "PASS samply: $$name present in syms sidecar"; \
+				else \
+					echo "FAIL samply: $$name missing from syms sidecar"; \
+					grep -oE '"[A-Za-z>?_/<@:.0-9-]{4,40}"' "$$syms" | sort -u | head -20; \
+					exit 1; \
+				fi; \
+			done; \
+		else \
+			rc=$$?; \
+			echo "SKIP samply: record exited $$rc (likely missing entitlement on macOS or perf_event_paranoid on Linux)"; \
+			tail -20 $(_samply_log) | sed 's/^/  /'; \
+		fi; \
+	else \
+		echo "SKIP samply: not installed"; \
+	fi; \
+	echo "--- perf ---"; \
+	if command -v perf > /dev/null 2>&1; then \
+		if perf record -F 99 -g -o $(_perf_data) -- $(_bin) > /dev/null 2>&1; then \
+			perf report --stdio --no-children -i $(_perf_data) > $(_perf_report) 2>&1; \
+			for name in 'parse-json?' '>foo'; do \
+				if grep -qF "$$name" $(_perf_report); then \
+					echo "PASS perf: $$name present in report"; \
+				else \
+					echo "FAIL perf: $$name missing from report"; \
+					head -50 $(_perf_report) | sed 's/^/  /'; exit 1; \
+				fi; \
+			done; \
+		else \
+			echo "SKIP perf: record failed (likely perf_event_paranoid restricts perf_event_open under Docker)"; \
+		fi; \
+	else \
+		echo "SKIP perf: not installed (Linux-only)"; \
+	fi; \
+	echo "PASS: aot-symbol-verify"
+
+aot-symbol-verify-linux: ## Run aot-symbol-verify inside the project's Debian Docker image
+	docker build --build-arg BASE_IMAGE=gcr.io/$(GCP_PROJECT_ID)/zag:v0.15.2.1 --tag 1z-build:local .
+	docker run --rm \
+	    --security-opt seccomp=unconfined \
+	    --cap-add SYS_ADMIN \
+	    --volume $(CURDIR):/workspace \
+	    --workdir /workspace \
+	    --user 0:0 \
+	    1z-build:local \
+	    bash -c 'echo 1 > /proc/sys/kernel/perf_event_paranoid 2>/dev/null || true; make build && make aot-symbol-verify'
 
 aot-interpreter-strip-check: build ## Verify linker GC strips the prelude loader from interpreter-free AOT binaries
 	$(eval _free_bin := $(shell mktemp /tmp/1z-strip-check-free-XXXXXX))
@@ -166,6 +361,15 @@ bail-stats: ## Build with bail instrumentation and AOT-run a file (FILE=)
 	timeout $(AOT_TIMEOUT) ./$(ZIG_PREFIX)/bin/1z build $(FILE) -o $(_aot_tmp) && \
 	chmod +x $(_aot_tmp) && \
 	timeout $(AOT_TIMEOUT) $(_aot_tmp)
+
+ir-check: ## Verify ext/ir/ matches pinned upstream plus patches/
+	./ext/ir/check-local-patches.sh
+
+ir-check-upstream: ## Also report whether ext/ir/ patches still apply at upstream HEAD
+	CHECK_UPSTREAM_HEAD=1 ./ext/ir/check-local-patches.sh
+
+ir-vendor: ## Re-vendor ext/ir/ (set IR_COMMIT=<sha> to bump the pin)
+	IR_COMMIT=$(IR_COMMIT) ./ext/ir/vendor.sh
 
 lsp-test: ## Run LSP server tests
 	timeout $(TARGET_TIMEOUT) $(ZIG) build lsp-test --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) -Dtest-case-timeout=$(TEST_CASE_TIMEOUT) $(TEST_FILTER_ARG)

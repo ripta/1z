@@ -500,6 +500,21 @@ pub const AotWordDesc = struct {
     /// Captured during freeze so the AOT compiler can emit inline type
     /// checks preseeded from interpreter profiling.
     pic_snapshot: ?*pic_mod.PicTable = null,
+    /// Source file containing this word's definition, or null when
+    /// unknown. Used by AOT C emission to attach a `#line` directive
+    /// at the word's emitted C function entry.
+    source_file: ?[]const u8 = null,
+    /// 1-based line of this word's definition in `source_file`. Zero
+    /// when unknown.
+    source_line: usize = 0,
+    /// True when the word was synthesized by the runtime (struct accessors, generated conversion
+    /// words, etc.) and therefore carries provenance. AOT codegen routes these through the qualified
+    /// asm-name form rather than the verbatim-name path used for hand-written words.
+    is_generated: bool = false,
+    /// Provenance parent for generated words, or null when the word has no meaningful parent.
+    /// AOT codegen uses this to format the qualified asm-name override as `<parent>/<name>`;
+    /// a null or empty parent falls back to a bare-name asm-name.
+    parent: ?[]const u8 = null,
 };
 
 const supported_binary_ops = [_][]const u8{ "+", "-", "*", "/", "div", "rem", "%" };
@@ -1607,6 +1622,35 @@ fn countTotalInstructions(instructions: []const Instruction) usize {
 /// branch merge and loop back-edge checks.
 const RowId = u32;
 
+/// A single `(block-start ir_ref, source line)` pair. Aggregated on
+/// `CompileState.source_line_entries` and handed to the patched
+/// `ir_emit_c.c` via the `IrCSourceLines` side table so the C
+/// emitter can write `#line N "file"` directives at control-flow
+/// boundaries inside a word body. Layout must match the C-side
+/// `ir_c_line_entry` struct in `ext/ir/ir_emit_c.c` exactly.
+pub const LineEntry = extern struct {
+    ref: u32,
+    line: u32,
+};
+
+/// Magic tag that marks a `ctx.data` pointer as the source-line side
+/// table the patched `ir_emit_c.c` knows how to consume. Other callers
+/// leave `ctx.data` null; the patched code falls back to its
+/// no-source-info behavior when the tag does not match.
+pub const ir_c_source_lines_magic: u32 = 0x315A4C53; // "1ZLS"
+
+/// Side table installed on `ir_ctx.data` before calling `ir_emit_c`.
+/// Layout must match the C-side `ir_c_source_lines` struct in
+/// `ext/ir/ir_emit_c.c` exactly. The patched emitter binary-searches
+/// `entries` (sorted by `ref` ascending) and emits a `#line` directive
+/// before each control-flow boundary block whose start ref matches.
+pub const IrCSourceLines = extern struct {
+    magic: u32,
+    file: [*:0]const u8,
+    entries: [*]const LineEntry,
+    entries_count: u32,
+};
+
 /// Symbolic stack entry: tracks the IR representation of each value on the abstract compilation stack.
 const StackEntry = union(enum) {
     /// Unboxed fixnum payload, usable directly in arithmetic and comparisons.
@@ -1900,12 +1944,57 @@ const CompileState = struct {
     inline_trace_frame_count: usize = 0,
     /// Monotonic counter for allocating unique RowId values.
     next_row_id: RowId = 0,
+    /// Source file containing the word or quotation being compiled.
+    /// Threaded onto the source-lines side table so the patched
+    /// `ir_emit_c.c` knows which file the `#line` directives point
+    /// at. Null when unknown; codegen then skips installing the side
+    /// table and the patched emitter falls back to its no-source-info
+    /// behavior.
+    source_file: ?[]const u8 = null,
+    /// Accumulator for `(block-start ir_ref, source line)` pairs at
+    /// user-visible control-flow boundaries (if/case arms, loop body
+    /// entries, post-if merges). Installed via `ctx.data` before
+    /// `ir_mod.emitC` so the patched `ir_emit_c.c` emits `#line`
+    /// directives between blocks. Populated by `recordBlockStart`;
+    /// flushed by `flushPendingLine` at the next instruction.
+    source_line_entries: std.ArrayListUnmanaged(LineEntry) = .{},
+    /// Most recent block-start ir_ref whose source-line attribution is
+    /// still unknown. `flushPendingLine` consumes this on the next
+    /// `compileInstructions` iteration with a non-zero `instr.line`,
+    /// pairing the ref with the line of the first source instruction
+    /// that emits code into the new block. `c.IR_UNUSED` when nothing
+    /// is pending.
+    pending_line_ref: c.ir_ref = c.IR_UNUSED,
 
     /// Allocate a fresh RowId, unique within this compilation.
     fn nextRowId(state: *CompileState) RowId {
         const id = state.next_row_id;
         state.next_row_id += 1;
         return id;
+    }
+
+    /// Record that the most recently emitted IR instruction starts a
+    /// new basic block at a user-visible control-flow boundary. The
+    /// source-line attribution for this ref is deferred until the next
+    /// `compileInstructions` iteration carrying a non-zero source
+    /// line, so the recorded line is the first source line of code
+    /// that actually emits into the new block.
+    fn recordBlockStart(state: *CompileState, ref: c.ir_ref) void {
+        if (ref == c.IR_UNUSED or ref == 0) return;
+        state.pending_line_ref = ref;
+    }
+
+    /// Pair the pending block-start ref (if any) with `line` and
+    /// append to the source-line entry list. Called at the top of
+    /// each `compileInstructions` iteration when `instr.line != 0`.
+    fn flushPendingLine(state: *CompileState, line: u32) Allocator.Error!void {
+        if (state.pending_line_ref == c.IR_UNUSED) return;
+        if (line == 0) return;
+        try state.source_line_entries.append(state.allocator, .{
+            .ref = @intCast(state.pending_line_ref),
+            .line = line,
+        });
+        state.pending_line_ref = c.IR_UNUSED;
     }
 
     /// Record an AOT-mode CALL through interpreted_call_fn or
@@ -3385,6 +3474,7 @@ fn compilePredBodyLoop(
 
     const entry_end = c._ir_END(ctx);
     const loop_ref = c._ir_LOOP_BEGIN(ctx, entry_end);
+    state.recordBlockStart(loop_ref);
     // AOT loop back-edges can arrive after callbacks moved ctx.stack.items.
     // Refresh at the header so predicate/body slot accesses use the live base.
     if (state.aot_mode and state.refresh_stack_fn != c.IR_UNUSED) {
@@ -3933,6 +4023,10 @@ fn compileInstructions(
             return IrCodegenError.NotCompilable;
         }
 
+        if (instr.line != 0) {
+            try state.flushPendingLine(@intCast(instr.line));
+        }
+
         switch (instr.op) {
             .push_literal => |val| {
                 if (val == .fixnum) {
@@ -4355,6 +4449,7 @@ fn compileInstructions(
                     // Emit true branch
                     const if_ref = c._ir_IF(ctx, cond_ref);
                     c._ir_IF_TRUE(ctx, if_ref);
+                    state.recordBlockStart(ctx.unnamed_0.control);
                     state.exit_kind = .falls_through;
                     const saved_inline_trace_frame_count = state.inline_trace_frame_count;
                     if (traceFramesEnabled(state) and state.inline_trace_frame_count < max_inline_trace_frames) {
@@ -4392,6 +4487,7 @@ fn compileInstructions(
 
                     // Emit false branch
                     c._ir_IF_FALSE(ctx, if_ref);
+                    state.recordBlockStart(ctx.unnamed_0.control);
                     var false_sp = saved_sp;
                     state.exit_kind = .falls_through;
                     if (traceFramesEnabled(state)) state.inline_trace_frame_count = saved_inline_trace_frame_count;
@@ -4445,6 +4541,7 @@ fn compileInstructions(
                         flushToPhysicalStack(state, saved_stack, false_sp);
                         const end_false = c._ir_END(ctx);
                         c._ir_MERGE_2(ctx, end_true, end_false);
+                        state.recordBlockStart(ctx.unnamed_0.control);
                         if (!symbolicShapeMatches(stack, sp.*, saved_stack, false_sp)) return IrCodegenError.StackShapeMismatch;
                         if (state.refresh_stack_fn != c.IR_UNUSED) {
                             refreshCachedStackPointer(state);
@@ -4585,6 +4682,7 @@ fn compileInstructions(
                     const entry_end = c._ir_END(ctx);
 
                     const loop_ref = c._ir_LOOP_BEGIN(ctx, entry_end);
+                    state.recordBlockStart(loop_ref);
                     const counter_phi = c._ir_PHI_2(ctx, c.IR_I64, initial_n, c.IR_UNUSED);
 
                     switch (quot_entry) {
@@ -4651,6 +4749,7 @@ fn compileInstructions(
 
                     const entry_end = c._ir_END(ctx);
                     const loop_ref = c._ir_LOOP_BEGIN(ctx, entry_end);
+                    state.recordBlockStart(loop_ref);
                     // AOT loop back-edges can arrive after callbacks moved ctx.stack.items.
                     // Refresh at the header so predicate slot accesses use the live base.
                     if (state.aot_mode and state.refresh_stack_fn != c.IR_UNUSED) {
@@ -6102,8 +6201,11 @@ pub fn emitWordC(
         try emitEpilogue(&state, stack, sp, input_count, output_count);
     }
 
-    // emit as C source with stdint.h preamble
-    const body = try ir_mod.emitC(&ctx, c_name.ptr, allocator);
+    // emit as C source with stdint.h preamble. The JIT path does
+    // not need #line directives, so no source-lines table is
+    // installed; the patched ir_emit_c.c falls back to its
+    // no-source-info behavior.
+    const body = try ir_mod.emitC(&ctx, c_name.ptr, allocator, null);
     errdefer allocator.free(body);
 
     const preamble =
@@ -6150,8 +6252,9 @@ pub fn emitWordCAot(
     aot_fallback_report_out: ?*AotFallbackReportBuilder,
     slot_maps: ?*const AotImageSlotMaps,
     emit_slot_table_literals: bool,
+    source_file: ?[]const u8,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
-    return emitWordCAotWithCName(instructions, input_count, output_count, name, null, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, reason_out, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out, slot_maps, emit_slot_table_literals);
+    return emitWordCAotWithCName(instructions, input_count, output_count, name, null, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, reason_out, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out, slot_maps, emit_slot_table_literals, source_file);
 }
 
 /// Like emitWordCAot but with a pre-mangled C function name override.
@@ -6180,15 +6283,16 @@ fn emitWordCAotWithCName(
     aot_fallback_report_out: ?*AotFallbackReportBuilder,
     slot_maps: ?*const AotImageSlotMaps,
     emit_slot_table_literals: bool,
+    source_file: ?[]const u8,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
     var reason: ?NotCompilableReason = null;
-    const discovered = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, null, &reason, quotation_id_map, pic_table, interp_ctx, null, null, null, slot_maps, emit_slot_table_literals) catch |err| {
+    const discovered = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, null, &reason, quotation_id_map, pic_table, interp_ctx, null, null, null, slot_maps, emit_slot_table_literals, source_file) catch |err| {
         if (reason_out) |ro| ro.* = reason;
         return err;
     };
     if (discovered.body) |b| allocator.free(b);
     reason = null;
-    const result = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, discovered.peak_stack_depth, &reason, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out, slot_maps, emit_slot_table_literals) catch |err| {
+    const result = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, discovered.peak_stack_depth, &reason, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out, slot_maps, emit_slot_table_literals, source_file) catch |err| {
         if (reason_out) |ro| ro.* = reason;
         return err;
     };
@@ -6224,6 +6328,7 @@ fn emitWordCAotPass(
     aot_fallback_report_out: ?*AotFallbackReportBuilder,
     slot_maps: ?*const AotImageSlotMaps,
     emit_slot_table_literals: bool,
+    source_file: ?[]const u8,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)!EmitWordCAotPassResult {
     ValueLayout.ensureInit();
 
@@ -6486,11 +6591,13 @@ fn emitWordCAotPass(
         .aot_emit_slot_table_literals = emit_slot_table_literals,
         .peak_sp = @intCast(input_count),
         .stack_effect = stack_effect,
+        .source_file = source_file,
         .quotation_slots = buildQuotationSlotMap(stack_effect) orelse {
             if (nc_reason_out) |ro| ro.* = .quotation_slot_overflow;
             return IrCodegenError.NotCompilable;
         },
     };
+    defer state.source_line_entries.deinit(allocator);
 
     // Self-tail-call detection for AOT
     if (self_name) |sn| {
@@ -6546,8 +6653,129 @@ fn emitWordCAotPass(
         return .{ .body = null, .peak_stack_depth = state.peak_sp };
     }
 
-    const body = try ir_mod.emitC(&ctx, c_name.ptr, allocator);
+    // Build the source-lines side table for the patched `ir_emit_c.c` so
+    // it can emit `#line` directives at control-flow boundaries. The
+    // entries list is sorted by ref ascending; the C side does a binary
+    // search. Skipped when no entries were recorded or the source file
+    // is unknown -- the magic-tag check in the patched emitter then
+    // leaves the no-source-info behavior unchanged.
+    var source_file_zbuf: ?[:0]u8 = null;
+    defer if (source_file_zbuf) |zb| allocator.free(zb);
+    var source_lines_value: IrCSourceLines = undefined;
+    var source_lines_ptr: ?*const anyopaque = null;
+    if (source_file) |sf| {
+        if (state.source_line_entries.items.len > 0) {
+            std.mem.sort(LineEntry, state.source_line_entries.items, {}, struct {
+                fn lessThan(_: void, a: LineEntry, b: LineEntry) bool {
+                    return a.ref < b.ref;
+                }
+            }.lessThan);
+            const zbuf = try allocator.dupeZ(u8, sf);
+            source_file_zbuf = zbuf;
+            source_lines_value = .{
+                .magic = ir_c_source_lines_magic,
+                .file = zbuf.ptr,
+                .entries = state.source_line_entries.items.ptr,
+                .entries_count = @intCast(state.source_line_entries.items.len),
+            };
+            source_lines_ptr = @ptrCast(&source_lines_value);
+        }
+    }
+
+    const body = try ir_mod.emitC(&ctx, c_name.ptr, allocator, source_lines_ptr);
     return .{ .body = body, .peak_stack_depth = state.peak_sp };
+}
+
+/// Append an `asm("name")` declaration attribute to `out` so the C compiler renames the linker symbol
+/// to the verbatim 1z word name. `asm("...")` affects `DW_AT_linkage_name` and the ELFl / Mach-O linker
+/// symbol. Tools that read those (e.g., `perf`, `samply`, `nm`) display the 1z name instead of the
+/// mangled C identifier.
+///
+/// The 1z name is preserved byte-for-byte. The only safeguard is a hard-reject for bytes that would
+/// break the C string literal, the assembler, or the linker: NUL, embedded `"`, `\`, and ASCII control
+/// characters including DEL. On any hostile byte, this writes nothing, so the forward declaration falls
+/// back to its mangled C identifier.
+fn appendAsmNameClause(out: *std.ArrayListUnmanaged(u8), allocator: Allocator, name: []const u8) Allocator.Error!void {
+    for (name) |b| {
+        if (b == 0 or b < 0x20 or b == 0x7F) return;
+        if (b == '"' or b == '\\') return;
+    }
+    try out.appendSlice(allocator, " asm(\"");
+    try out.appendSlice(allocator, name);
+    try out.appendSlice(allocator, "\")");
+}
+
+/// Append an asm-name clause for a generated word, formatted as `<parent>/<name>`, when `parent` is
+/// non-empty and as the bare `name` otherwise.
+///
+/// Profile samples landing in struct accessors, enum predicates, and other type-attached generated
+/// words are attributed to a symbol that names both the originating type and the synthesized word,
+/// so accessors named the same across structs (e.g., `name>>` on `Person` vs `Account`) no longer
+/// collide in profiler output.
+///
+/// The byte-level toolchain-hostile-character check is delegated to `appendAsmNameClause`, so a
+/// hostile byte anywhere in either component drops the asm-name and leaves the forward declaration
+/// on its mangled C identifier.
+fn appendGeneratedWordAsmNameClause(out: *std.ArrayListUnmanaged(u8), allocator: Allocator, name: []const u8, parent: ?[]const u8) Allocator.Error!void {
+    if (parent) |p| {
+        if (p.len > 0) {
+            const formatted = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ p, name });
+            defer allocator.free(formatted);
+            try appendAsmNameClause(out, allocator, formatted);
+            return;
+        }
+    }
+    try appendAsmNameClause(out, allocator, name);
+}
+
+/// Append an asm-name clause for a compiled quotation, formatted as
+/// `<defining-word>/quot@<line>:<col>`. Profile samples landing in the
+/// quotation are attributed to a symbol that names both the enclosing
+/// 1z word and the position of the opening `[`, so siblings within
+/// the same defining word disambiguate by source position.
+///
+/// Writes nothing when the defining word is null/empty or the
+/// opening-bracket position is missing -- both indicate that freeze
+/// failed to attach provenance to this quotation body, and emitting a
+/// malformed asm-name would be worse than leaving the symbol mangled.
+/// The byte-level toolchain-hostile-character check is delegated to
+/// `appendAsmNameClause`.
+fn appendQuotationAsmNameClause(out: *std.ArrayListUnmanaged(u8), allocator: Allocator, q: AotQuotationDesc) Allocator.Error!void {
+    const defining = q.defining_word orelse return;
+    if (defining.len == 0) return;
+    if (q.source_line == 0 or q.source_column == 0) return;
+    const formatted = try std.fmt.allocPrint(allocator, "{s}/quot@{d}:{d}", .{ defining, q.source_line, q.source_column });
+    defer allocator.free(formatted);
+    try appendAsmNameClause(out, allocator, formatted);
+}
+
+/// Append a `#line N "path"` directive to `out`. Toolchain-hostile bytes
+/// (`"`, `\`, NUL, ASCII controls) in the path are escaped or stripped
+/// so the directive parses cleanly under cc; legal filesystem paths
+/// pass through unchanged. Callers should skip emission entirely when
+/// `line == 0` or `file` is empty, since both signal absent metadata.
+fn appendLineDirective(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: Allocator,
+    file: []const u8,
+    line: usize,
+) Allocator.Error!void {
+    try out.appendSlice(allocator, "#line ");
+    var num_buf: [20]u8 = undefined;
+    const num_str = std.fmt.bufPrint(&num_buf, "{d}", .{line}) catch unreachable;
+    try out.appendSlice(allocator, num_str);
+    try out.appendSlice(allocator, " \"");
+    for (file) |b| {
+        if (b == 0 or b < 0x20) continue;
+        switch (b) {
+            '"', '\\' => {
+                try out.append(allocator, '\\');
+                try out.append(allocator, b);
+            },
+            else => try out.append(allocator, b),
+        }
+    }
+    try out.appendSlice(allocator, "\"\n");
 }
 
 /// Work around ir_emit_c vreg 0 bug: if the emitted C body uses `d_0` but
@@ -6882,6 +7110,7 @@ pub fn emitProgramC(
             null,
             slot_maps_ptr,
             emit_slot_table_literals,
+            w.source_file,
         ) catch |err| {
             if (reason) |r| {
                 try failure_reasons.put(allocator, w.name, r);
@@ -6922,6 +7151,7 @@ pub fn emitProgramC(
             null,
             slot_maps_ptr,
             emit_slot_table_literals,
+            q.source_file,
         ) catch continue;
         allocator.free(trial);
         try compilable_quotation_ids.put(allocator, q.quotation_id, {});
@@ -6986,6 +7216,7 @@ pub fn emitProgramC(
             &aot_fallback_builder,
             slot_maps_ptr,
             emit_slot_table_literals,
+            w.source_file,
         ) catch |err| switch (err) {
             error.NotCompilable => continue,
             else => return err,
@@ -7028,6 +7259,7 @@ pub fn emitProgramC(
             &aot_fallback_builder,
             slot_maps_ptr,
             emit_slot_table_literals,
+            q.source_file,
         ) catch |err| switch (err) {
             error.NotCompilable => continue,
             else => return err,
@@ -7302,7 +7534,15 @@ pub fn emitProgramC(
         defer allocator.free(mangled);
         try out.appendSlice(allocator, "int32_t ");
         try out.appendSlice(allocator, mangled);
-        try out.appendSlice(allocator, "(uintptr_t jit_ctx);\n");
+        try out.appendSlice(allocator, "(uintptr_t jit_ctx)");
+        if (!w.is_native) {
+            if (w.is_generated) {
+                try appendGeneratedWordAsmNameClause(&out, allocator, w.name, w.parent);
+            } else {
+                try appendAsmNameClause(&out, allocator, w.name);
+            }
+        }
+        try out.appendSlice(allocator, ";\n");
     }
     // Forward declarations for compiled quotation bodies
     for (compiled_quotation_bodies.items) |item| {
@@ -7310,7 +7550,9 @@ pub fn emitProgramC(
             if (q.quotation_id == item.id) {
                 try out.appendSlice(allocator, "int32_t ");
                 try out.appendSlice(allocator, q.c_name);
-                try out.appendSlice(allocator, "(uintptr_t jit_ctx);\n");
+                try out.appendSlice(allocator, "(uintptr_t jit_ctx)");
+                try appendQuotationAsmNameClause(&out, allocator, q);
+                try out.appendSlice(allocator, ";\n");
                 break;
             }
         }
@@ -7319,11 +7561,27 @@ pub fn emitProgramC(
 
     // 4b. Emit compiled function bodies
     for (compiled_bodies.items) |item| {
+        for (words) |w| {
+            if (w.word_id != item.word_id) continue;
+            if (w.source_line == 0) break;
+            const sf = w.source_file orelse break;
+            if (sf.len == 0) break;
+            try appendLineDirective(&out, allocator, sf, w.source_line);
+            break;
+        }
         try out.appendSlice(allocator, item.body);
         try out.appendSlice(allocator, "\n");
     }
-    // 4c. Emit compiled quotation function bod ies
+    // 4c. Emit compiled quotation function bodies
     for (compiled_quotation_bodies.items) |item| {
+        for (quotations) |q| {
+            if (q.quotation_id != item.id) continue;
+            if (q.source_line == 0) break;
+            const sf = q.source_file orelse break;
+            if (sf.len == 0) break;
+            try appendLineDirective(&out, allocator, sf, q.source_line);
+            break;
+        }
         try out.appendSlice(allocator, item.body);
         try out.appendSlice(allocator, "\n");
     }
@@ -9673,6 +9931,316 @@ fn callCompiledValues(func: CompiledFn, values: []Value, sp: *usize) i32 {
     return status;
 }
 
+test "appendLineDirective: basic format" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    try appendLineDirective(&out, allocator, "tests/aot/example.1z", 42);
+    try testing.expectEqualStrings("#line 42 \"tests/aot/example.1z\"\n", out.items);
+}
+
+test "appendLineDirective: 1z identifier characters pass through verbatim" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    try appendLineDirective(&out, allocator, "src/x-y?z!.1z", 1);
+    try testing.expectEqualStrings("#line 1 \"src/x-y?z!.1z\"\n", out.items);
+}
+
+test "appendLineDirective: escapes quotes and backslashes, strips controls" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    try appendLineDirective(&out, allocator, "weird\"path\\with\nnewline\x00nul.1z", 7);
+    try testing.expectEqualStrings("#line 7 \"weird\\\"path\\\\withnewlinenul.1z\"\n", out.items);
+}
+
+test "appendAsmNameClause: ASCII identifier emits verbatim" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    try appendAsmNameClause(&out, allocator, "double");
+    try testing.expectEqualStrings(" asm(\"double\")", out.items);
+}
+
+test "appendAsmNameClause: 1z special characters pass through verbatim" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    try appendAsmNameClause(&out, allocator, "parse-json?");
+    try testing.expectEqualStrings(" asm(\"parse-json?\")", out.items);
+
+    out.clearRetainingCapacity();
+    try appendAsmNameClause(&out, allocator, ">foo");
+    try testing.expectEqualStrings(" asm(\">foo\")", out.items);
+
+    out.clearRetainingCapacity();
+    try appendAsmNameClause(&out, allocator, "@get!");
+    try testing.expectEqualStrings(" asm(\"@get!\")", out.items);
+}
+
+test "appendAsmNameClause: UTF-8 multi-byte names pass through" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    try appendAsmNameClause(&out, allocator, "café");
+    try testing.expectEqualStrings(" asm(\"café\")", out.items);
+}
+
+test "appendAsmNameClause: NUL byte triggers fallback" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    try appendAsmNameClause(&out, allocator, "bad\x00name");
+    try testing.expectEqualStrings("", out.items);
+}
+
+test "appendAsmNameClause: embedded quote triggers fallback" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    try appendAsmNameClause(&out, allocator, "say\"hi");
+    try testing.expectEqualStrings("", out.items);
+}
+
+test "appendAsmNameClause: backslash triggers fallback" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    try appendAsmNameClause(&out, allocator, "back\\slash");
+    try testing.expectEqualStrings("", out.items);
+}
+
+test "appendAsmNameClause: ASCII control character triggers fallback" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    try appendAsmNameClause(&out, allocator, "tab\there");
+    try testing.expectEqualStrings("", out.items);
+
+    out.clearRetainingCapacity();
+    try appendAsmNameClause(&out, allocator, "del\x7fhere");
+    try testing.expectEqualStrings("", out.items);
+}
+
+test "appendQuotationAsmNameClause: formats <defining-word>/quot@<line>:<col>" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    const q = AotQuotationDesc{
+        .quotation_id = 0,
+        .instructions = &.{},
+        .c_name = "onez_q_0",
+        .defining_word = "parse-json",
+        .source_line = 17,
+        .source_column = 8,
+    };
+    try appendQuotationAsmNameClause(&out, allocator, q);
+    try testing.expectEqualStrings(" asm(\"parse-json/quot@17:8\")", out.items);
+}
+
+test "appendQuotationAsmNameClause: sibling quotations get distinct line:col" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    const a = AotQuotationDesc{
+        .quotation_id = 0,
+        .instructions = &.{},
+        .c_name = "onez_q_0",
+        .defining_word = "abs",
+        .source_line = 16,
+        .source_column = 3,
+    };
+    const b = AotQuotationDesc{
+        .quotation_id = 1,
+        .instructions = &.{},
+        .c_name = "onez_q_1",
+        .defining_word = "abs",
+        .source_line = 17,
+        .source_column = 3,
+    };
+    try appendQuotationAsmNameClause(&out, allocator, a);
+    try appendQuotationAsmNameClause(&out, allocator, b);
+    try testing.expectEqualStrings(" asm(\"abs/quot@16:3\") asm(\"abs/quot@17:3\")", out.items);
+}
+
+test "appendQuotationAsmNameClause: defining_word null suppresses asm-name" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    const q = AotQuotationDesc{
+        .quotation_id = 0,
+        .instructions = &.{},
+        .c_name = "onez_q_0",
+        .defining_word = null,
+        .source_line = 17,
+        .source_column = 8,
+    };
+    try appendQuotationAsmNameClause(&out, allocator, q);
+    try testing.expectEqualStrings("", out.items);
+}
+
+test "appendQuotationAsmNameClause: zero line/column suppresses asm-name" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    const no_line = AotQuotationDesc{
+        .quotation_id = 0,
+        .instructions = &.{},
+        .c_name = "onez_q_0",
+        .defining_word = "foo",
+        .source_line = 0,
+        .source_column = 8,
+    };
+    const no_col = AotQuotationDesc{
+        .quotation_id = 0,
+        .instructions = &.{},
+        .c_name = "onez_q_0",
+        .defining_word = "foo",
+        .source_line = 17,
+        .source_column = 0,
+    };
+    try appendQuotationAsmNameClause(&out, allocator, no_line);
+    try appendQuotationAsmNameClause(&out, allocator, no_col);
+    try testing.expectEqualStrings("", out.items);
+}
+
+test "appendQuotationAsmNameClause: toolchain-hostile defining word triggers fallback" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    const q = AotQuotationDesc{
+        .quotation_id = 0,
+        .instructions = &.{},
+        .c_name = "onez_q_0",
+        .defining_word = "bad\"name",
+        .source_line = 17,
+        .source_column = 8,
+    };
+    try appendQuotationAsmNameClause(&out, allocator, q);
+    try testing.expectEqualStrings("", out.items);
+}
+
+test "appendGeneratedWordAsmNameClause: formats <parent>/<name>" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    try appendGeneratedWordAsmNameClause(&out, allocator, "name>>", "Person");
+    try testing.expectEqualStrings(" asm(\"Person/name>>\")", out.items);
+}
+
+test "appendGeneratedWordAsmNameClause: same accessor name on different parents stays distinct" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    try appendGeneratedWordAsmNameClause(&out, allocator, "name>>", "Person");
+    try appendGeneratedWordAsmNameClause(&out, allocator, "name>>", "Account");
+    try testing.expectEqualStrings(" asm(\"Person/name>>\") asm(\"Account/name>>\")", out.items);
+}
+
+test "appendGeneratedWordAsmNameClause: null parent falls back to bare name" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    try appendGeneratedWordAsmNameClause(&out, allocator, "active?", null);
+    try testing.expectEqualStrings(" asm(\"active?\")", out.items);
+}
+
+test "appendGeneratedWordAsmNameClause: empty parent falls back to bare name" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    try appendGeneratedWordAsmNameClause(&out, allocator, "active?", "");
+    try testing.expectEqualStrings(" asm(\"active?\")", out.items);
+}
+
+test "appendGeneratedWordAsmNameClause: toolchain-hostile parent triggers fallback" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    try appendGeneratedWordAsmNameClause(&out, allocator, "name>>", "bad\"parent");
+    try testing.expectEqualStrings("", out.items);
+}
+
+test "appendGeneratedWordAsmNameClause: toolchain-hostile name triggers fallback" {
+    const allocator = testing.allocator;
+    var out: std.ArrayListUnmanaged(u8) = .{};
+    defer out.deinit(allocator);
+    try appendGeneratedWordAsmNameClause(&out, allocator, "bad\"name", "Person");
+    try testing.expectEqualStrings("", out.items);
+}
+
+test "emitProgramC: generated word forward declaration carries qualified asm-name" {
+    const body_instrs = makeInstructions(.{@as(i64, 1)});
+
+    const words = [_]AotWordDesc{
+        .{
+            .name = "name>>",
+            .instructions = &body_instrs,
+            .input_count = 0,
+            .output_count = 1,
+            .word_id = 0,
+            .is_generated = true,
+            .parent = "Person",
+        },
+    };
+
+    var diag: CodegenDiagnostics = .{};
+    const source = try emitProgramC(&words, &.{}, 0, 0, &.{}, .auto, false, test_aot_metadata, &diag, null, false, testing.allocator);
+    defer testing.allocator.free(source);
+
+    try testing.expect(std.mem.indexOf(u8, source, "asm(\"Person/name>>\")") != null);
+}
+
+test "emitProgramC: generated word with null parent falls back to bare asm-name" {
+    const body_instrs = makeInstructions(.{@as(i64, 1)});
+
+    const words = [_]AotWordDesc{
+        .{
+            .name = "lonely?",
+            .instructions = &body_instrs,
+            .input_count = 0,
+            .output_count = 1,
+            .word_id = 0,
+            .is_generated = true,
+            .parent = null,
+        },
+    };
+
+    var diag: CodegenDiagnostics = .{};
+    const source = try emitProgramC(&words, &.{}, 0, 0, &.{}, .auto, false, test_aot_metadata, &diag, null, false, testing.allocator);
+    defer testing.allocator.free(source);
+
+    try testing.expect(std.mem.indexOf(u8, source, "asm(\"lonely?\")") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "/lonely?") == null);
+}
+
+test "emitProgramC: compiled quotation forward declaration carries asm-name" {
+    const body_instrs = makeInstructions(.{@as(i64, 1)});
+
+    const words = [_]AotWordDesc{
+        .{ .name = "main", .instructions = &body_instrs, .input_count = 0, .output_count = 1, .word_id = 0 },
+    };
+
+    var quotations = [_]AotQuotationDesc{
+        .{
+            .quotation_id = 0,
+            .instructions = &body_instrs,
+            .c_name = "onez_q_0",
+            .inferred_effect = .{ .input_count = 0, .output_count = 1 },
+            .defining_word = "main",
+            .source_line = 7,
+            .source_column = 11,
+        },
+    };
+
+    var diag: CodegenDiagnostics = .{};
+    const source = try emitProgramC(&words, &quotations, 0, 0, &.{}, .auto, false, test_aot_metadata, &diag, null, false, testing.allocator);
+    defer testing.allocator.free(source);
+
+    try testing.expect(std.mem.indexOf(u8, source, "int32_t onez_q_0(uintptr_t jit_ctx) asm(\"main/quot@7:11\");") != null);
+}
+
 test "compile double: 2 *" {
     const instrs = makeInstructions(.{ @as(i64, 2), "*" });
     const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
@@ -11413,6 +11981,7 @@ test "emitWordCAot emits named callback for safepoint" {
         null,
         null,
         false,
+        null,
     ) catch |err| {
         // times requires a quotation on stack which we don't have in this
         // minimal test -- NotCompilable is expected. Skip this test case
@@ -11455,6 +12024,7 @@ test "emitWordCAot basic arithmetic" {
         null,
         null,
         false,
+        null,
     );
     defer testing.allocator.free(source);
 
@@ -11494,6 +12064,7 @@ test "emitWordCAot quotation call emits code_ptr dispatch" {
         null,
         null,
         false,
+        null,
     ) catch |err| {
         if (err == error.NotCompilable) return;
         return err;
@@ -11530,9 +12101,10 @@ test "emitProgramC generates complete C source" {
     try testing.expect(std.mem.indexOf(u8, source, "onez_print_error") != null);
     try testing.expect(std.mem.indexOf(u8, source, "onez_deinit") != null);
 
-    // Forward declarations
-    try testing.expect(std.mem.indexOf(u8, source, "int32_t onez_w_double(uintptr_t jit_ctx);") != null);
-    try testing.expect(std.mem.indexOf(u8, source, "int32_t onez_w_add3(uintptr_t jit_ctx);") != null);
+    // Forward declarations now carry an asm-name clause so the linker symbol is the verbatim 1z word name.
+    // The C identifier remains the mangled form.
+    try testing.expect(std.mem.indexOf(u8, source, "int32_t onez_w_double(uintptr_t jit_ctx) asm(\"double\");") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "int32_t onez_w_add3(uintptr_t jit_ctx) asm(\"add3\");") != null);
 
     // Word bodies
     try testing.expect(std.mem.indexOf(u8, source, "onez_w_double") != null);

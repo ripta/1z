@@ -24,6 +24,24 @@ pub const AotQuotationDesc = struct {
     c_name: []const u8,
     inferred_effect: ?ir_codegen.InferredEffect = null,
     compiled: bool = false,
+    /// Source file containing the defining word of this quotation,
+    /// or null when unknown. Used by AOT C emission to attach a
+    /// `#line` directive at the quotation's emitted C function
+    /// entry.
+    source_file: ?[]const u8 = null,
+    /// 1-based line of the opening `[` in `source_file`. Zero when
+    /// unknown. Used by both the `#line` directive and the asm-name
+    /// override emitted on the quotation's forward declaration.
+    source_line: usize = 0,
+    /// 1-based column of the opening `[` in `source_file`. Zero when
+    /// unknown. Used by the asm-name override; the `#line` directive
+    /// reports line only.
+    source_column: usize = 0,
+    /// Name of the enclosing user-defined word, or `__entry__` for a
+    /// quotation literal reached from the top-level entry program.
+    /// Null when unknown. Used by AOT C emission to format the
+    /// asm-name override as `<defining-word>/quot@<line>:<col>`.
+    defining_word: ?[]const u8 = null,
 };
 
 pub const FreezeResult = struct {
@@ -388,8 +406,8 @@ pub fn freezeModuleGraphOpts(
             // the resolver's discovered set even when the word arrived htrough `--compile-all-prelude`,
             // and never went through the BFS, which would have called `walkSingleMethodDispatch`.
             const instrs_list: [2][]const Instruction = blk: {
-                if (try devirtualizeSingleMethod(ctx, def, temp_allocator)) |devirt_body| {
-                    break :blk .{ compound_instrs, devirt_body };
+                if (try devirtualizeSingleMethod(ctx, def, temp_allocator)) |devirt| {
+                    break :blk .{ compound_instrs, devirt.body };
                 }
                 break :blk .{ compound_instrs, &.{} };
             };
@@ -448,7 +466,7 @@ pub fn freezeModuleGraphOpts(
     ctx.popLocalFrame();
 
     // Phase 3: Build AotWordDesc array
-    var result = try buildAotDescs(entry_instrs, &discovered, discovered.pending_call_targets.items, &prelude_words, ctx, allocator);
+    var result = try buildAotDescs(entry_instrs, entry_file, &discovered, discovered.pending_call_targets.items, &prelude_words, ctx, allocator);
     if (result.skipped_words.len > 0) {
         diagnostics.missing_stack_effects = result.skipped_words;
         result.skipped_words = &.{};
@@ -515,6 +533,13 @@ fn executeAndCollectEntry(
     defer processor.deinit();
     const temp_allocator = ctx.quotationAllocator();
 
+    // Track the current file line so that parse-time word definitions
+    // see file-relative line numbers via `parse_line_offset`. Without
+    // this, every statement in the entry file looks like it starts at
+    // line 1, and downstream consumers (error reporting, `#line`
+    // directives in AOT C emission) lose file accuracy.
+    var file_line: usize = 0;
+
     while (true) {
         const line = reader.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
             error.EndOfStream => {
@@ -536,6 +561,12 @@ fn executeAndCollectEntry(
             },
             else => return error.FileReadFailed,
         };
+
+        file_line += 1;
+        processor.trackLine(file_line);
+        if (processor.start_line > 0) {
+            ctx.parse_line_offset = processor.start_line - 1;
+        }
 
         switch (processor.feedLine(ctx.quotationAllocator(), line, ctx)) {
             .needs_more_input => continue,
@@ -1342,20 +1373,108 @@ fn isDispatchOnlyGeneric(def: WordDefinition) bool {
 /// - The PIC interpreter path remains the source of truth in non-AOT modes. JIT-compiled callers still cache
 ///   method bodies in the PIC table and bail to the dispatch callback on a type-tag miss; this helper only
 ///   affects what AOT chooses to emit when freezing.
+///
+/// Devirtualized single-method body together with the originating dispatch entry's provenance, when present.
+/// The provenance parent is what AOT codegen needs to format the qualified asm-name override (`<parent>/<name>`)
+/// on the devirtualized forward declaration.
+const DevirtualizedMethod = struct {
+    body: []const Instruction,
+    provenance: ?dispatch_mod.DispatchProvenance = null,
+};
+
 fn devirtualizeSingleMethod(
     ctx: ?*Context,
     def: WordDefinition,
     allocator: Allocator,
-) Allocator.Error!?[]const Instruction {
+) Allocator.Error!?DevirtualizedMethod {
     if (!isDispatchOnlyGeneric(def)) return null;
     const ictx = ctx orelse return null;
     const pairs = try ictx.dispatchEntriesForId(def.dispatch_id, allocator);
     defer allocator.free(pairs);
     if (pairs.len != 1) return null;
     return switch (pairs[0].entry.body) {
-        .quotation => |q| q,
+        .quotation => |q| .{ .body = q, .provenance = pairs[0].entry.provenance },
         .native_fn, .host_callback => null,
     };
+}
+
+/// Returns the dispatch-entry-level provenance for a dispatch-only generic when all registered methods
+/// agree on parent and at least one entry actually carries provenance. Used by AOT freeze for the non-
+/// devirtualized branch, where multiple methods are registered but the word still routes through
+/// compiled output and benefits from a qualified asm-name when the parent is unambiguous.
+///
+/// Returns null when parents disagree, when no entry carries provenance, when ctx is absent, or when
+/// the word is not dispatch-only.
+fn unanimousDispatchProvenanceParent(
+    ctx: ?*Context,
+    def: WordDefinition,
+    allocator: Allocator,
+) Allocator.Error!?[]const u8 {
+    if (!isDispatchOnlyGeneric(def)) return null;
+    const ictx = ctx orelse return null;
+    const pairs = try ictx.dispatchEntriesForId(def.dispatch_id, allocator);
+    defer allocator.free(pairs);
+    var chosen: ?[]const u8 = null;
+    for (pairs) |pair| {
+        const prov = pair.entry.provenance orelse continue;
+        if (prov.parent.len == 0) continue;
+        if (chosen) |c| {
+            if (!std.mem.eql(u8, c, prov.parent)) return null;
+        } else {
+            chosen = prov.parent;
+        }
+    }
+    return chosen;
+}
+
+/// Provenance attached to each reachable quotation literal: the source
+/// file of the defining word, the defining word's name (or
+/// `__entry__` for top-level literals), and the line / column of the
+/// opening `[` in source. The line / column come from the outer
+/// `push_literal` instruction that wraps the `.quotation` value;
+/// `src/parser.zig` writes that instruction with the `[` token's
+/// position, so this is the bracket's position, not the first body
+/// token's.
+pub const QuotationSourceEntry = struct {
+    source_file: []const u8,
+    defining_word: []const u8,
+    line: usize,
+    column: usize,
+};
+
+/// Walk `instrs` and record every nested quotation literal under the
+/// given `source_file` and `defining_word` in `map`. The discovery BFS
+/// only recurses into `.quotation` literals (see `collectCallWords`);
+/// this map follows the same shape so every reachable quotation body
+/// that ends up in `discovered.quotation_bodies` finds a corresponding
+/// entry.
+fn mapQuotationSources(
+    instrs: []const Instruction,
+    source_file: []const u8,
+    defining_word: []const u8,
+    map: *std.AutoHashMapUnmanaged(usize, QuotationSourceEntry),
+    allocator: Allocator,
+) Allocator.Error!void {
+    for (instrs) |instr| {
+        switch (instr.op) {
+            .push_literal => |val| switch (val) {
+                .quotation => |q| {
+                    const gop = try map.getOrPut(allocator, @intFromPtr(q.instructions.ptr));
+                    if (!gop.found_existing) {
+                        gop.value_ptr.* = .{
+                            .source_file = source_file,
+                            .defining_word = defining_word,
+                            .line = instr.line,
+                            .column = instr.column,
+                        };
+                    }
+                    try mapQuotationSources(q.instructions, source_file, defining_word, map, allocator);
+                },
+                else => {},
+            },
+            .call_word, .call_word_direct => {},
+        }
+    }
 }
 
 /// Assign word IDs and build the AotWordDesc array. When `ctx` is
@@ -1363,6 +1482,7 @@ fn devirtualizeSingleMethod(
 /// and stored on each compound word descriptor.
 fn buildAotDescs(
     entry_instrs: []const Instruction,
+    entry_file: []const u8,
     discovered: *const DiscoveredWords,
     pending_call_targets: []const PendingCallTarget,
     prelude_words: *const std.StringHashMapUnmanaged(void),
@@ -1373,6 +1493,9 @@ fn buildAotDescs(
     var skipped = std.ArrayListUnmanaged([]const u8){};
     var next_id: u32 = 0;
 
+    const entry_source_file: ?[]const u8 = if (entry_file.len > 0) entry_file else null;
+    const entry_source_line: usize = if (entry_instrs.len > 0) entry_instrs[0].line else 1;
+
     // Entry word gets ID 0
     const entry_word_id = next_id;
     next_id += 1;
@@ -1382,6 +1505,8 @@ fn buildAotDescs(
         .input_count = 0,
         .output_count = 0,
         .word_id = entry_word_id,
+        .source_file = entry_source_file,
+        .source_line = entry_source_line,
     });
 
     // Assign IDs to discovered words
@@ -1406,19 +1531,36 @@ fn buildAotDescs(
         // a runtime dictionary entry to look up at call time, so the dispatch callback would fail with
         // a bare "unknown runtime error" the first time the word ran.
         if (isDispatchOnlyGeneric(def)) {
-            if (try devirtualizeSingleMethod(ctx, def, allocator)) |devirt_body| {
+            if (try devirtualizeSingleMethod(ctx, def, allocator)) |devirt| {
+                const parent: ?[]const u8 = blk: {
+                    if (def.provenance) |p| if (p.parent.len > 0) break :blk p.parent;
+                    if (devirt.provenance) |p| if (p.parent.len > 0) break :blk p.parent;
+                    break :blk null;
+                };
                 try words.append(allocator, .{
                     .name = name,
-                    .instructions = devirt_body,
+                    .instructions = devirt.body,
                     .input_count = @intCast(effect.concreteInputCount()),
                     .output_count = @intCast(effect.concreteOutputCount()),
                     .word_id = id,
                     .is_prelude = prelude_words.contains(name),
                     .stack_effect = effect,
                     .never_returns = hasNeverReturnsMarker(def),
+                    .source_file = def.source_file,
+                    .source_line = def.source_line,
+                    .is_generated = def.provenance != null or devirt.provenance != null,
+                    .parent = parent,
                 });
                 continue;
             }
+            const word_provenance_parent: ?[]const u8 = blk: {
+                if (def.provenance) |p| if (p.parent.len > 0) break :blk p.parent;
+                break :blk null;
+            };
+            const dispatch_parent = if (word_provenance_parent == null)
+                try unanimousDispatchProvenanceParent(ctx, def, allocator)
+            else
+                null;
             try words.append(allocator, .{
                 .name = name,
                 .instructions = &.{},
@@ -1429,6 +1571,10 @@ fn buildAotDescs(
                 .is_native = true,
                 .stack_effect = effect,
                 .never_returns = hasNeverReturnsMarker(def),
+                .source_file = def.source_file,
+                .source_line = def.source_line,
+                .is_generated = def.provenance != null or dispatch_parent != null,
+                .parent = word_provenance_parent orelse dispatch_parent,
             });
             continue;
         }
@@ -1444,6 +1590,10 @@ fn buildAotDescs(
             };
             break :blk cloned;
         };
+        const compound_parent: ?[]const u8 = blk: {
+            if (def.provenance) |p| if (p.parent.len > 0) break :blk p.parent;
+            break :blk null;
+        };
         try words.append(allocator, .{
             .name = name,
             .instructions = def.action.compound,
@@ -1454,6 +1604,10 @@ fn buildAotDescs(
             .stack_effect = effect,
             .never_returns = hasNeverReturnsMarker(def),
             .pic_snapshot = pic_snapshot,
+            .source_file = def.source_file,
+            .source_line = def.source_line,
+            .is_generated = def.provenance != null,
+            .parent = compound_parent,
         });
     }
 
@@ -1477,6 +1631,8 @@ fn buildAotDescs(
                 .is_prelude = true,
                 .is_native = true,
                 .never_returns = hasNeverReturnsMarker(def),
+                .source_file = def.source_file,
+                .source_line = def.source_line,
             });
             continue;
         };
@@ -1499,6 +1655,8 @@ fn buildAotDescs(
             },
             .stack_effect = effect,
             .never_returns = hasNeverReturnsMarker(def),
+            .source_file = def.source_file,
+            .source_line = def.source_line,
         });
     }
 
@@ -1589,6 +1747,25 @@ fn buildAotDescs(
         .dispatch_table_ptr = undefined,
     };
 
+    // Build a map from quotation-body pointer to the source file of the
+    // word whose body contains the quotation (transitively for nested
+    // quotations), plus the defining word's name and the opening `[`
+    // position. Used to attach `#line` directives and asm-name
+    // overrides to emitted quotation C functions in AOT mode. Walking
+    // entry instructions and every discovered compound body once
+    // covers every reachable quotation literal, mirroring the BFS
+    // discovery walk.
+    var quotation_source_map = std.AutoHashMapUnmanaged(usize, QuotationSourceEntry){};
+    defer quotation_source_map.deinit(allocator);
+    if (entry_source_file) |sf| {
+        try mapQuotationSources(entry_instrs, sf, "__entry__", &quotation_source_map, allocator);
+    }
+    for (discovered.names.items, discovered.defs.items) |name, def| {
+        if (def.action != .compound) continue;
+        const sf = def.source_file orelse continue;
+        try mapQuotationSources(def.action.compound, sf, name, &quotation_source_map, allocator);
+    }
+
     // Sequential ID for quot descriptors
     var quotations = std.ArrayListUnmanaged(AotQuotationDesc){};
     var next_q_id: u32 = 0;
@@ -1596,11 +1773,16 @@ fn buildAotDescs(
         const id = next_q_id;
         next_q_id += 1;
         const c_name = try std.fmt.allocPrint(allocator, "onez_q_{d}", .{id});
+        const entry = quotation_source_map.get(@intFromPtr(body.ptr));
         try quotations.append(allocator, .{
             .quotation_id = id,
             .instructions = body,
             .c_name = c_name,
             .inferred_effect = ir_codegen.inferQuotationEffect(body, resolver) catch null,
+            .source_file = if (entry) |e| e.source_file else null,
+            .source_line = if (entry) |e| e.line else 0,
+            .source_column = if (entry) |e| e.column else 0,
+            .defining_word = if (entry) |e| e.defining_word else null,
         });
     }
     const max_quotation_id = if (next_q_id > 0) next_q_id - 1 else 0;
@@ -1689,7 +1871,7 @@ test "buildAotDescs assigns sequential IDs and skips effectless words" {
     });
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &.{}, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, "", &discovered, &.{}, &prelude_words, null, allocator);
     defer result.deinit(allocator);
 
     // Entry word (id 0) + foo (id 1) = 2 words; bar skipped
@@ -1757,7 +1939,7 @@ test "freezeModuleGraphOpts cleanup releases pic snapshots when stack effects ar
     });
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &.{}, &prelude_words, &ctx, allocator);
+    var result = try buildAotDescs(entry_instrs, "", &discovered, &.{}, &prelude_words, &ctx, allocator);
 
     // Sanity: foo got a pic snapshot, bar was skipped.
     try testing.expect(result.words[1].pic_snapshot != null);
@@ -1813,7 +1995,7 @@ test "buildAotDescs includes native words with is_prelude and empty instructions
     });
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &.{}, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, "", &discovered, &.{}, &prelude_words, null, allocator);
     defer result.deinit(allocator);
 
     // Entry (id 0) + foo (id 1) + type-of (id 2) = 3 words
@@ -2240,7 +2422,7 @@ test "buildAotDescs assigns sequential quotation IDs" {
     try discovered.quotation_bodies.append(allocator, q_body_2);
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &.{}, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, "", &discovered, &.{}, &prelude_words, null, allocator);
     defer result.deinit(allocator);
 
     try testing.expectEqual(@as(usize, 2), result.quotations.len);
@@ -2307,7 +2489,7 @@ test "buildAotDescs infers effect for quotation calling discovered word" {
     try discovered.quotation_bodies.append(allocator, q_body);
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &.{}, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, "", &discovered, &.{}, &prelude_words, null, allocator);
     defer result.deinit(allocator);
 
     // Quotation pushes 1, then calls double (1 in, 1 out) => net (0, 1)
@@ -2340,7 +2522,7 @@ test "buildAotDescs returns null effect for unresolvable quotation" {
     try discovered.quotation_bodies.append(allocator, q_body);
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &.{}, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, "", &discovered, &.{}, &prelude_words, null, allocator);
     defer result.deinit(allocator);
 
     try testing.expectEqual(@as(usize, 1), result.quotations.len);
@@ -2372,7 +2554,7 @@ test "buildAotDescs infers effect for push-only quotation" {
     try discovered.quotation_bodies.append(allocator, q_body);
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &.{}, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, "", &discovered, &.{}, &prelude_words, null, allocator);
     defer result.deinit(allocator);
 
     const eff = result.quotations[0].inferred_effect.?;
@@ -2940,7 +3122,7 @@ test "buildAotDescs remaps caller name to caller_word_id and resolves callees" {
     };
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &pending, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, "", &discovered, &pending, &prelude_words, null, allocator);
     defer result.deinit(allocator);
 
     try testing.expectEqual(@as(usize, 2), result.call_targets.len);
@@ -2973,7 +3155,7 @@ test "buildAotDescs preserves unresolved variant from pending entries" {
     };
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &pending, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, "", &discovered, &pending, &prelude_words, null, allocator);
     defer result.deinit(allocator);
 
     try testing.expectEqual(@as(usize, 1), result.call_targets.len);
@@ -3014,7 +3196,7 @@ test "buildAotDescs preserves quotation_path through dupe" {
     };
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &pending, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, "", &discovered, &pending, &prelude_words, null, allocator);
     defer result.deinit(allocator);
 
     try testing.expectEqual(@as(usize, 1), result.call_targets.len);
@@ -3106,7 +3288,7 @@ test "buildAotDescs throughput ceiling on synthetic graph" {
     var prelude_words = std.StringHashMapUnmanaged(void){};
 
     var timer = try std.time.Timer.start();
-    var result = try buildAotDescs(entry_instrs, &discovered, pending.items, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, "", &discovered, pending.items, &prelude_words, null, allocator);
     const elapsed_ns = timer.read();
     defer result.deinit(allocator);
 
@@ -3179,7 +3361,7 @@ test "struct accessor body resolves through buildAotDescs as a compound call" {
     };
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &pending, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, "", &discovered, &pending, &prelude_words, null, allocator);
     defer result.deinit(allocator);
 
     try testing.expectEqual(@as(usize, 2), result.call_targets.len);
@@ -3247,7 +3429,7 @@ test "virtual constructor body resolves through buildAotDescs as a compound call
     };
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &pending, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, "", &discovered, &pending, &prelude_words, null, allocator);
     defer result.deinit(allocator);
 
     try testing.expectEqual(@as(usize, 2), result.call_targets.len);
@@ -3302,7 +3484,7 @@ test "method dispatcher resolves through buildAotDescs as a compound call" {
     };
 
     var prelude_words = std.StringHashMapUnmanaged(void){};
-    var result = try buildAotDescs(entry_instrs, &discovered, &pending, &prelude_words, null, allocator);
+    var result = try buildAotDescs(entry_instrs, "", &discovered, &pending, &prelude_words, null, allocator);
     defer result.deinit(allocator);
 
     try testing.expectEqual(@as(usize, 1), result.call_targets.len);
