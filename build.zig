@@ -15,6 +15,7 @@ pub fn build(b: *std.Build) void {
     const slow_test_threshold_ms: u64 = 1000;
     const bail_stats = b.option(bool, "bail-stats", "Enable bail frequency instrumentation (writes stats to stderr on exit)") orelse false;
     const embed_stdlib = b.option(bool, "embed-stdlib", "Embed lib/ stdlib source as a fallback module backing store") orelse false;
+    const freestanding_heap_mib = b.option(u32, "freestanding-heap-mib", "Static-region size for the freestanding allocator in MiB") orelse 16;
 
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);
@@ -24,33 +25,53 @@ pub fn build(b: *std.Build) void {
     options.addOption(u64, "slow_test_threshold_ms", slow_test_threshold_ms);
     options.addOption(bool, "bail_stats", bail_stats);
     options.addOption(bool, "embed_stdlib", embed_stdlib);
+    options.addOption(u32, "freestanding_heap_mib", freestanding_heap_mib);
 
     const embedded_stdlib_path = generateEmbeddedStdlib(b, embed_stdlib);
 
-    const root_module = createCommonModule(b, target, optimize, options, b.path("src/main.zig"), embedded_stdlib_path);
+    const is_freestanding = target.result.os.tag == .freestanding;
 
-    // zig-out/bin/1z
-    const exe = b.addExecutable(.{
-        .name = "1z",
-        .root_module = root_module,
-    });
-    const install_exe = b.addInstallArtifact(exe, .{});
-    b.getInstallStep().dependOn(&install_exe.step);
+    // Freestanding builds only emit the static capi library; the executables
+    // and shared library both require an OS-level entry point and dynamic
+    // linker that the bare-metal target lacks.
+    var maybe_exe: ?*std.Build.Step.Compile = null;
+    var maybe_install_exe: ?*std.Build.Step.InstallArtifact = null;
+    var maybe_lsp_exe: ?*std.Build.Step.Compile = null;
+    var maybe_install_lsp: ?*std.Build.Step.InstallArtifact = null;
+    if (!is_freestanding) {
+        const root_module = createCommonModule(b, target, optimize, options, b.path("src/main.zig"), embedded_stdlib_path);
 
-    // zig-out/bin/1z-lsp
-    const lsp_module = createCommonModule(b, target, optimize, options, b.path("src/lsp_main.zig"), embedded_stdlib_path);
+        // zig-out/bin/1z
+        const e = b.addExecutable(.{
+            .name = "1z",
+            .root_module = root_module,
+        });
+        const install_exe = b.addInstallArtifact(e, .{});
+        b.getInstallStep().dependOn(&install_exe.step);
+        maybe_exe = e;
+        maybe_install_exe = install_exe;
 
-    const lsp_exe = b.addExecutable(.{
-        .name = "1z-lsp",
-        .root_module = lsp_module,
-    });
-    const install_lsp = b.addInstallArtifact(lsp_exe, .{});
-    b.getInstallStep().dependOn(&install_lsp.step);
+        // zig-out/bin/1z-lsp
+        const lsp_module = createCommonModule(b, target, optimize, options, b.path("src/lsp_main.zig"), embedded_stdlib_path);
+
+        const lsp_exe = b.addExecutable(.{
+            .name = "1z-lsp",
+            .root_module = lsp_module,
+        });
+        const install_lsp = b.addInstallArtifact(lsp_exe, .{});
+        b.getInstallStep().dependOn(&install_lsp.step);
+        maybe_lsp_exe = lsp_exe;
+        maybe_install_lsp = install_lsp;
+    }
 
     // zig-out/clib/lib1z.a (static library)
     // Installed to clib/ instead of lib/ because zig-out/lib is symlinked
     // to the stdlib directory.
-    const capi_static_module = createCommonModule(b, target, optimize, options, b.path("src/capi.zig"), embedded_stdlib_path);
+    const capi_static_root = if (is_freestanding)
+        b.path("src/capi_freestanding.zig")
+    else
+        b.path("src/capi.zig");
+    const capi_static_module = createCommonModule(b, target, optimize, options, capi_static_root, embedded_stdlib_path);
 
     const static_lib = b.addLibrary(.{
         .name = "1z",
@@ -69,28 +90,40 @@ pub fn build(b: *std.Build) void {
     });
     b.getInstallStep().dependOn(&install_static.step);
 
-    // zig-out/clib/lib1z.dylib (shared library)
-    const capi_shared_module = createCommonModule(b, target, optimize, options, b.path("src/capi.zig"), embedded_stdlib_path);
+    if (!is_freestanding) {
+        // zig-out/clib/lib1z.dylib (shared library)
+        const capi_shared_module = createCommonModule(b, target, optimize, options, b.path("src/capi.zig"), embedded_stdlib_path);
 
-    const shared_lib = b.addLibrary(.{
-        .name = "1z",
-        .root_module = capi_shared_module,
-        .linkage = .dynamic,
-    });
-    const install_shared = b.addInstallArtifact(shared_lib, .{
-        .dest_dir = .{ .override = .{ .custom = "clib" } },
-    });
-    b.getInstallStep().dependOn(&install_shared.step);
+        const shared_lib = b.addLibrary(.{
+            .name = "1z",
+            .root_module = capi_shared_module,
+            .linkage = .dynamic,
+        });
+        const install_shared = b.addInstallArtifact(shared_lib, .{
+            .dest_dir = .{ .override = .{ .custom = "clib" } },
+        });
+        b.getInstallStep().dependOn(&install_shared.step);
 
-    // zig-out/lib -> lib/
-    //
-    // TODO(ripta): A bit hacky, but otherwise the stdlib path has to be
-    //              specified manually on every invocation.
-    const symlink_step = b.addSystemCommand(&.{ "ln", "-sfn" });
-    symlink_step.addDirectoryArg(b.path("lib"));
-    symlink_step.addArg(b.fmt("{s}/lib", .{b.install_path}));
-    symlink_step.step.dependOn(&install_exe.step);
-    b.getInstallStep().dependOn(&symlink_step.step);
+        // zig-out/lib -> lib/
+        //
+        // TODO(ripta): A bit hacky, but otherwise the stdlib path has to be
+        //              specified manually on every invocation.
+        const symlink_step = b.addSystemCommand(&.{ "ln", "-sfn" });
+        symlink_step.addDirectoryArg(b.path("lib"));
+        symlink_step.addArg(b.fmt("{s}/lib", .{b.install_path}));
+        if (maybe_install_exe) |ie| symlink_step.step.dependOn(&ie.step);
+        b.getInstallStep().dependOn(&symlink_step.step);
+    }
+
+    if (is_freestanding) {
+        // The freestanding build is only the static library; no executables to
+        // run, document, or test against. Bail before the rest of the wiring.
+        return;
+    }
+    const exe = maybe_exe.?;
+    const install_exe = maybe_install_exe.?;
+    const lsp_exe = maybe_lsp_exe.?;
+    const install_lsp = maybe_install_lsp.?;
 
     // zig-out/docs
     const docs = b.addInstallDirectory(.{
@@ -136,8 +169,20 @@ pub fn build(b: *std.Build) void {
     restoreHostDeveloperDir(b, run_lib_unit_tests);
     run_lib_unit_tests.setName("unit tests");
 
+    const freestanding_capi_test_module = createCommonModule(b, target, optimize, options, b.path("src/capi_freestanding.zig"), embedded_stdlib_path);
+    const freestanding_capi_unit_tests = b.addTest(.{
+        .root_module = freestanding_capi_test_module,
+        .test_runner = .{
+            .path = b.path("src/unit_test_runner.zig"),
+            .mode = .simple,
+        },
+    });
+    const run_freestanding_capi_unit_tests = b.addRunArtifact(freestanding_capi_unit_tests);
+    run_freestanding_capi_unit_tests.setName("freestanding capi unit tests");
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_lib_unit_tests.step);
+    test_step.dependOn(&run_freestanding_capi_unit_tests.step);
 
     // Shared library build for dynamic FFI tests
     const toy_shared_module = b.createModule(.{
@@ -337,7 +382,204 @@ pub fn build(b: *std.Build) void {
 
     update_lsp_golden_step.dependOn(&update_lsp_files.step);
     if (verbose_test_reporting) addVerboseSummary(b, test_case_helper, lsp_test_step, "lsp", lsp_status_files.items);
+
+    addBaremetalRiscv64VirtTest(b, exe, optimize, options, embedded_stdlib_path);
 }
+
+fn addBaremetalRiscv64VirtTest(
+    b: *std.Build,
+    host_exe: *std.Build.Step.Compile,
+    optimize: std.builtin.OptimizeMode,
+    options: *std.Build.Step.Options,
+    embedded_stdlib_path: std.Build.LazyPath,
+) void {
+    const target = b.resolveTargetQuery(.{
+        .cpu_arch = .riscv64,
+        .os_tag = .freestanding,
+        .abi = .none,
+    });
+
+    const platform_module = b.createModule(.{
+        .root_source_file = b.path("src/baremetal/riscv64/virt/platform.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .single_threaded = true,
+        .stack_check = false,
+        .stack_protector = false,
+        .pic = false,
+        .red_zone = false,
+        .code_model = .medium, // The kernel loads high (0x80200000), beyond medlow's reach
+        .sanitize_c = .off, // No UBSan runtime on bare metal, since its objects are not medany-built.
+    });
+    platform_module.addAssemblyFile(b.path("src/baremetal/riscv64/virt/boot.S"));
+
+    const platform_lib = b.addLibrary(.{
+        .name = "1z-riscv64-virt",
+        .root_module = platform_module,
+        .linkage = .static,
+    });
+
+    const runtime_module = createCommonModule(b, target, optimize, options, b.path("src/capi_freestanding.zig"), embedded_stdlib_path);
+    runtime_module.single_threaded = true;
+    runtime_module.stack_check = false;
+    runtime_module.stack_protector = false;
+    runtime_module.pic = false;
+    runtime_module.red_zone = false;
+    runtime_module.code_model = .medium;
+    runtime_module.sanitize_c = .off;
+
+    const runtime_lib = b.addLibrary(.{
+        .name = "1z-riscv64-freestanding-runtime",
+        .root_module = runtime_module,
+        .linkage = .static,
+    });
+    runtime_lib.link_function_sections = true;
+    runtime_lib.link_data_sections = true;
+
+    // Production bare-metal entry shim (onez_baremetal_main + UART writer),
+    // kept out of the test-stub modules that define their own entry point.
+    const entry_module = b.createModule(.{
+        .root_source_file = b.path("src/baremetal/riscv64/virt/runtime_entry.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .single_threaded = true,
+        .stack_check = false,
+        .stack_protector = false,
+        .pic = false,
+        .red_zone = false,
+        .code_model = .medium,
+        .sanitize_c = .off,
+    });
+
+    const entry_lib = b.addLibrary(.{
+        .name = "1z-riscv64-virt-entry",
+        .root_module = entry_module,
+        .linkage = .static,
+    });
+    entry_lib.link_function_sections = true;
+    entry_lib.link_data_sections = true;
+
+    const stub_module = b.createModule(.{
+        .root_source_file = b.path("tests/baremetal/riscv64/uart_stub.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .single_threaded = true,
+        .stack_check = false,
+        .stack_protector = false,
+        .pic = false,
+        .red_zone = false,
+        .code_model = .medium,
+        .sanitize_c = .off,
+    });
+    stub_module.addImport("virt-platform", platform_module);
+
+    const uart_stub = b.addExecutable(.{
+        .name = "1z-riscv64-virt-uart-stub",
+        .root_module = stub_module,
+    });
+    uart_stub.linkLibrary(platform_lib);
+    uart_stub.setLinkerScript(b.path("src/baremetal/riscv64/virt/linker.ld"));
+    uart_stub.link_gc_sections = true;
+
+    const runtime_stub_module = b.createModule(.{
+        .root_source_file = b.path("tests/baremetal/riscv64/freestanding_runtime_stub.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .single_threaded = true,
+        .stack_check = false,
+        .stack_protector = false,
+        .pic = false,
+        .red_zone = false,
+        .code_model = .medium,
+        .sanitize_c = .off,
+    });
+    runtime_stub_module.addImport("virt-platform", platform_module);
+
+    const runtime_stub = b.addExecutable(.{
+        .name = "1z-riscv64-freestanding-runtime-stub",
+        .root_module = runtime_stub_module,
+    });
+    runtime_stub.linkLibrary(platform_lib);
+    runtime_stub.linkLibrary(runtime_lib);
+    runtime_stub.setLinkerScript(b.path("src/baremetal/riscv64/virt/linker.ld"));
+    runtime_stub.link_gc_sections = true;
+
+    // NOTE(ripta): AOT-compile a noöp 1z program to a freestanding riscv64 ELF, driving the host
+    //              `1z` as a cross-link front end against the platform, entry, and runtime archives
+    //              plus the platform linker script.
+    const aot_build = b.addRunArtifact(host_exe);
+    aot_build.setName("baremetal aot build: noop");
+    aot_build.addArg("build");
+    aot_build.addArg("--target=riscv64-freestanding-none");
+    aot_build.addArg("--interpreter-fallback=false");
+    aot_build.addPrefixedFileArg("--linker-script=", b.path("src/baremetal/riscv64/virt/linker.ld"));
+    aot_build.addPrefixedFileArg("--link-object=", entry_lib.getEmittedBin());
+    aot_build.addPrefixedFileArg("--link-object=", platform_lib.getEmittedBin());
+    aot_build.addPrefixedFileArg("--link-object=", runtime_lib.getEmittedBin());
+    aot_build.addArg("-o");
+    const kernel_elf = aot_build.addOutputFileArg("kernel.elf");
+    aot_build.addFileArg(b.path("tests/baremetal/riscv64/noop.1z"));
+
+    // NOTE(ripta): Verify the linked ELF carries the expected boot symbols and imports no hosted libc. The
+    //              freestanding link is -nostdlib, so a successful link already proves there are no stray
+    //              libc references. The symbol assertions pin the bare-metal entry surface in place.
+    const verify = b.addSystemCommand(&.{ "sh", "-c", baremetal_verify_script, "baremetal-verify" });
+    verify.addFileArg(kernel_elf);
+    verify.setName("baremetal aot verify: symbols and no libc");
+    verify.expectExitCode(0);
+
+    // NOTE(ripta): AOT-compile the hello-world program against the same archives and install the
+    //              ELF at a stable prefix path. The Makefile target boots this ELF under qemu and
+    //              compares its serial output. The emulation run lives in the Makefile so the qemu
+    //              dependency is opt-in and a missing emulator surfaces as an actionable message
+    //              rather than an opaque build-step failure.
+    const hello_build = b.addRunArtifact(host_exe);
+    hello_build.setName("baremetal aot build: hello");
+    hello_build.addArg("build");
+    hello_build.addArg("--target=riscv64-freestanding-none");
+    hello_build.addArg("--interpreter-fallback=false");
+    hello_build.addPrefixedFileArg("--linker-script=", b.path("src/baremetal/riscv64/virt/linker.ld"));
+    hello_build.addPrefixedFileArg("--link-object=", entry_lib.getEmittedBin());
+    hello_build.addPrefixedFileArg("--link-object=", platform_lib.getEmittedBin());
+    hello_build.addPrefixedFileArg("--link-object=", runtime_lib.getEmittedBin());
+    hello_build.addArg("-o");
+    const hello_elf = hello_build.addOutputFileArg("1z-hello.elf");
+    hello_build.addFileArg(b.path("tests/baremetal/riscv64/hello.1z"));
+
+    const install_hello = b.addInstallFile(hello_elf, "baremetal/riscv64/1z-hello.elf");
+
+    const test_step = b.step("baremetal-riscv64-test", "Compile riscv64 virt platform library, stubs, and AOT freestanding ELFs");
+    test_step.dependOn(&platform_lib.step);
+    test_step.dependOn(&runtime_lib.step);
+    test_step.dependOn(&entry_lib.step);
+    test_step.dependOn(&uart_stub.step);
+    test_step.dependOn(&runtime_stub.step);
+    test_step.dependOn(&verify.step);
+    test_step.dependOn(&install_hello.step);
+}
+
+const baremetal_verify_script =
+    \\set -e
+    \\elf="$1"
+    \\for sym in _start kernel_main onez_baremetal_main onez_virt_uart_writer; do
+    \\    if ! nm "$elf" | grep -qE "[Tt] $sym$"; then
+    \\        echo "FAIL: linked ELF is missing symbol '$sym'"
+    \\        nm "$elf" | grep -E "$sym" || true
+    \\        exit 1
+    \\    fi
+    \\done
+    \\banned=$(nm -u "$elf" 2>/dev/null | grep -E '(printf|fprintf|malloc|free|getenv|fopen|fwrite|memcpy|memset|memmove|memcmp)' || true)
+    \\if [ -n "$banned" ]; then
+    \\    echo "FAIL: linked ELF references hosted libc symbols:"
+    \\    echo "$banned"
+    \\    exit 1
+    \\fi
+    \\echo "PASS: linked freestanding ELF carries _start/kernel_main/onez_baremetal_main/onez_virt_uart_writer and no hosted libc imports"
+;
 
 /// Give `run` the host's real `DEVELOPER_DIR`, for a step whose program shells out to the toolchain.
 ///
@@ -1792,19 +2034,26 @@ fn createCommonModule(
     root_source_file: std.Build.LazyPath,
     embedded_stdlib_path: std.Build.LazyPath,
 ) *std.Build.Module {
+    const is_freestanding = target.result.os.tag == .freestanding;
     const module = b.createModule(.{
         .root_source_file = root_source_file,
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
+        .link_libc = !is_freestanding,
     });
-    module.addCSourceFile(.{ .file = b.path("ext/toy/toy.c"), .flags = &.{} });
-    module.addIncludePath(b.path("ext/toy"));
-    module.addCSourceFile(.{ .file = b.path("ext/minicoro/minicoro.c"), .flags = &.{} });
-    module.addIncludePath(b.path("ext/minicoro"));
-    module.linkSystemLibrary("ffi", .{});
-    addFfiIncludePath(b, module, target);
-    addIrSources(b, module);
+    // Freestanding builds skip the C dependencies (libffi, toy tokenizer,
+    // minicoro coroutines, ir JIT backend). The native words that would
+    // reach into them are capability-gated and throw BuildUnsupported on
+    // freestanding; the bare-metal program never invokes them.
+    if (!is_freestanding) {
+        module.addCSourceFile(.{ .file = b.path("ext/toy/toy.c"), .flags = &.{} });
+        module.addIncludePath(b.path("ext/toy"));
+        module.addCSourceFile(.{ .file = b.path("ext/minicoro/minicoro.c"), .flags = &.{} });
+        module.addIncludePath(b.path("ext/minicoro"));
+        module.linkSystemLibrary("ffi", .{});
+        addFfiIncludePath(b, module, target);
+        addIrSources(b, module);
+    }
     module.addOptions("build_options", options);
     module.addAnonymousImport("embedded_stdlib_data", .{
         .root_source_file = embedded_stdlib_path,
