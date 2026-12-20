@@ -181,9 +181,27 @@ pub const PreludeStats = struct {
     uncompiled: []const UncompiledWord = &.{},
 };
 
+/// Why a reachable `method{` dispatch body that the IR codegen could not
+/// compile to native code is a hard build error rather than being served by
+/// the interpreter-run fallback. Drives the build diagnostic's hint.
+pub const MethodBodyUncompilableReason = enum {
+    /// No runtime image to carry the body's bytecode; rebuild with
+    /// `--emit-runtime-image`.
+    needs_runtime_image,
+    /// `--emit-runtime-image` is set, but the interpreter is locked off, so
+    /// there is nothing to run the body.
+    interpreter_locked,
+    /// The body embeds a value that cannot be serialized into the image.
+    non_serializable,
+};
+
 pub const UncompiledQuotation = struct {
     quotation_id: u32,
     c_name: []const u8,
+    /// Set when this quotation is a `method{` dispatch body; selects the
+    /// method-body-specific diagnostic and its hint. Null for ordinary
+    /// literal quotations, which keep the generic message.
+    method_body_reason: ?MethodBodyUncompilableReason = null,
 };
 
 pub const PicStats = struct {
@@ -474,6 +492,14 @@ pub const AotWordDesc = struct {
     input_count: u8,
     output_count: u8,
     word_id: u32,
+    /// Monotonic dispatch id of this word, used to build the runtime
+    /// name -> dispatch_id map the AOT loader replays for the protocol
+    /// satisfies-check. Zero when the word carries no dispatch id.
+    dispatch_id: u32 = 0,
+    /// True when the word carries the `generic` marker. AOT codegen emits a
+    /// dispatch helper at its call sites so a registered method runs, falling
+    /// to the word's default body on a miss.
+    is_generic: bool = false,
     /// Prelude words are available in the AOT runtime dictionary. In
     /// permissive AOT a codegen failure here falls through to
     /// `jitInterpretedCall`; strict AOT rejects the build via
@@ -880,6 +906,9 @@ pub const ResolvedWord = struct {
     /// installing a PIC or an ordinary dispatch. Carries the bound and arity.
     bounded_constraint: ?dispatch_helpers.BoundedConstraint = null,
     bounded_arity: dispatch_helpers.ProtocolArity = .unary,
+    /// True when the callee carries the `generic` marker but is not bounded.
+    /// AOT codegen emits the plain-generic dispatch helper at the call site.
+    is_generic: bool = false,
     /// Diagnostic identity (`satisfies-and-dispatch[<name>]`) baked into
     /// the helper call so word traces, scheduler dumps, and error backtraces
     /// name the bounded site by its constraint. Set whenever `bounded_constraint`
@@ -1875,6 +1904,10 @@ const CompileState = struct {
     /// the `*SatisfiesAndDispatchCombinator` exports.
     satisfies_dispatch_combinator_fn: c.ir_ref = c.IR_UNUSED,
     aot_satisfies_dispatch_combinator_fn: c.ir_ref = c.IR_UNUSED,
+    /// Function ref for `aotTryDispatchGenericOrCall`, emitted at plain
+    /// (non-bounded) generic call sites in AOT mode so a user generic
+    /// dispatches by operand type, falling to its default body on a miss.
+    aot_generic_dispatch_fn: c.ir_ref = c.IR_UNUSED,
     interp_ctx: ?*const Context = null,
     /// Interpreter PIC table for the word being compiled. Each instruction
     /// index maps to a PolymorphicCache recording observed type pairs.
@@ -5446,7 +5479,10 @@ fn compileInstructions(
                             }
                         }
                     } else if (state.aot_mode) {
-                        // AOT mode: direct call by name or interpreter fallback
+                        // AOT mode: direct call by name or interpreter fallback.
+                        // A plain (non-bounded) generic instead routes through the
+                        // dispatch helper so a registered method runs, falling to
+                        // the word's default body on a miss.
                         if (sp.* < effective_in) return IrCodegenError.StackUnderflow;
 
                         try materializeQuotations(state, stack, sp.*);
@@ -5457,7 +5493,11 @@ fn compileInstructions(
                             emitParamValidation(state, eff_ptr);
                         }
 
-                        emitAotWordCall(state, ctx_val, name, resolved, instr.line);
+                        if (resolved.is_generic) {
+                            emitAotGenericDispatch(state, resolved.dispatch_id, resolved.word_id, name, instr.line);
+                        } else {
+                            emitAotWordCall(state, ctx_val, name, resolved, instr.line);
+                        }
 
                         if (exitFallsThrough(state.exit_kind)) {
                             const had_row = sp.* > 0 and stack[0].isRowRegion();
@@ -6547,6 +6587,11 @@ fn emitWordCAotPass(
     else
         c.IR_UNUSED;
 
+    // Always declared: the two-pass codegen may reach a plain generic call
+    // site the pre-scan didn't predict, and an unset reference would let
+    // ir_emit_c emit a phantom LOAD. Cheap when unused.
+    const aot_generic_dispatch_fn = c.ir_const_func(&ctx, c.ir_str(&ctx, "aotTryDispatchGenericOrCall"), proto_3arg);
+
     const pic_dispatch_fn = if (scan_flags.needs_native_call or interp_ctx_param != null)
         c.ir_const_func(&ctx, c.ir_str(&ctx, "jitPicDispatch"), proto_4arg)
     else
@@ -6689,6 +6734,7 @@ fn emitWordCAotPass(
         .validate_params_fn = validate_params_fn,
         .aot_satisfies_dispatch_fn = aot_satisfies_dispatch_fn,
         .aot_satisfies_dispatch_combinator_fn = aot_satisfies_dispatch_combinator_fn,
+        .aot_generic_dispatch_fn = aot_generic_dispatch_fn,
         .pic_table = pic_table,
         .pic_stats = pic_stats_out,
         .aot_fallback_emit_count = aot_fallback_emit_count_out,
@@ -7025,6 +7071,10 @@ pub const AotMetadata = struct {
     runtime_image_mutable_map_slot_count: u32 = 0,
     runtime_image_protocoldescriptor_slot_count: u32 = 0,
     runtime_image_constraintcombinator_slot_count: u32 = 0,
+    /// Count of method dispatch-entry rows serialized into the image. An
+    /// informational tooling affordance; the loader sizes the table from the
+    /// image Header's `dispatch_entry_slot_count`, not from this field.
+    runtime_image_dispatch_entry_slot_count: u32 = 0,
     /// Optional toolchain provenance. An empty slice means the field
     /// was unavailable at build time and must not appear in the
     /// embedded metadata or in `1z inspect` output.
@@ -7121,6 +7171,7 @@ pub fn emitProgramC(
         \\extern int32_t onez_set_interpreter_fallback(void *rt, _Bool allowed);
         \\extern int32_t onez_set_trace_words(void *rt, const char *pattern);
         \\extern int onez_load_runtime_image(void *rt, const void *header, void *typevalue_slots, void *struct_type_slots, void *marker_slots, void *parameter_slots, void *tagged_slots, void *mutable_map_slots, void *protocoldescriptor_slots, void *constraintcombinator_slots);
+        \\extern int onez_replay_method_dispatch(void *rt);
         \\
         \\
     );
@@ -7145,9 +7196,10 @@ pub fn emitProgramC(
                 .never_returns = entry.never_returns,
                 .is_native = entry.is_native,
                 .native_fn_ptr = entry.native_fn_ptr,
-                .dispatch_id = entry.bounded_dispatch_id,
+                .dispatch_id = if (entry.bounded_constraint != null) entry.bounded_dispatch_id else entry.dispatch_id,
                 .bounded_constraint = entry.bounded_constraint,
                 .bounded_arity = entry.bounded_arity,
+                .is_generic = entry.is_generic,
             };
             if (entry.stack_effect) |*eff| {
                 if (stack_effect_mod.hasAnyRowVariable(eff.*)) {
@@ -7515,14 +7567,63 @@ pub fn emitProgramC(
         uncompiled.deinit(allocator);
     }
 
+    // Serialized bytecode for reachable `method{` bodies that did not compile
+    // to native code but can run via the interpreter in a full runtime image,
+    // keyed by quotation_id. The image emitter renders these into the
+    // dispatch-entry table so the loader registers them as interpreter-run
+    // entries. Bytes are allocator-owned for the rest of this function.
+    var interpreter_run_bodies: std.AutoHashMapUnmanaged(u32, []const u8) = .{};
+    defer {
+        var it = interpreter_run_bodies.valueIterator();
+        while (it.next()) |bytes| allocator.free(bytes.*);
+        interpreter_run_bodies.deinit(allocator);
+    }
+    // Set when at least one method body is serialized for interpreter-run
+    // dispatch; forces the interpreter linked so the body has something to run
+    // it (the body would otherwise be unreachable in an interpreter-free auto
+    // build that emitted no other fallbacks).
+    var force_interpreter_linked = false;
+
     // NOTE(ripta): Strict codegen: quotation bodies with inferred effects must compile.
     //              Bodies without inferred effects (row-polymorphic, e.g., `[ call ]`
     //              inside higher-order prelude words) are not yet handled, so this makes
     //              their parent words compilable by inlining the quotation at the call
     //              site. `>quotation`-constructed quotations are not in this set at all.
+    //
+    //              A reachable `method{` body that did not compile is handled
+    //              separately: under a full runtime image with the interpreter
+    //              available it is serialized to run interpreted; otherwise the
+    //              build fails with a method-body-specific diagnostic.
     {
+        const can_link_interpreter = !(interpreter_fallback == .false and lock_interpreter_setting);
         var uncompiled_q: std.ArrayListUnmanaged(UncompiledQuotation) = .{};
+        defer uncompiled_q.deinit(allocator);
         for (quotations) |q| {
+            if (q.is_method_body) {
+                if (q.compiled) continue;
+                if (emit_runtime_image and can_link_interpreter) {
+                    const bytes = serializeQuotationInstructions(q.instructions, allocator) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.NotEncodable => {
+                            try uncompiled_q.append(allocator, .{
+                                .quotation_id = q.quotation_id,
+                                .c_name = q.c_name,
+                                .method_body_reason = .non_serializable,
+                            });
+                            continue;
+                        },
+                    };
+                    try interpreter_run_bodies.put(allocator, q.quotation_id, bytes);
+                    force_interpreter_linked = true;
+                } else {
+                    try uncompiled_q.append(allocator, .{
+                        .quotation_id = q.quotation_id,
+                        .c_name = q.c_name,
+                        .method_body_reason = if (!emit_runtime_image) .needs_runtime_image else .interpreter_locked,
+                    });
+                }
+                continue;
+            }
             if (!q.compiled and q.inferred_effect != null) {
                 try uncompiled_q.append(allocator, .{
                     .quotation_id = q.quotation_id,
@@ -7532,10 +7633,8 @@ pub fn emitProgramC(
         }
         if (uncompiled_q.items.len > 0) {
             diagnostics.uncompiled_quotations = try allocator.dupe(UncompiledQuotation, uncompiled_q.items);
-            uncompiled_q.deinit(allocator);
             return error.UncompiledQuotations;
         }
-        uncompiled_q.deinit(allocator);
     }
 
     // Collect prelude compilation stats with failure reasons.
@@ -7691,6 +7790,7 @@ pub fn emitProgramC(
     try out.appendSlice(allocator, "static inline int32_t onez_push_mutable_map_slot(uintptr_t ctx, uintptr_t slot) { return jitPushMutableMapSlot(ctx, slot); }\n");
     try out.appendSlice(allocator, "extern int32_t aotSatisfiesAndDispatch(uintptr_t ctx, uintptr_t dispatch_id, uintptr_t slot_idx, uintptr_t arity, uintptr_t line);\n");
     try out.appendSlice(allocator, "extern int32_t aotSatisfiesAndDispatchCombinator(uintptr_t ctx, uintptr_t dispatch_id, uintptr_t slot_idx, uintptr_t arity, uintptr_t line);\n");
+    try out.appendSlice(allocator, "extern int32_t aotTryDispatchGenericOrCall(uintptr_t ctx, uintptr_t dispatch_id, uintptr_t word_id);\n");
     try out.appendSlice(allocator, "\n");
 
     // 4a. Forward declarations (only for successfully compiled words)
@@ -7831,7 +7931,12 @@ pub fn emitProgramC(
     // image emission, so the image emitter can pick metadata-only vs
     // full runtime image based on the resolved class.
     const interpreter_callbacks_emitted = aot_fallback_emit_count > 0;
-    const interpreter_free = switch (interpreter_fallback) {
+    // A serialized interpreter-run method body needs the interpreter linked to
+    // execute it, so it overrides an otherwise interpreter-free auto build. It
+    // is only ever set when the interpreter can be linked (never under
+    // `--interpreter-fallback=false --lock-interpreter-setting`), so this never
+    // contradicts a locked-off setting.
+    const interpreter_free = !force_interpreter_linked and switch (interpreter_fallback) {
         .true => false,
         .false => lock_interpreter_setting,
         .auto => !interpreter_callbacks_emitted,
@@ -7855,6 +7960,16 @@ pub fn emitProgramC(
         const manifest = image_manifest orelse return IrCodegenError.CompilationFailed;
         const collection = if (image_collection) |*coll| coll else return IrCodegenError.CompilationFailed;
 
+        // Map each word's dispatch id to its name so the image's dispatch-entry
+        // rows can carry the generic word name; the loader replays it into the
+        // runtime name -> dispatch_id map. Built from the post-freeze word list
+        // because user generics are no longer in the dictionary at this point.
+        var dispatch_id_names: std.AutoHashMapUnmanaged(u32, []const u8) = .{};
+        defer dispatch_id_names.deinit(allocator);
+        for (words) |w| {
+            if (w.dispatch_id != 0) try dispatch_id_names.put(allocator, w.dispatch_id, w.name);
+        }
+
         const stats = aot_image_emit_mod.emitImageCFromCollection(
             &out,
             allocator,
@@ -7863,6 +7978,9 @@ pub fn emitProgramC(
             &image_word_lookup,
             collection,
             .{ .metadata_only = want_metadata_only },
+            &quotation_id_map,
+            &dispatch_id_names,
+            &interpreter_run_bodies,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // The freeze classifier already concluded each
@@ -7892,6 +8010,7 @@ pub fn emitProgramC(
         meta.runtime_image_mutable_map_slot_count = stats.mutable_map_slot_count;
         meta.runtime_image_protocoldescriptor_slot_count = stats.protocoldescriptor_slot_count;
         meta.runtime_image_constraintcombinator_slot_count = stats.constraintcombinator_slot_count;
+        meta.runtime_image_dispatch_entry_slot_count = stats.dispatch_entry_slot_count;
         meta.runtime_image_parameter_slot_count = stats.parameter_slot_count;
         meta.runtime_image_tagged_slot_count = stats.tagged_slot_count;
     }
@@ -8215,6 +8334,21 @@ pub fn emitProgramC(
         try out.appendSlice(allocator, ");\n");
     }
 
+    // Replay the image's method dispatch entries now that both the image
+    // surfaces (modules, typevalue slots) and the quotation-function table
+    // are in place. Each entry's compiled body resolves through the
+    // just-registered quotation table.
+    if ((meta.runtime_image_present or meta.metadata_image_present) and quotations.len > 0) {
+        try out.appendSlice(allocator,
+            \\    if (onez_replay_method_dispatch(rt) != 0) {
+            \\        onez_print_error(rt);
+            \\        onez_deinit(rt);
+            \\        return 1;
+            \\    }
+            \\
+        );
+    }
+
     var id_buf: [20]u8 = undefined;
     const id_str = std.fmt.bufPrint(&id_buf, "{d}", .{entry_word_id}) catch unreachable;
 
@@ -8308,6 +8442,11 @@ fn emitAotMetadata(
         const wc_str = std.fmt.bufPrint(&num_buf, "{d}", .{meta.runtime_image_word_count}) catch unreachable;
         try out.appendSlice(allocator, "    \"runtime-image-word-count=");
         try out.appendSlice(allocator, wc_str);
+        try out.appendSlice(allocator, "\\n\"\n");
+
+        const de_str = std.fmt.bufPrint(&num_buf, "{d}", .{meta.runtime_image_dispatch_entry_slot_count}) catch unreachable;
+        try out.appendSlice(allocator, "    \"runtime-image-dispatch-entry-count=");
+        try out.appendSlice(allocator, de_str);
         try out.appendSlice(allocator, "\\n\"\n");
     }
 
@@ -9007,6 +9146,28 @@ fn emitSatisfiesAndDispatch(
     emitCallbackPostCheck(state, call_result, state.error_propagate_status, null, .none);
 }
 
+/// Emit the plain-generic dispatch helper at an AOT call site: try the
+/// dispatch table for `dispatch_id` against the operand type(s), and on a miss
+/// run the generic's default body (the compiled word registered under
+/// `word_id`). One call, no call-site branch -- the helper handles both paths.
+fn emitAotGenericDispatch(
+    state: *CompileState,
+    dispatch_id: u32,
+    word_id: u32,
+    name: []const u8,
+    line: usize,
+) void {
+    if (state.aot_generic_dispatch_fn == c.IR_UNUSED) return;
+    const ctx_val = state.preloaded_ctx_val;
+    var args = [_]c.ir_ref{
+        ctx_val,
+        c.ir_const_addr(state.ctx, dispatch_id),
+        c.ir_const_addr(state.ctx, word_id),
+    };
+    const call_result = c._ir_CALL_N(state.ctx, c.IR_I32, state.aot_generic_dispatch_fn, args.len, &args);
+    emitCallbackPostCheck(state, call_result, call_result, null, .{ .named = .{ .name = name, .line = line } });
+}
+
 /// AOT counterpart of emitSatisfiesAndDispatch. Looks up the protocol
 /// descriptor's slot index and emits a 5-arg call to `aotSatisfiesAndDispatch`,
 /// which dereferences the slot at runtime to get the descriptor. This avoids
@@ -9211,6 +9372,40 @@ export fn jitSatisfiesAndDispatch(
 /// AOT counterpart of jitSatisfiesAndDispatch. Looks up the protocol descriptor
 /// through the runtime-image slot table and dispatches the concrete-type method.
 /// Slot-indexed so the AOT binary does not bake process-local pointers.
+/// Plain (non-bounded) generic dispatch in compiled code. Tries the dispatch
+/// table for a method matching the operand type(s); on a hit it runs the
+/// method and returns ok. On a miss it runs the generic's own default body --
+/// the compiled function registered under `word_id_raw` -- mirroring the
+/// interpreter's "dispatch, else fall through to the body" behavior for a word
+/// carrying the `generic` marker. Keeps user generics dispatching under AOT
+/// where the call site would otherwise call the default body directly.
+export fn aotTryDispatchGenericOrCall(
+    ctx_raw: usize,
+    dispatch_id_raw: usize,
+    word_id_raw: usize,
+) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const dispatched = dispatch_helpers.tryDispatchGenericById(ctx, @intCast(dispatch_id_raw), null) catch |err| {
+        ctx.jit_pending_error = err;
+        return 2;
+    };
+    if (dispatched) return 0;
+
+    // Dispatch missed: run the generic's default body, the compiled function
+    // registered under its word_id.
+    const entry = ctx.jit_dispatch.get(@intCast(word_id_raw)) orelse return 1;
+    const code_ptr = entry.code_ptr orelse return 1;
+    const func: CompiledFn = @ptrCast(@alignCast(code_ptr));
+    var jit_ctx = JitContext{
+        .items_ptr = ctx.stack.items.items.ptr,
+        .sp_ptr = &ctx.stack.items.items.len,
+        .capacity = ctx.stack.items.capacity,
+        .ctx = ctx,
+    };
+    return func(&jit_ctx);
+}
+
 export fn aotSatisfiesAndDispatch(
     ctx_raw: usize,
     dispatch_id_raw: usize,
@@ -14069,6 +14264,7 @@ test "emitAotMetadata renders runtime-image fields when present" {
     meta.runtime_image_format_version = 2;
     meta.runtime_image_blob_present = true;
     meta.runtime_image_word_count = 42;
+    meta.runtime_image_dispatch_entry_slot_count = 3;
 
     try emitAotMetadata(testing.allocator, &out, meta, true, classifyArtifact(true, .full_runtime));
 
@@ -14076,6 +14272,7 @@ test "emitAotMetadata renders runtime-image fields when present" {
     try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-format-version=2\\n") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-blob-present=yes\\n") != null);
     try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-word-count=42\\n") != null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-dispatch-entry-count=3\\n") != null);
 }
 
 test "emitAotMetadata omits runtime-image conditional fields when absent" {
@@ -14091,6 +14288,7 @@ test "emitAotMetadata omits runtime-image conditional fields when absent" {
     try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-format-version=") == null);
     try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-blob-present=") == null);
     try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-word-count=") == null);
+    try testing.expect(std.mem.indexOf(u8, out.items, "runtime-image-dispatch-entry-count=") == null);
 }
 
 test "emitAotMetadata renders blob-present=no with non-zero word-count" {
@@ -14282,7 +14480,7 @@ test "aotSatisfiesAndDispatch dispatches through a populated slot table" {
     };
     try ctx.registerDispatch(
         .{ .dispatch_id = did, .type_a = fixnum_tv.descriptor.?, .type_b = ctx.getDispatchUnarySentinel().descriptor.? },
-        .{ .body = .{ .quotation = body } },
+        .{ .body = .{ .quotation = .{ .instructions = body } } },
         false,
     );
 

@@ -21,6 +21,7 @@ const aot_image_emit = @import("aot_image_emit.zig");
 const instruction_bytecode = @import("instruction_bytecode.zig");
 const container_backing = @import("container_backing.zig");
 const Context = @import("context.zig").Context;
+const dispatch_mod = @import("dispatch.zig");
 const dictionary_mod = @import("dictionary.zig");
 const WordProvenance = dictionary_mod.WordProvenance;
 const markers_mod = @import("primitives/markers.zig");
@@ -276,6 +277,35 @@ pub const ConstraintCombinatorDescription = extern struct {
     elements: ?[*]const CombinatorElement,
 };
 
+/// Reserved type-slot sentinels in a dispatch-entry row, mirroring the
+/// `ONEZ_DISPATCH_TYPE_*` C macros. A real type references the 1-based
+/// typevalue slot table; these stand in for the dispatch keys'
+/// synthetic sentinel descriptors, which carry no typevalue slot.
+pub const dispatch_type_unary: u32 = 0xFFFFFFFF;
+pub const dispatch_type_any: u32 = 0xFFFFFFFE;
+
+/// Zig mirror of `onez_image_dispatch_entry_description_t`. One row per
+/// reachable user `.quotation` method dispatch entry. The loader
+/// resolves `type_a_slot` / `type_b_slot` through the typevalue slot
+/// table (or the reserved sentinels above), the body through the
+/// quotation-function table by `quotation_id`, and the defining module
+/// by name, then replays the entry into `ctx.dispatch`.
+pub const DispatchEntryDescription = extern struct {
+    dispatch_id: u32,
+    type_a_slot: u32,
+    type_b_slot: u32,
+    quotation_id: u32,
+    module_name: ?[*]const u8,
+    module_name_len: u32,
+    generic_name: ?[*]const u8,
+    generic_name_len: u32,
+    /// Interpreter-run method body bytecode for a body that did not compile to
+    /// a native function, or null when the body compiled (resolved through the
+    /// quotation-function table by `quotation_id` instead).
+    body_bytecode: ?[*]const u8,
+    body_bytecode_len: u32,
+};
+
 pub const Header = extern struct {
     format_version: u32,
     module_count: u32,
@@ -291,6 +321,7 @@ pub const Header = extern struct {
     mutable_map_slot_count: u32,
     protocoldescriptor_slot_count: u32,
     constraintcombinator_slot_count: u32,
+    dispatch_entry_slot_count: u32,
     modules: ?[*]const Module,
     words: ?[*]const Word,
     markers: ?[*]const Marker,
@@ -304,6 +335,7 @@ pub const Header = extern struct {
     mutable_map_descriptions: ?[*]const MutableMapDescription,
     protocoldescriptor_descriptions: ?[*]const ProtocolDescriptorDescription,
     constraintcombinator_descriptions: ?[*]const ConstraintCombinatorDescription,
+    dispatch_entry_descriptions: ?[*]const DispatchEntryDescription,
 };
 
 /// Slot table type matching the C declaration:
@@ -456,6 +488,12 @@ pub fn loadIntoContext(
     ctx.image_protocoldescriptor_slot_count = header.protocoldescriptor_slot_count;
     ctx.image_constraintcombinator_slots = slots.constraint_combinators;
     ctx.image_constraintcombinator_slot_count = header.constraintcombinator_slot_count;
+
+    // Stash the method-dispatch replay table; the actual replay runs in
+    // `replayMethodDispatch` after the quotation-function table is
+    // registered, which happens after this loader pass.
+    ctx.image_dispatch_entry_descriptions = @ptrCast(header.dispatch_entry_descriptions);
+    ctx.image_dispatch_entry_count = header.dispatch_entry_slot_count;
 
     // Combinator slots populate after both protocol and typevalue slots are
     // patched: a `.type` element indexes the typevalue slot table, a
@@ -1391,6 +1429,109 @@ fn lookupSlot(
     return slot_table[slot_index];
 }
 
+/// Resolve a serialized dispatch type-slot value to the
+/// `*const TypeDescriptor` the dispatch key needs. The reserved sentinels
+/// map to the dispatch table's synthetic unary/wildcard descriptors; a
+/// 1-based slot resolves through the typevalue slot table; 0 or a missing
+/// slot yields null so the caller skips the row rather than registering a
+/// malformed key.
+fn resolveDispatchTypeDescriptor(
+    ctx: *Context,
+    slots: ?SlotTable,
+    slot_count: u32,
+    slot: u32,
+) LoaderError!?*const value_mod.TypeDescriptor {
+    if (slot == dispatch_type_unary) return ctx.getDispatchUnarySentinel().descriptor.?;
+    if (slot == dispatch_type_any) return ctx.getDispatchAnySentinel().descriptor.?;
+    const tv = (try lookupSlot(slots, slot_count, slot)) orelse return null;
+    return tv.descriptor;
+}
+
+/// Replay the freeze-time method dispatch entries into `ctx.dispatch`.
+///
+/// Runs after `loadIntoContext` stashed the table and populated the
+/// typevalue slots and module surface, and after the quotation-function
+/// table is registered, so each row's body resolves to its compiled
+/// function pointer. Each row keys `registerDispatch` on its serialized
+/// `dispatch_id` verbatim -- the same id compiled call sites bake -- so a
+/// replayed method resolves at exactly the dispatch key a compiled call
+/// site uses. A row whose types, body, or defining module fails to resolve
+/// is skipped rather than aborting the whole replay.
+pub fn replayMethodDispatch(ctx: *Context) LoaderError!void {
+    const count = ctx.image_dispatch_entry_count;
+    if (count == 0) return;
+    const rows_raw = ctx.image_dispatch_entry_descriptions orelse return;
+    const fns = ctx.aot_quotation_fns orelse return;
+    const rows: [*]const DispatchEntryDescription = @ptrCast(@alignCast(rows_raw));
+
+    const slots = ctx.image_typevalue_slots;
+    const slot_count = ctx.image_typevalue_slot_count;
+
+    var i: u32 = 0;
+    while (i < count) : (i += 1) {
+        const row = rows[i];
+
+        const type_a = (try resolveDispatchTypeDescriptor(ctx, slots, slot_count, row.type_a_slot)) orelse continue;
+        const type_b = (try resolveDispatchTypeDescriptor(ctx, slots, slot_count, row.type_b_slot)) orelse continue;
+
+        if (row.quotation_id >= fns.size) continue;
+        // A body resolves either to a compiled native function (the common
+        // case) or, when it did not compile, to interpreter-run bytecode the
+        // row carries (full runtime image only). Register the bytecode with a
+        // null code_ptr so the dispatcher runs it through the interpreter. A
+        // row with neither is skipped, as before.
+        var body_instructions: []const value_mod.Instruction = &.{};
+        const code_ptr: ?*const anyopaque = fns.table[row.quotation_id] orelse blk: {
+            const bc_ptr = row.body_bytecode orelse continue;
+            if (row.body_bytecode_len == 0) continue;
+            const bytes = bc_ptr[0..row.body_bytecode_len];
+            body_instructions = instruction_bytecode.deserializeQuotationInstructions(bytes, ctx.quotationAllocator()) catch
+                return LoaderError.OutOfMemory;
+            break :blk null;
+        };
+
+        const module: ?*const value_mod.Module = if (row.module_name) |name_ptr| blk: {
+            const name = nameSlice(name_ptr, row.module_name_len);
+            const cached = ctx.module_cache_value.map.get(name) orelse break :blk null;
+            break :blk switch (cached) {
+                .module => |m| m,
+                else => null,
+            };
+        } else null;
+
+        if (row.generic_name) |gname_ptr| {
+            const gname = nameSlice(gname_ptr, row.generic_name_len);
+            ctx.aot_generic_dispatch_ids.put(ctx.allocator, gname, row.dispatch_id) catch
+                return LoaderError.OutOfMemory;
+        }
+
+        // dispatch_id consistency invariant: the row carries the freeze-time
+        // dispatch_id verbatim and the key reuses it directly. The loader never
+        // re-runs the monotonic `next_dispatch_id` counter, so a replayed
+        // entry's dispatch_id equals the id a compiled call site bakes as a u32
+        // literal for the same generic; otherwise dispatch would silently
+        // misroute.
+        const key = dispatch_mod.DispatchKey{
+            .dispatch_id = row.dispatch_id,
+            .type_a = type_a,
+            .type_b = type_b,
+        };
+        std.debug.assert(key.dispatch_id == row.dispatch_id);
+        const entry = dispatch_mod.DispatchEntry{
+            .body = .{ .quotation = .{ .instructions = body_instructions, .code_ptr = code_ptr } },
+            .source_module = module,
+        };
+        // Fill gaps only: in interpreter-linked AOT the prelude reload already
+        // registers its methods (with working bytecode bodies), so replay must
+        // not clobber them with a compiled code_ptr body. A duplicate key means
+        // the method is already live; keep it.
+        ctx.registerDispatch(key, entry, false) catch |err| switch (err) {
+            error.DuplicateMethod => {},
+            else => return LoaderError.OutOfMemory,
+        };
+    }
+}
+
 fn replaceWordBodyWithTypeValuePush(
     ctx: *Context,
     header: *const Header,
@@ -1685,6 +1826,8 @@ fn emptyHeader() Header {
         .protocoldescriptor_descriptions = null,
         .constraintcombinator_slot_count = 0,
         .constraintcombinator_descriptions = null,
+        .dispatch_entry_slot_count = 0,
+        .dispatch_entry_descriptions = null,
     };
 }
 
