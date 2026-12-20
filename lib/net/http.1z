@@ -5,7 +5,7 @@ use "os/path" ;
 use "mimetype" ;
 use "net/server" ;
 
-EMalformedRequest: [ malformed-request: ] ;
+EMalformedRequest: ( -- err: symbol ) [ malformed-request: ] ;
 
 request: struct{ method path version headers } ;
 
@@ -43,7 +43,7 @@ read-request: ( stream -- request ) [
 
 response: struct{ status reason headers body } ;
 
-status-reasons: H{
+status-reasons: ( -- reasons: hash ) H{
   "100" "Continue" "101" "Switching Protocols"
   "200" "OK" "201" "Created" "202" "Accepted" "204" "No Content" "206" "Partial Content"
   "301" "Moved Permanently" "302" "Found" "304" "Not Modified" "307" "Temporary Redirect" "308" "Permanent Redirect"
