@@ -46,11 +46,9 @@ const sequences_mod = @import("primitives/sequences.zig");
 const control = @import("primitives/control.zig");
 const dispatch_helpers = @import("primitives/dispatch_helpers.zig");
 const markers_mod = @import("primitives/markers.zig");
-const data_structures = @import("primitives/data_structures.zig");
-const associative = @import("primitives/associative.zig");
-const stack_prims = @import("primitives/stack.zig");
 const WordDefinition = @import("dictionary.zig").WordDefinition;
-const NativeFn = @import("dictionary.zig").NativeFn;
+
+const aot_wrappers = @import("aot_native_wrappers.zig");
 const AotQuotationDesc = @import("aot_freeze.zig").AotQuotationDesc;
 
 pub const IrCodegenError = error{
@@ -1147,6 +1145,26 @@ fn emitBoxPayload(
     c._ir_STORE(ctx, payload_addr, val);
 }
 
+/// Store a tag and a slice (ptr + len) payload into a Value at dest_addr.
+/// Used to construct string/symbol literal Values inline from a static
+/// pointer and length, with no heap allocation.
+fn emitBoxSlice(
+    ctx: *c.ir_ctx,
+    dest_addr: c.ir_ref,
+    tag_offset_const: c.ir_ref,
+    payload_offset_const: c.ir_ref,
+    slice_len_offset_const: c.ir_ref,
+    tag_const: c.ir_ref,
+    ptr_val: c.ir_ref,
+    len_val: c.ir_ref,
+) void {
+    emitBoxTag(ctx, dest_addr, tag_offset_const, tag_const);
+    const ptr_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), dest_addr, payload_offset_const);
+    c._ir_STORE(ctx, ptr_addr, ptr_val);
+    const len_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), dest_addr, slice_len_offset_const);
+    c._ir_STORE(ctx, len_addr, len_val);
+}
+
 /// Result of numeric tag validation: the loaded tag and per-type booleans.
 const NumericValidation = struct {
     is_fixnum: c.ir_ref,
@@ -1956,6 +1974,10 @@ const CompileState = struct {
     /// instead of baked function pointer addresses (ir_const_addr). This is
     /// required for AOT C emission where addresses are not known at compile time.
     aot_mode: bool = false,
+    /// True when the build targets a freestanding triple. Native word calls
+    /// then route through `jitNativeWordCall` instead of the direct `onez_n_*`
+    /// wrapper symbols, which are exported by the hosted runtime only.
+    freestanding: bool = false,
     /// Set of compiled word names available in AOT mode. Used to decide whether
     /// a compound word call can be a direct function call or must fall through
     /// to `jitInterpretedCall` (permissive AOT only; strict AOT rejects the
@@ -4177,6 +4199,68 @@ fn compileInstructions(
                     sp.* += 1;
                 } else if (val == .boolean) {
                     stack[sp.*] = .{ .bool_ref = c.ir_const_bool(ctx, val.boolean) };
+                    sp.* += 1;
+                } else if (state.aot_mode and (val == .string or val == .symbol) and state.aot_string_literals != null) {
+                    // Construct the string- or symbol-literal Value directly at
+                    // its destination slot: write the tag, the slice pointer,
+                    // and the length via ValueLayout offsets. The slice payload
+                    // points at the `onez_lit_N` static const char[] emitted in
+                    // the C preamble, so there is no boundary crossing and no
+                    // per-literal allocation -- the body lives in the binary's
+                    // read-only section. This shifts ownership: the literal's
+                    // backing memory now outlives its containing context rather
+                    // than living in the per-context arena. That is safe because
+                    // strings and symbols are both immutable and any operation
+                    // needing an owned mutable copy already round-trips through
+                    // an explicit conversion; nothing frees a string or symbol
+                    // Value's slice. A symbol Value is structurally identical to
+                    // a string Value -- same slice payload at the same offsets,
+                    // only the tag differs -- so the same construction applies.
+                    const lits = state.aot_string_literals.?;
+                    const str_data = if (val == .string) val.string else val.symbol;
+                    const lit_id = lits.items.len;
+
+                    // The slice pointer is stored into a `uintptr_t` slot, and
+                    // the C backend never casts a stored value. Build the symbol
+                    // reference as the C expression `(uintptr_t)onez_lit_N` so
+                    // the emitted store carries an explicit cast and the array
+                    // (`const char[]`) does not trip `-Wint-conversion`. The C
+                    // emitter prints a func const's name verbatim, which is how
+                    // the bare `onez_lit_N` reference works elsewhere.
+                    var sym_buf: [48]u8 = undefined;
+                    const sym_name = std.fmt.bufPrint(&sym_buf, "(uintptr_t)onez_lit_{d}", .{lit_id}) catch unreachable;
+                    const sym_ref = c.ir_const_func(ctx, c.ir_strl(ctx, &sym_buf, sym_name.len), 0);
+                    const len_const = c.ir_const_addr(ctx, str_data.len);
+
+                    // Derive the destination from a fresh items_ptr load rather
+                    // than the cached base. A compiled loop body that contains a
+                    // reallocating call is emitted once but re-entered after the
+                    // back-edge refreshes the stack pointer; the cached base is
+                    // the pre-loop value and would be stale on the second
+                    // iteration. The fresh load is not CSE'd across the
+                    // back-edge call barrier, so each iteration writes to the
+                    // live buffer.
+                    const dest_off = c.ir_const_addr(ctx, sp.* * ValueLayout.value_size);
+                    const dest_addr = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), liveBaseAddr(state).base_addr, dest_off);
+                    const slice_len_offset_const = c.ir_const_addr(ctx, ValueLayout.slice_len_offset);
+                    emitBoxSlice(
+                        ctx,
+                        dest_addr,
+                        state.tag_offset_const,
+                        state.payload_offset_const,
+                        slice_len_offset_const,
+                        if (val == .string) emitTagConst(ctx, .string) else emitTagConst(ctx, .symbol),
+                        sym_ref,
+                        len_const,
+                    );
+
+                    // Record the literal so the C preamble emits its static array.
+                    lits.append(std.heap.page_allocator, .{
+                        .data = str_data,
+                        .is_symbol = val == .symbol,
+                    }) catch {};
+
+                    stack[sp.*] = .{ .raw_at_slot = sp.* };
                     sp.* += 1;
                 } else if (state.aot_mode and (val == .string or val == .symbol)) {
                     // In AOT mode, string/symbol literals can't be baked as
@@ -6518,8 +6602,9 @@ pub fn emitWordCAot(
     slot_maps: ?*const AotImageSlotMaps,
     emit_slot_table_literals: bool,
     source_file: ?[]const u8,
+    freestanding: bool,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
-    return emitWordCAotWithCName(instructions, input_count, output_count, name, null, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, reason_out, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out, slot_maps, emit_slot_table_literals, source_file);
+    return emitWordCAotWithCName(instructions, input_count, output_count, name, null, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, reason_out, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out, slot_maps, emit_slot_table_literals, source_file, freestanding);
 }
 
 /// Like emitWordCAot but with a pre-mangled C function name override.
@@ -6549,15 +6634,16 @@ fn emitWordCAotWithCName(
     slot_maps: ?*const AotImageSlotMaps,
     emit_slot_table_literals: bool,
     source_file: ?[]const u8,
+    freestanding: bool,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
     var reason: ?NotCompilableReason = null;
-    const discovered = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, null, &reason, quotation_id_map, pic_table, interp_ctx, null, null, null, slot_maps, emit_slot_table_literals, source_file) catch |err| {
+    const discovered = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, null, &reason, quotation_id_map, pic_table, interp_ctx, null, null, null, slot_maps, emit_slot_table_literals, source_file, freestanding) catch |err| {
         if (reason_out) |ro| ro.* = reason;
         return err;
     };
     if (discovered.body) |b| allocator.free(b);
     reason = null;
-    const result = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, discovered.peak_stack_depth, &reason, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out, slot_maps, emit_slot_table_literals, source_file) catch |err| {
+    const result = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, discovered.peak_stack_depth, &reason, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out, slot_maps, emit_slot_table_literals, source_file, freestanding) catch |err| {
         if (reason_out) |ro| ro.* = reason;
         return err;
     };
@@ -6594,6 +6680,7 @@ fn emitWordCAotPass(
     slot_maps: ?*const AotImageSlotMaps,
     emit_slot_table_literals: bool,
     source_file: ?[]const u8,
+    freestanding: bool,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)!EmitWordCAotPassResult {
     ValueLayout.ensureInit();
 
@@ -6862,6 +6949,7 @@ fn emitWordCAotPass(
         .append_word_trace_frame_fn = c.IR_UNUSED,
         .append_builtin_trace_frame_fn = c.IR_UNUSED,
         .aot_mode = true,
+        .freestanding = freestanding,
         .aot_compiled_names = aot_compiled_names,
         .aot_proto_1arg = proto_1arg,
         .aot_proto_2arg = proto_2arg,
@@ -7440,6 +7528,7 @@ pub fn emitProgramC(
             slot_maps_ptr,
             emit_slot_table_literals,
             w.source_file,
+            meta.freestanding,
         ) catch |err| {
             if (reason) |r| {
                 try failure_reasons.put(allocator, w.name, r);
@@ -7481,6 +7570,7 @@ pub fn emitProgramC(
             slot_maps_ptr,
             emit_slot_table_literals,
             q.source_file,
+            meta.freestanding,
         ) catch continue;
         allocator.free(trial);
         try compilable_quotation_ids.put(allocator, q.quotation_id, {});
@@ -7546,6 +7636,7 @@ pub fn emitProgramC(
             slot_maps_ptr,
             emit_slot_table_literals,
             w.source_file,
+            meta.freestanding,
         ) catch |err| switch (err) {
             error.NotCompilable => continue,
             else => return err,
@@ -7589,6 +7680,7 @@ pub fn emitProgramC(
             slot_maps_ptr,
             emit_slot_table_literals,
             q.source_file,
+            meta.freestanding,
         ) catch |err| switch (err) {
             error.NotCompilable => continue,
             else => return err,
@@ -7868,7 +7960,7 @@ pub fn emitProgramC(
     try out.appendSlice(allocator, "extern int32_t jitPicTopTagsMatch(uintptr_t ctx, uintptr_t tag_a, uintptr_t tag_b);\n");
     try out.appendSlice(allocator, "extern int32_t jitPicDispatch(uintptr_t ctx, uintptr_t word_id, uintptr_t tag_a, uintptr_t tag_b);\n");
     try out.appendSlice(allocator, "extern int32_t jitNativeWordCall(uintptr_t ctx, uintptr_t word_id, uintptr_t line);\n");
-    try out.appendSlice(allocator, aot_direct_native_externs);
+    try out.appendSlice(allocator, aot_wrappers.registry_wrapper_externs);
     try out.appendSlice(allocator, "extern int32_t jitRefreshStack(uintptr_t jit_ctx);\n");
     try out.appendSlice(allocator, "extern int32_t jitRetainSlot(uintptr_t value_ptr);\n");
     try out.appendSlice(allocator, "extern int32_t jitReleaseSlot(uintptr_t value_ptr);\n");
@@ -9167,14 +9259,25 @@ fn emitInlineDispatchTableCheck(
 fn emitNativeWordCall(state: *CompileState, ctx_val: c.ir_ref, name: []const u8, resolved: ResolvedWord, line: usize) void {
     const ictx = state.ctx;
     if (state.aot_mode) {
-        // Concrete-arity container natives compile to a direct call into a
-        // linked wrapper symbol instead of the runtime-resolving
-        // `jitNativeWordCall`, so they emit no interpreter fallback.
-        if (aotDirectWrapperSymbol(name)) |symbol| {
-            const callee_fn = c.ir_const_func(ictx, c.ir_str(ictx, symbol.ptr), state.aot_proto_1arg);
-            const call_result = c._ir_CALL_1(ictx, c.IR_I32, callee_fn, ctx_val);
-            emitCallbackPostCheck(state, call_result, state.error_propagate_status, if (resolved.never_returns) state.error_propagate_status else null, .none);
-            return;
+        // Non-generic natives compile to a direct call into their generated wrapper
+        // symbol instead of the runtime-resolving `jitNativeWordCall`, so they emit no
+        // interpreter fallback. `registryWrapperSymbol` returns null for a generic
+        // native, whose slow path must keep routing through `jitNativeWordCall` so
+        // generic dispatch fires for uncached operand types. The wrapper takes the
+        // call-site line so it can rebuild the native's call frame for error reporting.
+        //
+        // The `onez_n_*` wrapper symbols are exported by the hosted runtime only, so a
+        // freestanding build routes every native through `jitNativeWordCall`, whose
+        // freestanding export implements the supported set in `callFreestandingNative`
+        // and errors on the rest.
+        if (!state.freestanding) {
+            if (aot_wrappers.registryWrapperSymbol(name)) |symbol| {
+                const callee_fn = c.ir_const_func(ictx, c.ir_str(ictx, symbol.ptr), state.aot_proto_2arg);
+                const line_arg = c.ir_const_addr(ictx, line);
+                const call_result = c._ir_CALL_2(ictx, c.IR_I32, callee_fn, ctx_val, line_arg);
+                emitCallbackPostCheck(state, call_result, state.error_propagate_status, if (resolved.never_returns) state.error_propagate_status else null, .none);
+                return;
+            }
         }
         const word_id_const = c.ir_const_addr(ictx, resolved.word_id);
         const line_const = c.ir_const_addr(ictx, line);
@@ -9748,80 +9851,6 @@ export fn jitPicTopTagsMatch(ctx_raw: usize, tag_a_raw: usize, tag_b_raw: usize)
     const actual_b = @intFromEnum(std.meta.activeTag(items[items.len - 1]));
     return if (actual_a == tag_a_raw and actual_b == tag_b_raw) 1 else 0;
 }
-
-/// A native word that AOT codegen invokes through a directly-linked
-/// `callconv(.c)` wrapper rather than the runtime-resolving
-/// `jitNativeWordCall`. The wrapper calls the same native the interpreter
-/// uses, so the emitted call carries no interpreter fallback and survives the
-/// zero-fallback interpreter-free class, where the dispatch table the word_id
-/// lookup needs is stripped from the binary. Covers the concrete-arity
-/// container construction, mutation, and access natives plus the runtime-depth
-/// indexed stack ops; each is a plain native that does its own internal type
-/// handling and bounds checking, so a direct call is complete on its own.
-const AotDirectNative = struct {
-    name: []const u8,
-    symbol: []const u8,
-    func: NativeFn,
-};
-
-const aot_direct_natives = [_]AotDirectNative{
-    .{ .name = "make-mutable-map", .symbol = "onez_native_make_mutable_map", .func = data_structures.nativeMakeMutableMap },
-    .{ .name = "make-vector", .symbol = "onez_native_make_vector", .func = data_structures.nativeMakeVector },
-    .{ .name = "@set!", .symbol = "onez_native_at_set_mut", .func = data_structures.nativeAtSetMut },
-    .{ .name = "@set", .symbol = "onez_native_at_set", .func = associative.nativeAtSet },
-    .{ .name = "@get", .symbol = "onez_native_at_get", .func = associative.nativeAtGet },
-    // `drop` over an opaque row region pops one live value through the native
-    // and keeps the row, so the call must link without a fallback too.
-    .{ .name = "drop", .symbol = "onez_native_drop", .func = stack_prims.nativeDrop },
-    // Runtime-depth indexed stack ops: codegen emits these against the live
-    // stack when the depth is not a folded literal (e.g. `drop-at` -> `<rot-n`).
-    .{ .name = "<rot-n", .symbol = "onez_native_rot_up", .func = stack_prims.nativeRotUp },
-    .{ .name = "rot-n>", .symbol = "onez_native_rot_down", .func = stack_prims.nativeRotDown },
-    .{ .name = "pick-n", .symbol = "onez_native_pick_n", .func = stack_prims.nativePickN },
-    .{ .name = "nip-n", .symbol = "onez_native_nip_n", .func = stack_prims.nativeNipN },
-};
-
-/// The AOT-direct wrapper symbol for `name`, or null if the word is not in the
-/// directly-linked set and must route through `jitNativeWordCall`.
-fn aotDirectWrapperSymbol(name: []const u8) ?[]const u8 {
-    for (aot_direct_natives) |entry| {
-        if (std.mem.eql(u8, entry.name, name)) return entry.symbol;
-    }
-    return null;
-}
-
-/// Build the wrapper body for one AOT-direct native. Mirrors `jitNativeCall`:
-/// cast the raw context, call the native, and map a Zig error into the
-/// standard i32 status code so `emitCallbackPostCheck` can propagate it.
-fn AotDirectWrapper(comptime func: NativeFn) type {
-    return struct {
-        fn call(ctx_raw: usize) callconv(.c) i32 {
-            if (ctx_raw == 0) return 1;
-            const ctx: *Context = @ptrFromInt(ctx_raw);
-            func(ctx) catch |err| {
-                ctx.jit_pending_error = err;
-                return 2;
-            };
-            return 0;
-        }
-    };
-}
-
-comptime {
-    for (aot_direct_natives) |entry| {
-        @export(&AotDirectWrapper(entry.func).call, .{ .name = entry.symbol });
-    }
-}
-
-/// `extern` declarations for the AOT-direct wrapper symbols, emitted into the
-/// generated C preamble so direct calls to them resolve at link time.
-const aot_direct_native_externs = blk: {
-    var s: []const u8 = "";
-    for (aot_direct_natives) |entry| {
-        s = s ++ "extern int32_t " ++ entry.symbol ++ "(uintptr_t ctx);\n";
-    }
-    break :blk s;
-};
 
 export fn jitNativeCall(ctx_raw: usize, fn_ptr_raw: usize) callconv(.c) i32 {
     if (ctx_raw == 0) return 1;
@@ -10743,6 +10772,31 @@ test "flush planner: cycle mixed with a dependent box" {
         .{ .raw_at_slot = 2 },
     };
     try checkFlushPlan(&stack, 4);
+}
+
+test "ValueLayout slice offsets reconstruct a string Value" {
+    // The direct string-literal codegen writes a tag, slice pointer, and slice
+    // length at the discovered ValueLayout offsets. Mirror that here against a
+    // raw byte buffer and confirm it reads back as the intended string. Guards
+    // the offsets the codegen depends on and the fixed 40-byte layout.
+    try testing.expectEqual(@as(usize, 40), @sizeOf(Value));
+    ValueLayout.ensureInit();
+
+    const body = "hello";
+    var buf: [@sizeOf(Value)]u8 = undefined;
+
+    const tag_int: u8 = @intFromEnum(@as(ValueLayout.TagType, .string));
+    @memcpy(buf[ValueLayout.tag_offset .. ValueLayout.tag_offset + ValueLayout.tag_size], std.mem.asBytes(&tag_int)[0..ValueLayout.tag_size]);
+
+    const ptr_int: usize = @intFromPtr(body.ptr);
+    @memcpy(buf[ValueLayout.payload_offset .. ValueLayout.payload_offset + @sizeOf(usize)], std.mem.asBytes(&ptr_int));
+
+    const len_val: usize = body.len;
+    @memcpy(buf[ValueLayout.slice_len_offset .. ValueLayout.slice_len_offset + @sizeOf(usize)], std.mem.asBytes(&len_val));
+
+    const reconstructed: *align(1) const Value = @ptrCast(&buf);
+    try testing.expect(reconstructed.* == .string);
+    try testing.expectEqualStrings("hello", reconstructed.string);
 }
 
 fn makeInstructions(comptime ops: anytype) [ops.len]Instruction {
@@ -12914,6 +12968,7 @@ test "emitWordCAot emits named callback for safepoint" {
         null,
         false,
         null,
+        false,
     ) catch |err| {
         // times requires a quotation on stack which we don't have in this
         // minimal test -- NotCompilable is expected. Skip this test case
@@ -12957,6 +13012,7 @@ test "emitWordCAot basic arithmetic" {
         null,
         false,
         null,
+        false,
     );
     defer testing.allocator.free(source);
 
@@ -12997,6 +13053,7 @@ test "emitWordCAot quotation call emits code_ptr dispatch" {
         null,
         false,
         null,
+        false,
     ) catch |err| {
         if (err == error.NotCompilable) return;
         return err;
@@ -13007,6 +13064,41 @@ test "emitWordCAot quotation call emits code_ptr dispatch" {
     try testing.expect(std.mem.indexOf(u8, source, "jitCallCodePtr") != null);
     // Cold path: interpreter fallback via jitCallQuotation
     try testing.expect(std.mem.indexOf(u8, source, "jitCallQuotation") != null);
+}
+
+test "emitWordCAot freestanding routes non-generic natives through jitNativeWordCall" {
+    // The `onez_n_*` direct wrapper symbols are exported by the hosted runtime
+    // only, so a freestanding build must route every native through
+    // `jitNativeWordCall`. A hosted build keeps the direct wrapper call.
+    const Resolver = struct {
+        fn resolve(name: []const u8, _: *anyopaque) ?ResolvedWord {
+            if (std.mem.eql(u8, name, "stream-flush")) {
+                return .{ .word_id = 0, .input_count = 1, .output_count = 0, .is_native = true };
+            }
+            return null;
+        }
+    };
+    var dummy: u8 = 0;
+    const resolver = WordResolver{
+        .resolve = Resolver.resolve,
+        .user_data = @ptrCast(&dummy),
+        .dispatch_table_ptr = @ptrFromInt(1),
+    };
+    const instrs = makeInstructions(.{"stream-flush"});
+    var compiled_names: std.StringHashMapUnmanaged(u32) = .{};
+    defer compiled_names.deinit(testing.allocator);
+
+    const hosted = try emitWordCAot(&instrs, 1, 0, "flush-it", resolver, null, &compiled_names, null, null, null, testing.allocator, null, null, null, null, null, null, null, null, null, false, null, false);
+    defer testing.allocator.free(hosted);
+
+    try testing.expect(std.mem.indexOf(u8, hosted, "onez_n_stream_flush") != null);
+    try testing.expect(std.mem.indexOf(u8, hosted, "jitNativeWordCall") == null);
+
+    const freestanding = try emitWordCAot(&instrs, 1, 0, "flush-it", resolver, null, &compiled_names, null, null, null, testing.allocator, null, null, null, null, null, null, null, null, null, false, null, true);
+    defer testing.allocator.free(freestanding);
+
+    try testing.expect(std.mem.indexOf(u8, freestanding, "onez_n_") == null);
+    try testing.expect(std.mem.indexOf(u8, freestanding, "jitNativeWordCall") != null);
 }
 
 test "emitProgramC generates complete C source" {
