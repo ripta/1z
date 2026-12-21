@@ -1974,6 +1974,10 @@ const CompileState = struct {
     /// instead of baked function pointer addresses (ir_const_addr). This is
     /// required for AOT C emission where addresses are not known at compile time.
     aot_mode: bool = false,
+    /// True when the build targets a freestanding triple. Native word calls
+    /// then route through `jitNativeWordCall` instead of the direct `onez_n_*`
+    /// wrapper symbols, which are exported by the hosted runtime only.
+    freestanding: bool = false,
     /// Set of compiled word names available in AOT mode. Used to decide whether
     /// a compound word call can be a direct function call or must fall through
     /// to `jitInterpretedCall` (permissive AOT only; strict AOT rejects the
@@ -6598,8 +6602,9 @@ pub fn emitWordCAot(
     slot_maps: ?*const AotImageSlotMaps,
     emit_slot_table_literals: bool,
     source_file: ?[]const u8,
+    freestanding: bool,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
-    return emitWordCAotWithCName(instructions, input_count, output_count, name, null, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, reason_out, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out, slot_maps, emit_slot_table_literals, source_file);
+    return emitWordCAotWithCName(instructions, input_count, output_count, name, null, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, reason_out, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out, slot_maps, emit_slot_table_literals, source_file, freestanding);
 }
 
 /// Like emitWordCAot but with a pre-mangled C function name override.
@@ -6629,15 +6634,16 @@ fn emitWordCAotWithCName(
     slot_maps: ?*const AotImageSlotMaps,
     emit_slot_table_literals: bool,
     source_file: ?[]const u8,
+    freestanding: bool,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
     var reason: ?NotCompilableReason = null;
-    const discovered = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, null, &reason, quotation_id_map, pic_table, interp_ctx, null, null, null, slot_maps, emit_slot_table_literals, source_file) catch |err| {
+    const discovered = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, null, &reason, quotation_id_map, pic_table, interp_ctx, null, null, null, slot_maps, emit_slot_table_literals, source_file, freestanding) catch |err| {
         if (reason_out) |ro| ro.* = reason;
         return err;
     };
     if (discovered.body) |b| allocator.free(b);
     reason = null;
-    const result = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, discovered.peak_stack_depth, &reason, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out, slot_maps, emit_slot_table_literals, source_file) catch |err| {
+    const result = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, discovered.peak_stack_depth, &reason, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out, slot_maps, emit_slot_table_literals, source_file, freestanding) catch |err| {
         if (reason_out) |ro| ro.* = reason;
         return err;
     };
@@ -6674,6 +6680,7 @@ fn emitWordCAotPass(
     slot_maps: ?*const AotImageSlotMaps,
     emit_slot_table_literals: bool,
     source_file: ?[]const u8,
+    freestanding: bool,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)!EmitWordCAotPassResult {
     ValueLayout.ensureInit();
 
@@ -6942,6 +6949,7 @@ fn emitWordCAotPass(
         .append_word_trace_frame_fn = c.IR_UNUSED,
         .append_builtin_trace_frame_fn = c.IR_UNUSED,
         .aot_mode = true,
+        .freestanding = freestanding,
         .aot_compiled_names = aot_compiled_names,
         .aot_proto_1arg = proto_1arg,
         .aot_proto_2arg = proto_2arg,
@@ -7520,6 +7528,7 @@ pub fn emitProgramC(
             slot_maps_ptr,
             emit_slot_table_literals,
             w.source_file,
+            meta.freestanding,
         ) catch |err| {
             if (reason) |r| {
                 try failure_reasons.put(allocator, w.name, r);
@@ -7561,6 +7570,7 @@ pub fn emitProgramC(
             slot_maps_ptr,
             emit_slot_table_literals,
             q.source_file,
+            meta.freestanding,
         ) catch continue;
         allocator.free(trial);
         try compilable_quotation_ids.put(allocator, q.quotation_id, {});
@@ -7626,6 +7636,7 @@ pub fn emitProgramC(
             slot_maps_ptr,
             emit_slot_table_literals,
             w.source_file,
+            meta.freestanding,
         ) catch |err| switch (err) {
             error.NotCompilable => continue,
             else => return err,
@@ -7669,6 +7680,7 @@ pub fn emitProgramC(
             slot_maps_ptr,
             emit_slot_table_literals,
             q.source_file,
+            meta.freestanding,
         ) catch |err| switch (err) {
             error.NotCompilable => continue,
             else => return err,
@@ -9253,12 +9265,19 @@ fn emitNativeWordCall(state: *CompileState, ctx_val: c.ir_ref, name: []const u8,
         // native, whose slow path must keep routing through `jitNativeWordCall` so
         // generic dispatch fires for uncached operand types. The wrapper takes the
         // call-site line so it can rebuild the native's call frame for error reporting.
-        if (aot_wrappers.registryWrapperSymbol(name)) |symbol| {
-            const callee_fn = c.ir_const_func(ictx, c.ir_str(ictx, symbol.ptr), state.aot_proto_2arg);
-            const line_arg = c.ir_const_addr(ictx, line);
-            const call_result = c._ir_CALL_2(ictx, c.IR_I32, callee_fn, ctx_val, line_arg);
-            emitCallbackPostCheck(state, call_result, state.error_propagate_status, if (resolved.never_returns) state.error_propagate_status else null, .none);
-            return;
+        //
+        // The `onez_n_*` wrapper symbols are exported by the hosted runtime only, so a
+        // freestanding build routes every native through `jitNativeWordCall`, whose
+        // freestanding export implements the supported set in `callFreestandingNative`
+        // and errors on the rest.
+        if (!state.freestanding) {
+            if (aot_wrappers.registryWrapperSymbol(name)) |symbol| {
+                const callee_fn = c.ir_const_func(ictx, c.ir_str(ictx, symbol.ptr), state.aot_proto_2arg);
+                const line_arg = c.ir_const_addr(ictx, line);
+                const call_result = c._ir_CALL_2(ictx, c.IR_I32, callee_fn, ctx_val, line_arg);
+                emitCallbackPostCheck(state, call_result, state.error_propagate_status, if (resolved.never_returns) state.error_propagate_status else null, .none);
+                return;
+            }
         }
         const word_id_const = c.ir_const_addr(ictx, resolved.word_id);
         const line_const = c.ir_const_addr(ictx, line);
@@ -12949,6 +12968,7 @@ test "emitWordCAot emits named callback for safepoint" {
         null,
         false,
         null,
+        false,
     ) catch |err| {
         // times requires a quotation on stack which we don't have in this
         // minimal test -- NotCompilable is expected. Skip this test case
@@ -12992,6 +13012,7 @@ test "emitWordCAot basic arithmetic" {
         null,
         false,
         null,
+        false,
     );
     defer testing.allocator.free(source);
 
@@ -13032,6 +13053,7 @@ test "emitWordCAot quotation call emits code_ptr dispatch" {
         null,
         false,
         null,
+        false,
     ) catch |err| {
         if (err == error.NotCompilable) return;
         return err;
@@ -13042,6 +13064,41 @@ test "emitWordCAot quotation call emits code_ptr dispatch" {
     try testing.expect(std.mem.indexOf(u8, source, "jitCallCodePtr") != null);
     // Cold path: interpreter fallback via jitCallQuotation
     try testing.expect(std.mem.indexOf(u8, source, "jitCallQuotation") != null);
+}
+
+test "emitWordCAot freestanding routes non-generic natives through jitNativeWordCall" {
+    // The `onez_n_*` direct wrapper symbols are exported by the hosted runtime
+    // only, so a freestanding build must route every native through
+    // `jitNativeWordCall`. A hosted build keeps the direct wrapper call.
+    const Resolver = struct {
+        fn resolve(name: []const u8, _: *anyopaque) ?ResolvedWord {
+            if (std.mem.eql(u8, name, "stream-flush")) {
+                return .{ .word_id = 0, .input_count = 1, .output_count = 0, .is_native = true };
+            }
+            return null;
+        }
+    };
+    var dummy: u8 = 0;
+    const resolver = WordResolver{
+        .resolve = Resolver.resolve,
+        .user_data = @ptrCast(&dummy),
+        .dispatch_table_ptr = @ptrFromInt(1),
+    };
+    const instrs = makeInstructions(.{"stream-flush"});
+    var compiled_names: std.StringHashMapUnmanaged(u32) = .{};
+    defer compiled_names.deinit(testing.allocator);
+
+    const hosted = try emitWordCAot(&instrs, 1, 0, "flush-it", resolver, null, &compiled_names, null, null, null, testing.allocator, null, null, null, null, null, null, null, null, null, false, null, false);
+    defer testing.allocator.free(hosted);
+
+    try testing.expect(std.mem.indexOf(u8, hosted, "onez_n_stream_flush") != null);
+    try testing.expect(std.mem.indexOf(u8, hosted, "jitNativeWordCall") == null);
+
+    const freestanding = try emitWordCAot(&instrs, 1, 0, "flush-it", resolver, null, &compiled_names, null, null, null, testing.allocator, null, null, null, null, null, null, null, null, null, false, null, true);
+    defer testing.allocator.free(freestanding);
+
+    try testing.expect(std.mem.indexOf(u8, freestanding, "onez_n_") == null);
+    try testing.expect(std.mem.indexOf(u8, freestanding, "jitNativeWordCall") != null);
 }
 
 test "emitProgramC generates complete C source" {
