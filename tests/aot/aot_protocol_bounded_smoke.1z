@@ -32,10 +32,17 @@ iters: ( -- fixnum ) const [ 5000 ] ;
 0 >step-count call-concrete drop
 0 >step-count call-bounded drop
 
+\ Printed only on failure, so a slow run says which path was slow and the golden stays fixed.
+report-timings: ( concrete-ns: fixnum bounded-ns: fixnum -- ) [
+  swap "concrete_ns=" print >string print
+  " bounded_ns=" print >string print-line
+] ;
+
 check-overhead: ( -- ) [
   [ iters [ 0 >step-count call-concrete drop ] times ] benchmark "elapsed_ns" @get
   [ iters [ 0 >step-count call-bounded drop ] times ] benchmark "elapsed_ns" @get
-  swap 10 * <=
+  2dup swap 10 * <=
+  dup [ [ 2drop ] dip ] [ [ report-timings ] dip ] if
   "protocol-bounded overhead within 10x of concrete" assert-true
 ] ;
 
