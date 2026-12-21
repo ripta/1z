@@ -10311,19 +10311,25 @@ fn lookupAnyModuleWord(ctx: *Context, word_name: []const u8) ?ModuleWordHit {
     return null;
 }
 
-/// Run a module-private word resolved via `lookupAnyModuleWord`. Pushes
-/// the owning module's deps frame so any references inside the word's
-/// body (other module-private helpers, struct types, etc.) resolve.
+/// Run a module-private word resolved via `lookupAnyModuleWord`. A compound
+/// body runs inside the owning module's deps frame so the references in it
+/// (other module-private helpers, struct types, etc.) resolve.
+///
+/// A native or host callback resolves no names, so it runs without that frame,
+/// as the interpreter runs it. Building a frame of the whole module, such as
+/// the `native` module, on every call would cost far more than the call.
 fn invokeModuleWord(ctx: *Context, hit: ModuleWordHit) !void {
-    try ctx.pushModuleDepsFrame(hit.module);
-    defer ctx.popModuleDepsFrameTraced(hit.module);
     switch (hit.word.action) {
         .native => |func| try func(ctx),
         .host_callback => |host| {
             const rc = host.callback(host.handle, host.user_data);
             if (rc != 0) return error.HostCallbackFailed;
         },
-        .compound => |instrs| try ctx.executeQuotation(.{ .instructions = instrs }),
+        .compound => |instrs| {
+            try ctx.pushModuleDepsFrame(hit.module);
+            defer ctx.popModuleDepsFrameTraced(hit.module);
+            try ctx.executeQuotation(.{ .instructions = instrs });
+        },
     }
 }
 
@@ -14828,6 +14834,31 @@ test "aotSatisfiesAndDispatch dispatches through a populated slot table" {
     const rc = aotSatisfiesAndDispatch(@intFromPtr(&ctx), did, 0, @intFromEnum(dispatch_helpers.ProtocolArity.unary), 0);
     try testing.expectEqual(@as(i32, 0), rc);
     try testing.expectEqualStrings("42", (try ctx.stack.pop()).string);
+}
+
+test "invokeModuleWord runs a native module word without pushing the module's deps frame" {
+    // The interpreter pushes a module's deps frame only around a compound body.
+    // A native resolves no names, so compiled code must not build a frame of the
+    // whole module, such as the 194-word `native` module, on every call.
+    var ctx = Context.init(testing.allocator);
+    defer ctx.deinit();
+
+    const Probe = struct {
+        var depth: usize = 0;
+        fn record(probe_ctx: *Context) anyerror!void {
+            depth = probe_ctx.local_frames.items.len;
+        }
+    };
+
+    var module: value_mod.Module = .{ .name = "native", .words = .{} };
+    defer module.words.deinit(testing.allocator);
+    try module.words.put(testing.allocator, "probe", .{ .action = .{ .native = Probe.record } });
+
+    const before = ctx.local_frames.items.len;
+    try invokeModuleWord(&ctx, .{ .word = module.words.get("probe").?, .module = &module });
+
+    try testing.expectEqual(before, Probe.depth);
+    try testing.expectEqual(before, ctx.local_frames.items.len);
 }
 
 test "aotSatisfiesAndDispatch rejects an out-of-range slot index" {
