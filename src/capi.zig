@@ -4,6 +4,11 @@ const build_options = @import("build_options");
 
 const is_freestanding = builtin.os.tag == .freestanding;
 
+// Hosted optimized builds use libc malloc to avoid the per-allocation page
+// mapping cost; Debug keeps the safety-checked allocator for leak detection.
+// Freestanding always uses its static buffer regardless of mode.
+const use_libc_allocator = !is_freestanding and builtin.mode != .Debug;
+
 const context_mod = @import("context.zig");
 const Context = context_mod.Context;
 
@@ -80,7 +85,13 @@ fn rootAllocator() std.mem.Allocator {
 }
 
 const OnezHandle = struct {
-    gpa: *HostGpa,
+    /// The GPA object backing `allocator` on the Debug-hosted path; null when
+    /// the root is `c_allocator` (release) or the freestanding static buffer,
+    /// neither of which has a stateful object to deinit or free.
+    gpa: ?*HostGpa,
+    /// The resolved root allocator for this handle, used directly everywhere
+    /// instead of re-deriving it from `gpa` per call.
+    allocator: std.mem.Allocator,
     ctx: *Context,
     last_error: ?[:0]const u8 = null,
     host_words: std.ArrayListUnmanaged(HostWordRegistration) = .{},
@@ -164,8 +175,8 @@ comptime {
 /// Call onez_load_prelude() afterwards to load the default or a custom
 /// prelude, or skip the prelude entirely for bare-metal embedding.
 export fn onez_init_no_prelude() ?*anyopaque {
-    const gpa = createGpa() orelse return null;
-    const allocator = gpa.allocator();
+    const root = acquireRootAllocator() orelse return null;
+    const allocator = root.allocator;
 
     const ctx = allocator.create(Context) catch return null;
     ctx.* = Context.init(allocator);
@@ -188,24 +199,35 @@ export fn onez_init_no_prelude() ?*anyopaque {
 
     const handle = allocator.create(OnezHandle) catch return null;
     handle.* = .{
-        .gpa = gpa,
+        .gpa = root.gpa,
+        .allocator = allocator,
         .ctx = ctx,
     };
     return handle;
 }
 
-fn createGpa() ?*HostGpa {
+const RootAllocator = struct {
+    allocator: std.mem.Allocator,
+    /// Non-null only on the Debug-hosted path, where the GPA is a heap-allocated
+    /// stateful object that `onez_deinit` leak-checks and frees. The release
+    /// `c_allocator` and freestanding static-buffer paths carry no such object.
+    gpa: ?*HostGpa,
+};
+
+fn acquireRootAllocator() ?RootAllocator {
     if (is_freestanding) {
         if (!freestanding_root_inited) {
             freestanding_root_fba = std.heap.FixedBufferAllocator.init(&freestanding_heap_buf);
             freestanding_root_inited = true;
         }
-        return &freestanding_root_fba;
-    } else {
-        const gpa = std.heap.smp_allocator.create(HostGpa) catch return null;
-        gpa.* = .{};
-        return gpa;
+        return .{ .allocator = freestanding_root_fba.allocator(), .gpa = null };
     }
+    if (use_libc_allocator) {
+        return .{ .allocator = std.heap.c_allocator, .gpa = null };
+    }
+    const gpa = std.heap.smp_allocator.create(HostGpa) catch return null;
+    gpa.* = .{};
+    return .{ .allocator = gpa.allocator(), .gpa = gpa };
 }
 
 /// Initialize the 1z runtime and load the default embedded prelude.
@@ -225,7 +247,7 @@ export fn onez_deinit(ptr: ?*anyopaque) void {
     bail_stats_mod.deinitGlobal();
 
     const handle = castHandle(ptr) orelse return;
-    const allocator = handle.gpa.allocator();
+    const allocator = handle.allocator;
 
     clearLastError(handle);
     clearDiagnostics(handle);
@@ -264,10 +286,14 @@ export fn onez_deinit(ptr: ?*anyopaque) void {
         return;
     }
     allocator.destroy(handle.ctx);
-    const gpa = handle.gpa;
+    const maybe_gpa = handle.gpa;
     allocator.destroy(handle);
-    _ = gpa.deinit();
-    std.heap.smp_allocator.destroy(gpa);
+    // Under c_allocator there is no GPA object: the leak check and the
+    // smp_allocator destroy are mode-gated no-ops. The Debug path retains both.
+    if (maybe_gpa) |gpa| {
+        _ = gpa.deinit();
+        std.heap.smp_allocator.destroy(gpa);
+    }
 }
 
 /// Load a prelude into a context.
@@ -403,6 +429,13 @@ export fn onez_eval(ptr: ?*anyopaque, code: [*]const u8, len: usize) c_int {
     ctx.clearExecutionDetails();
     clearLastError(handle);
 
+    // Label evaluated code with a distinct source name so source-location
+    // features (debugger breakpoints, current-source inspection) can target
+    // it, mirroring onez_eval_file labelling with the file path.
+    const old_source = ctx.current_source;
+    ctx.current_source = "<eval>";
+    defer ctx.current_source = old_source;
+
     var processor: StatementProcessor = .{};
     defer processor.deinit();
 
@@ -537,10 +570,16 @@ export fn onez_eval_file(ptr: ?*anyopaque, path: ?[*:0]const u8) c_int {
     return ONEZ_OK;
 }
 
-/// Push an isolation frame. Type registrations, dispatch entries, and
-/// protocol obligations created after this call are scoped: they will
-/// be discarded when onez_isolation_end is called. Stack values are
+/// Push an isolation frame. Word definitions, type registrations, dispatch
+/// entries, and protocol obligations created after this call are scoped: they
+/// will be discarded when onez_isolation_end is called. Stack values are
 /// not affected.
+///
+/// The local frame mirrors what `with-isolation` already does for 1z-level
+/// scoped eval: it runs its body through executeQuotationWithFrame, so words
+/// defined inside land in a per-scope frame and vanish on exit. Without it, a
+/// virtual type's generated constructor would survive into the dictionary and
+/// keep constructing after the scope ended.
 export fn onez_isolation_begin(ptr: ?*anyopaque) c_int {
     const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
     const ctx = handle.ctx;
@@ -558,13 +597,22 @@ export fn onez_isolation_begin(ptr: ?*anyopaque) c_int {
         return ONEZ_ERR_ALLOC;
     };
 
-    handle.saved_obligation_frames.append(handle.gpa.allocator(), ctx.protocol_obligations) catch {
+    handle.saved_obligation_frames.append(handle.allocator, ctx.protocol_obligations) catch {
         ctx.popDispatchFrame();
         ctx.popTypeRegistryFrame();
         setLastError(handle, "isolation begin: obligation frame alloc failed", .{});
         return ONEZ_ERR_ALLOC;
     };
     ctx.protocol_obligations = .{};
+
+    ctx.pushLocalFrame() catch {
+        ctx.protocol_obligations.deinit(ctx.allocator);
+        ctx.protocol_obligations = handle.saved_obligation_frames.pop().?;
+        ctx.popDispatchFrame();
+        ctx.popTypeRegistryFrame();
+        setLastError(handle, "isolation begin: local frame alloc failed", .{});
+        return ONEZ_ERR_ALLOC;
+    };
 
     return ONEZ_OK;
 }
@@ -585,6 +633,7 @@ export fn onez_isolation_end(ptr: ?*anyopaque) c_int {
     ctx.protocol_obligations.deinit(ctx.allocator);
     ctx.protocol_obligations = handle.saved_obligation_frames.pop().?;
 
+    ctx.popLocalFrame();
     ctx.popDispatchFrame();
     ctx.popTypeRegistryFrame();
 
@@ -710,7 +759,7 @@ export fn onez_check(ptr: ?*anyopaque, code: [*]const u8, len: usize) c_int {
     };
 
     // Deep-copy diagnostics BEFORE engine.deinit frees their `message` slices.
-    const handle_alloc = handle.gpa.allocator();
+    const handle_alloc = handle.allocator;
     handle.diagnostics.ensureTotalCapacity(handle_alloc, engine.getDiagnostics().len) catch {
         setLastError(handle, "onez_check: failed to allocate diagnostics buffer", .{});
         return 1;
@@ -833,13 +882,13 @@ export fn onez_register_word(ptr: ?*anyopaque, name: ?[*:0]const u8, callback: ?
         return ONEZ_ERR_TYPE_MISMATCH;
     }
 
-    const name_copy = handle.gpa.allocator().dupe(u8, name_slice) catch {
+    const name_copy = handle.allocator.dupe(u8, name_slice) catch {
         setLastError(handle, "allocation failure copying word name", .{});
         return ONEZ_ERR_ALLOC;
     };
-    errdefer handle.gpa.allocator().free(name_copy);
+    errdefer handle.allocator.free(name_copy);
 
-    handle.host_words.append(handle.gpa.allocator(), .{ .name = name_copy }) catch {
+    handle.host_words.append(handle.allocator, .{ .name = name_copy }) catch {
         setLastError(handle, "allocation failure tracking host word", .{});
         return ONEZ_ERR_ALLOC;
     };
@@ -920,13 +969,13 @@ export fn onez_register_word_with_effect(
         };
     } else null;
 
-    const name_copy = handle.gpa.allocator().dupe(u8, name_slice) catch {
+    const name_copy = handle.allocator.dupe(u8, name_slice) catch {
         setLastError(handle, "allocation failure copying word name", .{});
         return ONEZ_ERR_ALLOC;
     };
-    errdefer handle.gpa.allocator().free(name_copy);
+    errdefer handle.allocator.free(name_copy);
 
-    handle.host_words.append(handle.gpa.allocator(), .{ .name = name_copy }) catch {
+    handle.host_words.append(handle.allocator, .{ .name = name_copy }) catch {
         setLastError(handle, "allocation failure tracking host word", .{});
         return ONEZ_ERR_ALLOC;
     };
@@ -977,9 +1026,15 @@ export fn onez_unregister_word(ptr: ?*anyopaque, name: ?[*:0]const u8) c_int {
         },
     }
 
-    _ = handle.ctx.removeWord(name_slice);
+    // Only free the tracked name once the definition is actually gone: the
+    // frame keys on the same allocation, so freeing while it remains keyed
+    // leaves a dangling hash-map key.
+    if (!handle.ctx.removeWord(name_slice)) {
+        setLastError(handle, "word '{s}' could not be removed", .{name_slice});
+        return ONEZ_ERR_KEY_NOT_FOUND;
+    }
 
-    const allocator = handle.gpa.allocator();
+    const allocator = handle.allocator;
     for (handle.host_words.items, 0..) |entry, i| {
         if (std.mem.eql(u8, entry.name, name_slice)) {
             allocator.free(entry.name);
@@ -1061,13 +1116,16 @@ export fn onez_register_method(
     else
         any_sentinel.descriptor.?;
 
+    // A null type_b means a unary registration: "unary method for type T"
+    // (type_a set) or "unary wildcard" (type_a null). Both key the second
+    // slot with the unary sentinel; only the first slot distinguishes them.
+    // Keying it with the any sentinel instead would record a binary
+    // (type_a, any) method that unary dispatch never consults.
     const desc_b: *const value_mod.TypeDescriptor = if (type_b) |tb|
         (@as(*const TypeValue, @ptrCast(@alignCast(tb)))).descriptor orelse {
             setLastError(handle, "type_b has no descriptor", .{});
             return ONEZ_ERR_TYPE_MISMATCH;
         }
-    else if (type_a != null)
-        any_sentinel.descriptor.?
     else
         unary_sentinel.descriptor.?;
 
@@ -1488,7 +1546,7 @@ export fn onez_set_source(ptr: ?*anyopaque, data: [*]const u8, len: usize) c_int
 
 export fn onez_set_args(ptr: ?*anyopaque, argc: c_int, argv: [*]const [*:0]const u8) c_int {
     const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
-    const allocator = handle.gpa.allocator();
+    const allocator = handle.allocator;
 
     if (argc > 0) {
         const count: usize = @intCast(argc);
@@ -1520,7 +1578,7 @@ export fn onez_set_args(ptr: ?*anyopaque, argc: c_int, argv: [*]const [*:0]const
 /// a library can call this to get the same behavior.
 export fn onez_set_static_libs(ptr: ?*anyopaque, names: [*]const [*:0]const u8, count: u32) c_int {
     const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
-    const allocator = handle.gpa.allocator();
+    const allocator = handle.allocator;
     const n: usize = @intCast(count);
 
     const libs = allocator.alloc([]const u8, n) catch return ONEZ_ERR_ALLOC;
@@ -1585,7 +1643,7 @@ export fn onez_set_trace_words(ptr: ?*anyopaque, pattern: ?[*:0]const u8) c_int 
 /// preserving breakpoints and callbacks.
 export fn onez_debug_enable(ptr: ?*anyopaque) c_int {
     const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
-    const allocator = handle.gpa.allocator();
+    const allocator = handle.allocator;
 
     if (handle.debugger == null) {
         const dbg = allocator.create(debugger_mod.Debugger) catch return ONEZ_ERR_ALLOC;
@@ -1643,7 +1701,7 @@ export fn onez_debug_set_callback(
 /// Set stepper mode to step_into. Pauses before the next instruction.
 export fn onez_debug_step_into(ptr: ?*anyopaque) c_int {
     const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
-    const dbg = handle.debugger orelse return ONEZ_ERR_DEBUGGER_NOT_ACTIVE;
+    const dbg = handle.ctx.debugger orelse return ONEZ_ERR_DEBUGGER_NOT_ACTIVE;
     dbg.stepper.mode = .step_into;
     return ONEZ_OK;
 }
@@ -1652,7 +1710,7 @@ export fn onez_debug_step_into(ptr: ?*anyopaque) c_int {
 /// call depth or shallower.
 export fn onez_debug_step_over(ptr: ?*anyopaque) c_int {
     const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
-    const dbg = handle.debugger orelse return ONEZ_ERR_DEBUGGER_NOT_ACTIVE;
+    const dbg = handle.ctx.debugger orelse return ONEZ_ERR_DEBUGGER_NOT_ACTIVE;
     dbg.stepper.mode = .step_over;
     dbg.stepper.target_depth = handle.ctx.call_stack.items.len;
     return ONEZ_OK;
@@ -1661,7 +1719,7 @@ export fn onez_debug_step_over(ptr: ?*anyopaque) c_int {
 /// Set stepper mode to step_finish. Runs until the current word returns.
 export fn onez_debug_step_finish(ptr: ?*anyopaque) c_int {
     const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
-    const dbg = handle.debugger orelse return ONEZ_ERR_DEBUGGER_NOT_ACTIVE;
+    const dbg = handle.ctx.debugger orelse return ONEZ_ERR_DEBUGGER_NOT_ACTIVE;
     dbg.stepper.mode = .step_finish;
     dbg.stepper.target_depth = handle.ctx.call_stack.items.len;
     return ONEZ_OK;
@@ -1670,7 +1728,7 @@ export fn onez_debug_step_finish(ptr: ?*anyopaque) c_int {
 /// Set stepper mode to continue. Runs until the next breakpoint or end.
 export fn onez_debug_continue(ptr: ?*anyopaque) c_int {
     const handle = castHandle(ptr) orelse return ONEZ_ERR_NULL_HANDLE;
-    const dbg = handle.debugger orelse return ONEZ_ERR_DEBUGGER_NOT_ACTIVE;
+    const dbg = handle.ctx.debugger orelse return ONEZ_ERR_DEBUGGER_NOT_ACTIVE;
     dbg.stepper.mode = .continue_running;
     return ONEZ_OK;
 }
@@ -2104,7 +2162,7 @@ fn castHandle(ptr: ?*anyopaque) ?*OnezHandle {
 
 fn clearLastError(handle: *OnezHandle) void {
     if (handle.last_error) |msg| {
-        handle.gpa.allocator().free(@as([]const u8, msg.ptr[0 .. msg.len + 1]));
+        handle.allocator.free(@as([]const u8, msg.ptr[0 .. msg.len + 1]));
         handle.last_error = null;
     }
 }
@@ -2114,7 +2172,7 @@ fn freeZ(allocator: std.mem.Allocator, s: [:0]const u8) void {
 }
 
 fn clearDiagnostics(handle: *OnezHandle) void {
-    const allocator = handle.gpa.allocator();
+    const allocator = handle.allocator;
     for (handle.diagnostics.items) |entry| {
         freeZ(allocator, entry.message);
         freeZ(allocator, entry.word_name);
@@ -2127,7 +2185,7 @@ fn clearDiagnostics(handle: *OnezHandle) void {
 
 fn setLastError(handle: *OnezHandle, comptime fmt: []const u8, args: anytype) void {
     clearLastError(handle);
-    handle.last_error = allocPrintZ(handle.gpa.allocator(), fmt, args) catch null;
+    handle.last_error = allocPrintZ(handle.allocator, fmt, args) catch null;
 }
 
 fn captureError(handle: *OnezHandle, err: anyerror) void {
@@ -2136,14 +2194,28 @@ fn captureError(handle: *OnezHandle, err: anyerror) void {
     const details = handle.ctx.error_details.items;
     if (details.len > 0) {
         const detail = details[0];
-        handle.last_error = allocPrintZ(
-            handle.gpa.allocator(),
-            "{s}:{d}: error '{s}'",
-            .{ detail.source, detail.line, detail.error_type },
-        ) catch null;
+        // A host callback's custom message (set via onez_set_error) is folded
+        // into the innermost detail's message by captureCallStackOnError, so
+        // surface it the same way onez_print_error does: append it when it
+        // carries more than the word name.
+        if (detail.word_name != null and !std.mem.eql(u8, detail.message, detail.word_name.?)) {
+            handle.last_error = allocPrintZ(
+                handle.allocator,
+                "{s}:{d}: error '{s}' {s}",
+                .{ detail.source, detail.line, detail.error_type, detail.message },
+            ) catch null;
+        } else {
+            handle.last_error = allocPrintZ(
+                handle.allocator,
+                "{s}:{d}: error '{s}'",
+                .{ detail.source, detail.line, detail.error_type },
+            ) catch null;
+        }
+    } else if (handle.ctx.pending_error_message) |msg| {
+        handle.last_error = allocPrintZ(handle.allocator, "{s}", .{msg}) catch null;
     } else {
         handle.last_error = allocPrintZ(
-            handle.gpa.allocator(),
+            handle.allocator,
             "{s}",
             .{@errorName(err)},
         ) catch null;
@@ -2231,6 +2303,24 @@ test "init/eval/deinit round-trip" {
     try std.testing.expectEqual(@as(c_int, 0), rc);
 
     onez_deinit(handle_ptr);
+}
+
+test "root allocator gate matches build mode" {
+    try std.testing.expectEqual(!is_freestanding and builtin.mode != .Debug, use_libc_allocator);
+}
+
+test "Debug build retains the leak-checking GPA on the handle" {
+    // The unit suite runs under Debug, where the safety-checked GPA and its
+    // deinit leak check are retained; a release build would carry no GPA object
+    // and use libc malloc instead.
+    try std.testing.expect(!use_libc_allocator);
+
+    const handle_ptr = onez_init();
+    try std.testing.expect(handle_ptr != null);
+    defer onez_deinit(handle_ptr);
+
+    const handle = castHandle(handle_ptr).?;
+    try std.testing.expect(handle.gpa != null);
 }
 
 test "register host word and invoke via dictionary lookup" {
@@ -2766,7 +2856,8 @@ test "hash_get basic" {
     try std.testing.expect(handle_ptr != null);
     defer onez_deinit(handle_ptr);
 
-    try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, "H{ \"x\" 1 \"y\" 2 }", 17));
+    const src = "H{ \"x\" 1 \"y\" 2 }";
+    try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, src, src.len));
     var hash_handle: ?*anyopaque = null;
     try std.testing.expectEqual(ONEZ_OK, onez_pop_value(handle_ptr, &hash_handle));
     try std.testing.expectEqual(ONEZ_TYPE_HASH, onez_value_type(hash_handle));
@@ -3671,23 +3762,31 @@ test "isolation preserves stack values across boundary" {
 }
 
 test "isolation discards type registrations" {
+    // Isolation pushes a local frame, so definitions made inside the scope --
+    // including a virtual type's generated constructor (>iso-color) and a plain
+    // compound word -- are discarded on isolation end and no longer resolve,
+    // matching the 1z-level with-isolation combinator.
     const handle_ptr = onez_init();
     try std.testing.expect(handle_ptr != null);
     defer onez_deinit(handle_ptr);
 
     try std.testing.expectEqual(ONEZ_OK, onez_isolation_begin(handle_ptr));
 
-    // Define a virtual type and use its constructor inside isolation.
+    // Define a virtual type and a plain word, and use them inside isolation.
     const define_code = "iso-color: virtual{ string } ;";
     try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, define_code, define_code.len));
-    const inside_code = "\"red\" >iso-color drop";
+    const define_plain = "iso-plain: [ 1 ] ;";
+    try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, define_plain, define_plain.len));
+    const inside_code = "\"red\" >iso-color drop iso-plain drop";
     try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, inside_code, inside_code.len));
 
     try std.testing.expectEqual(ONEZ_OK, onez_isolation_end(handle_ptr));
 
-    // After isolation, the constructor should no longer find its type descriptor.
+    // After isolation, neither definition should resolve.
     const outside_code = "\"red\" >iso-color";
     try std.testing.expect(onez_eval(handle_ptr, outside_code, outside_code.len) != ONEZ_OK);
+    const outside_plain = "iso-plain";
+    try std.testing.expect(onez_eval(handle_ptr, outside_plain, outside_plain.len) != ONEZ_OK);
 }
 
 test "isolation discards dispatch entries" {
@@ -4406,11 +4505,17 @@ var test_inspect_handle: ?*anyopaque = null;
 
 fn inspectCurrentWordCallback(event: c_int, handle: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
     if (event == ONEZ_EVENT_PAUSED) {
-        test_inspect_current_word = onez_debug_current_word(handle);
-        test_inspect_frame_count = onez_debug_frame_count(handle);
-        test_inspect_handle = handle;
-        // Continue to let execution finish.
-        _ = onez_debug_continue(handle);
+        // The first pauses are at top-level instructions where the call stack
+        // is empty and current_word is null. Keep stepping until execution is
+        // inside a word, then capture and let it finish.
+        if (onez_debug_current_word(handle)) |word| {
+            test_inspect_current_word = word;
+            test_inspect_frame_count = onez_debug_frame_count(handle);
+            test_inspect_handle = handle;
+            _ = onez_debug_continue(handle);
+        } else {
+            _ = onez_debug_step_into(handle);
+        }
     }
 }
 
@@ -4426,8 +4531,10 @@ test "debug current_word returns word name during callback" {
     try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
 
     // Define a word "my-add" and call it. When the debugger pauses inside
-    // "my-add", current_word should return "my-add".
-    const src = "my-add: [ + ] ; 1 2 my-add";
+    // "my-add", current_word should return "my-add". The trailing "dup drop"
+    // keeps the my-add call out of tail position so tail-call optimization does
+    // not elide its frame; the result (3) is preserved.
+    const src = "my-add: [ + ] ; 1 2 my-add dup drop";
     try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, src, src.len));
 
     // The callback should have captured a non-null word name.
@@ -4446,8 +4553,14 @@ var test_inspect_source_rc: c_int = -1;
 
 fn inspectSourceCallback(event: c_int, handle: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
     if (event == ONEZ_EVENT_PAUSED) {
-        test_inspect_source_rc = onez_debug_current_source(handle, &test_inspect_source_file, &test_inspect_source_line, &test_inspect_source_col);
-        _ = onez_debug_continue(handle);
+        // current_source needs a frame on the call stack; the first top-level
+        // pauses have none. Step until execution is inside a word, then read.
+        if (onez_debug_frame_count(handle) > 0) {
+            test_inspect_source_rc = onez_debug_current_source(handle, &test_inspect_source_file, &test_inspect_source_line, &test_inspect_source_col);
+            _ = onez_debug_continue(handle);
+        } else {
+            _ = onez_debug_step_into(handle);
+        }
     }
 }
 
@@ -4464,7 +4577,9 @@ test "debug current_source returns source info during callback" {
     try std.testing.expectEqual(ONEZ_OK, onez_debug_set_callback(handle_ptr, &inspectSourceCallback, null));
     try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
 
-    const src = "my-word: [ 42 ] ; my-word";
+    // "dup drop" keeps the my-word call out of tail position so its frame is
+    // not elided by tail-call optimization, leaving source info to inspect.
+    const src = "my-word: [ 42 ] ; my-word dup drop";
     try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, src, src.len));
 
     // current_source should have returned OK at some point during execution.
@@ -4508,8 +4623,12 @@ test "debug frame_count and frame accessors" {
     try std.testing.expectEqual(ONEZ_OK, onez_debug_set_callback(handle_ptr, &inspectFrameCallback, null));
     try std.testing.expectEqual(ONEZ_OK, onez_debug_enable(handle_ptr));
 
-    // Define nested words so we get a multi-frame call stack.
-    const src = "inner: [ 42 ] ; outer: [ inner ] ; outer";
+    // Define nested words so we get a multi-frame call stack. Both calls are
+    // kept out of tail position so tail-call optimization does not elide their
+    // frames: `inner` is followed by `1 +` inside `outer`, and the top-level
+    // `outer` call is followed by `dup drop`. Otherwise the call stack never
+    // reaches two frames.
+    const src = "inner: [ 42 ] ; outer: [ inner 1 + ] ; outer dup drop";
     try std.testing.expectEqual(ONEZ_OK, onez_eval(handle_ptr, src, src.len));
 
     // We should have seen at least 2 frames (outer calling inner).
