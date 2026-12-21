@@ -1,0 +1,140 @@
+=== #byte-index-of-from - basic ASCII ===
+Stack: [ ]
+PASS: find world at byte 0
+Stack: [ ]
+PASS: find world at byte 6
+Stack: [ ]
+PASS: world not found past byte 7
+Stack: [ ]
+=== #byte-index-of-from - offset skips earlier matches ===
+Stack: [ ]
+PASS: first comma from byte 0
+Stack: [ ]
+PASS: second comma from byte 2
+Stack: [ ]
+=== #byte-index-of-from - not found ===
+Stack: [ ]
+PASS: xyz not in hello
+Stack: [ ]
+PASS: search from end, non-empty needle
+Stack: [ ]
+=== #byte-index-of-from - empty needle ===
+Stack: [ ]
+PASS: empty needle at byte 0
+Stack: [ ]
+PASS: empty needle at byte 3
+Stack: [ ]
+PASS: empty needle at byte end
+Stack: [ ]
+=== #byte-index-of-from - byte offsets, not codepoint indices ===
+Stack: [ ]
+PASS: comma byte offset past multi-byte content
+Stack: [ ]
+PASS: first arrow byte offset
+Stack: [ ]
+PASS: second arrow byte offset
+Stack: [ ]
+=== #byte-index-of-from - error cases ===
+Stack: [ ]
+PASS: negative start
+Stack: [ ]
+PASS: start beyond end
+Stack: [ ]
+PASS: non-string str
+Stack: [ ]
+PASS: non-string needle
+Stack: [ ]
+PASS: non-fixnum start
+Stack: [ ]
+=== #byte-slice - basic ASCII ===
+Stack: [ ]
+PASS: slice prefix
+Stack: [ ]
+PASS: slice suffix
+Stack: [ ]
+PASS: empty slice
+Stack: [ ]
+PASS: full string
+Stack: [ ]
+=== #byte-slice - multi-byte on codepoint boundaries ===
+Stack: [ ]
+PASS: slice before multi-byte char
+Stack: [ ]
+PASS: slice the multi-byte char
+Stack: [ ]
+PASS: full multi-byte string
+Stack: [ ]
+=== #byte-slice - error cases ===
+Stack: [ ]
+PASS: negative start
+Stack: [ ]
+PASS: negative end
+Stack: [ ]
+PASS: start > end
+Stack: [ ]
+PASS: end beyond length
+Stack: [ ]
+PASS: start mid-codepoint
+Stack: [ ]
+PASS: end mid-codepoint
+Stack: [ ]
+PASS: non-string
+Stack: [ ]
+=== #byte-len - basic ===
+Stack: [ ]
+PASS: ASCII byte length equals codepoint length
+Stack: [ ]
+PASS: empty string is zero bytes
+Stack: [ ]
+PASS: multi-byte string counts bytes not codepoints
+Stack: [ ]
+PASS: byte length across multiple multi-byte chars
+Stack: [ ]
+=== #byte-len - error cases ===
+Stack: [ ]
+PASS: non-string
+Stack: [ ]
+=== #byte-decode - ASCII ===
+Stack: [ ]
+PASS: decode first char
+Stack: [ ]
+PASS: ASCII next offset is off+1
+Stack: [ ]
+PASS: decode last char
+Stack: [ ]
+PASS: last char next offset is length
+Stack: [ ]
+=== #byte-decode - multi-byte ===
+Stack: [ ]
+PASS: decode 2-byte codepoint
+Stack: [ ]
+PASS: 2-byte codepoint advances offset by 2
+Stack: [ ]
+PASS: decode 3-byte codepoint
+Stack: [ ]
+PASS: 3-byte codepoint advances offset by 3
+Stack: [ ]
+=== #byte-decode - sequential walk ===
+Stack: [ ]
+PASS: walk char 0
+Stack: [ ]
+PASS: walk char 1 at byte 1
+Stack: [ ]
+PASS: walk char 2 at byte 3
+Stack: [ ]
+PASS: final next offset is byte length
+Stack: [ ]
+=== #byte-decode - error cases ===
+Stack: [ ]
+PASS: negative offset
+Stack: [ ]
+PASS: offset at end
+Stack: [ ]
+PASS: offset past end
+Stack: [ ]
+PASS: offset mid-codepoint
+Stack: [ ]
+PASS: non-string
+Stack: [ ]
+PASS: non-fixnum offset
+Stack: [ ]
