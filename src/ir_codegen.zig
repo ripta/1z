@@ -925,6 +925,14 @@ pub const ResolvedWord = struct {
     /// name the bounded site by its constraint. Set whenever `bounded_constraint`
     /// is set.
     bounded_trace_name: ?[]const u8 = null,
+    /// True when the callee's compiled body ends with an opaque row region
+    /// (or a dynamic call) rather than a concrete-arity stack, so its real
+    /// output depth is determined at runtime. The declared `output_count` is
+    /// then not a faithful model of the call result: the call site must
+    /// collapse the abstract stack to a fresh row rather than apply the
+    /// declared concrete effect, or a later branch merge sees diverging
+    /// depths. Populated from the row-returning set discovered before Pass 1a.
+    returns_row: bool = false,
 };
 
 /// Callback interface for resolving word names to dispatch table IDs.
@@ -1894,6 +1902,17 @@ const CompileState = struct {
     base_idx: c.ir_ref,
     value_size_const: c.ir_ref,
     dynamic_call_emitted: bool = false,
+    /// Set when this word's compiled body produces a runtime output depth that
+    /// genuinely varies, so the declared output count does not faithfully model
+    /// a call result. The trigger is an `if` over a row whose two fall-through
+    /// branches leave different stack depths (e.g. `(try-rules)`, where one arm
+    /// returns `new-scanner token` and another returns `t`). A caller of such a
+    /// word must collapse its abstract stack to a row rather than apply the
+    /// declared concrete effect, which would diverge from the runtime depth at a
+    /// later branch merge. A row that arises from a deterministic mechanism
+    /// (reach-below shuffles, indexed-row ops) leaves the declared count intact
+    /// and does not set this.
+    variable_arity: bool = false,
     error_handler_terminal: bool = false,
     not_compilable_reason: ?NotCompilableReason = null,
     dispatch_ptr: c.ir_ref = c.IR_UNUSED,
@@ -1974,6 +1993,11 @@ const CompileState = struct {
     /// instead of baked function pointer addresses (ir_const_addr). This is
     /// required for AOT C emission where addresses are not known at compile time.
     aot_mode: bool = false,
+    /// True for interpreter-free (strict) AOT builds
+    /// (`--interpreter-fallback=false`), where any construct that would require
+    /// interpreter re-entry at runtime must be rejected at build time rather
+    /// than compiled to a path that fatals at runtime.
+    interpreter_free: bool = false,
     /// True when the build targets a freestanding triple. Native word calls
     /// then route through `jitNativeWordCall` instead of the direct `onez_n_*`
     /// wrapper symbols, which are exported by the hosted runtime only.
@@ -2980,6 +3004,22 @@ fn resetStackToPhysicalPreservingRows(stack: []StackEntry, sp: usize) void {
 /// and its effect on the opaque region cannot be modeled. The abstract stack resyncs
 /// to the live runtime stack with a fresh row, matching how a row-introducing call
 /// collapses the stack.
+/// Collapse the abstract stack to a single fresh row region after a call whose
+/// real result depth is runtime-determined. Reloads the live stack pointer so
+/// the row's top maps to the new physical top, matching how an unresolved
+/// dynamic call collapses the stack. Used at a call site to a row-returning
+/// callee, where the declared concrete output count does not model the result.
+fn collapseToFreshRow(state: *CompileState, stack: []StackEntry, sp: *usize) void {
+    reloadBaseAfterDynamicCall(state);
+    sp.* = 1;
+    stack[0] = .{ .row_region = state.nextRowId() };
+    // The collapse is driven by a genuinely variable-arity callee, so this
+    // word's own output depth becomes variable unless a later normalizing `if`
+    // reconciles it. Propagating the flag lets a word that merely passes a
+    // variable result through inherit the caller-collapse requirement.
+    state.variable_arity = true;
+}
+
 fn settleRowAwareStack(state: *CompileState, stack: []StackEntry, sp: *usize, inputs: usize, outputs: usize) void {
     const sp_before = sp.*;
     const had_row = sp_before > 0 and stack[0].isRowRegion();
@@ -3310,36 +3350,114 @@ fn emitResolvedNativeCallback(
     }
 }
 
-/// Emit a word call whose effect on the abstract stack cannot be modeled, as an
-/// opaque dynamic call: flush the abstract stack to physical memory, emit the
-/// call, then collapse the abstract stack to a fresh `row_region` so subsequent
-/// instructions above the region keep compiling. Used both for native callees
-/// with unresolved row-variable effects and for runtime-depth indexed stack ops.
-/// Returns true when compilation should `continue` (the call falls through) and
-/// false when it diverged and the caller should `break`.
-fn emitDynamicRowFallback(
+/// Emit a word call whose effect on the abstract stack cannot be modeled, as an opaque dynamic call.
+/// Used both for native callees with unresolved row-variable effects and for runtime-depth indexed
+/// stack ops.
+///
+/// Returns true when compilation should `continue`; false when it diverged and the caller should `break`.
+fn emitDynamicRowFallback(state: *CompileState, stack: []StackEntry, sp: *usize, name: []const u8, resolved: ResolvedWord, line: usize) IrCodegenError!bool {
+    return emitDynamicRowFallbackPreserving(state, stack, sp, name, resolved, line, 0);
+}
+
+/// After the call keeps the callee's trailing `preserve` concrete outputs live above the collapsed
+/// row instead of folding them into it.
+///
+/// Unspecializable row-variable callee whose declared effect keeps concrete values above the output
+/// row variable:
+///
+///     2dip: ( ..a x y quot -- ..b x y )
+///
+/// keeps `x y`. Collapsing only the region the callee's quotation parameter actually touched (`..b`);
+/// the threaded `x y` stay as `raw_at_slot` entries pinned at the live physical top, so a combinator
+/// threading them keeps operating on real entries.
+///
+/// base_idx is set to `new_sp - 1 - preserve` so abstract slot 0 (i.e., the row) maps just below the
+/// preserved suffix and abstract slots `1..=preserve` map to the top `preserve` physical slots.
+/// `preserve == 0` is the plain collapse to `sp == 1`.
+fn emitDynamicRowFallbackPreserving(state: *CompileState, stack: []StackEntry, sp: *usize, name: []const u8, resolved: ResolvedWord, line: usize, preserve: usize) IrCodegenError!bool {
+    try materializeQuotations(state, stack, sp.*);
+    flushToPhysicalStack(state, stack, sp.*);
+
+    const ctx_val = emitCallbackPreamble(state, sp.*);
+    if (resolved.is_native) {
+        emitNativeWordCall(state, ctx_val, name, resolved, line);
+    } else if (resolved.is_generic) {
+        emitAotGenericDispatch(state, resolved.dispatch_id, resolved.word_id, name, line);
+    } else {
+        emitAotWordCall(state, ctx_val, name, resolved, line);
+    }
+
+    if (exitFallsThrough(state.exit_kind)) {
+        if (preserve == 0) {
+            reloadBaseAfterDynamicCall(state);
+            sp.* = 1;
+            stack[0] = .{ .row_region = state.nextRowId() };
+        } else {
+            const ctx = state.ctx;
+            const new_sp_val = c._ir_LOAD(ctx, c.IR_ADDR, state.sp_ptr);
+            const off_const = c.ir_const_addr(ctx, 1 + preserve);
+            state.base_idx = c.ir_fold2(ctx, c.IR_OPT(c.IR_SUB, c.IR_ADDR), new_sp_val, off_const);
+            state.sp_val = new_sp_val;
+            refreshCachedStackPointer(state);
+            sp.* = 1 + preserve;
+            stack[0] = .{ .row_region = state.nextRowId() };
+            var i: usize = 1;
+            while (i <= preserve) : (i += 1) stack[i] = .{ .raw_at_slot = i };
+        }
+        return true;
+    }
+
+    return false;
+}
+
+/// Count the trailing concrete outputs that sit above the last output row variable in `eff`.
+///
+/// Returns 0 when the outputs carry no row variable (the plain collapse applies) or ends with a
+/// row variable (no concrete suffix to preserve). For example, for
+///
+///     2dip: ( ..a x y quot -- ..b x y )
+///
+/// this value is 2 (i.e., `x` and `y`).
+fn trailingConcreteOutputs(eff: *const StackEffect) usize {
+    var has_row = false;
+    for (eff.outputs) |p| {
+        if (p.is_row_variable) {
+            has_row = true;
+            break;
+        }
+    }
+    if (!has_row) return 0;
+    var count: usize = 0;
+    var i = eff.outputs.len;
+    while (i > 0) {
+        i -= 1;
+        if (eff.outputs[i].is_row_variable) break;
+        count += 1;
+    }
+    return count;
+}
+
+/// Route an inline stack op (`swap`/`over`/`dup`) that reached below the
+/// abstract base into the implicit caller row: resolve it as a native and emit
+/// it against the live physical stack via emitDynamicRowFallback, collapsing the
+/// abstract stack to a fresh row_region. Returns true to `continue`, false to
+/// `break`. Caller must already be in aot_mode.
+fn emitInlineRowUnderflow(
     state: *CompileState,
     stack: []StackEntry,
     sp: *usize,
     name: []const u8,
-    resolved: ResolvedWord,
     line: usize,
 ) IrCodegenError!bool {
-    try materializeQuotations(state, stack, sp.*);
-    flushToPhysicalStack(state, stack, sp.*);
-    const ctx_val = emitCallbackPreamble(state, sp.*);
-    if (resolved.is_native) {
-        emitNativeWordCall(state, ctx_val, name, resolved, line);
-    } else {
-        emitAotWordCall(state, ctx_val, name, resolved, line);
-    }
-    if (exitFallsThrough(state.exit_kind)) {
-        reloadBaseAfterDynamicCall(state);
-        sp.* = 1;
-        stack[0] = .{ .row_region = state.nextRowId() };
-        return true;
-    }
-    return false;
+    const res = state.resolver orelse {
+        state.not_compilable_reason = .unresolvable_word;
+        return IrCodegenError.NotCompilable;
+    };
+    const resolved = res.resolve(name, res.user_data) orelse {
+        state.not_compilable_reason = .unresolvable_word;
+        return IrCodegenError.NotCompilable;
+    };
+    return emitDynamicRowFallback(state, stack, sp, name, resolved, line);
 }
 
 /// Emit a polymorphic struct native call (make-struct-instance,
@@ -3535,6 +3653,150 @@ fn emitIndirectQuotCall(
     if (state.refresh_stack_fn != c.IR_UNUSED) {
         refreshCachedStackPointer(state);
     }
+}
+
+/// Settle one branch of an if-over-row before its END so both branches leave the
+/// physical stack at a consistent height for the merge's sp reload. When the
+/// branch only ran abstractly-tracked ops above the incoming row, `base_idx` is
+/// unchanged and the physical sp must be stored from the abstract depth. When the
+/// branch collapsed to a fresh row mid-way (a row-introducing call), `base_idx`
+/// moved and the live runtime sp is already correct, so leave it.
+fn finalizeRowBranch(state: *CompileState, stack: []StackEntry, branch_sp: usize, entry_base_idx: c.ir_ref) void {
+    flushToPhysicalStack(state, stack, branch_sp);
+    if (state.base_idx != entry_base_idx) return;
+    const sp_const = c.ir_const_addr(state.ctx, branch_sp);
+    const new_sp = c.ir_fold2(state.ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, sp_const);
+    c._ir_STORE(state.ctx, state.sp_ptr, new_sp);
+}
+
+/// Decide the variable-arity flag after an if-over-row whose branches both fall
+/// through. Two concrete arms reconcile to a fixed depth and may reset the flag;
+/// an arm that collapsed to an opaque row carries no trustworthy depth, so it can
+/// only accumulate a difference detected deeper, never clobber it.
+fn mergedVariableArity(prev: bool, true_sp: usize, false_sp: usize, any_row_arm: bool) bool {
+    if (any_row_arm) return prev or (true_sp != false_sp);
+    return true_sp != false_sp;
+}
+
+/// Emit an `if` whose condition is a symbolic row: the live physical top holds
+/// the boolean, and the remainder of the stack is opaque. Read truthiness from
+/// the physical top, pop it, compile both branch bodies against a fresh row, and
+/// rejoin to a single fresh row at the merge. AOT-only; the row reaches the live
+/// runtime stack through native callbacks the branch bodies emit, so concrete
+/// abstract modeling is neither possible nor needed. A branch quotation given as
+/// a `raw_at_slot` value rather than a `quotation_body` is dispatched at runtime.
+fn emitIfOverRow(
+    state: *CompileState,
+    stack: []StackEntry,
+    sp: *usize,
+    true_entry: StackEntry,
+    false_entry: StackEntry,
+    true_body: ?[]const Instruction,
+    false_body: ?[]const Instruction,
+) IrCodegenError!void {
+    const ctx = state.ctx;
+
+    // Truthiness of the live physical top, read before the condition is popped.
+    const cond_ref = emitSlotTruthiness(ctx, state.base_addr, 0, state);
+    emitReleaseSlot(state, 0);
+
+    // Pop the condition from the physical stack, then resync the abstract row to
+    // the new live top so both branches model a single fresh row.
+    const one_const = c.ir_const_addr(ctx, 1);
+    const popped_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_SUB, c.IR_ADDR), state.sp_val, one_const);
+    c._ir_STORE(ctx, state.sp_ptr, popped_sp);
+    reloadBaseAfterDynamicCall(state);
+    sp.* = 1;
+    stack[0] = .{ .row_region = state.nextRowId() };
+
+    const saved_exit_kind = state.exit_kind;
+    const saved_loop_end_set = state.loop_end_set;
+    const saved_items_ptr = state.items_ptr;
+    const saved_base_addr = state.base_addr;
+    const saved_sp_val = state.sp_val;
+    const saved_base_idx = state.base_idx;
+
+    const if_ref = c._ir_IF(ctx, cond_ref);
+
+    c._ir_IF_TRUE(ctx, if_ref);
+    state.recordBlockStart(ctx.unnamed_0.control);
+    state.exit_kind = .falls_through;
+    var true_sp: usize = 1;
+    stack[0] = .{ .row_region = state.nextRowId() };
+    if (true_body) |tb| {
+        try compileInstructions(state, tb, stack, &true_sp);
+    } else {
+        emitIfBranchDispatch(state, stack, &true_sp, true_entry.raw_at_slot);
+    }
+    const true_exit_kind = state.exit_kind;
+    var end_true: c.ir_ref = c.IR_UNUSED;
+    var true_ends_on_row = false;
+    if (exitFallsThrough(true_exit_kind)) {
+        finalizeRowBranch(state, stack, true_sp, saved_base_idx);
+        true_ends_on_row = hasRowRegion(stack, true_sp);
+        end_true = c._ir_END(ctx);
+    }
+
+    state.items_ptr = saved_items_ptr;
+    state.base_addr = saved_base_addr;
+    state.sp_val = saved_sp_val;
+    state.base_idx = saved_base_idx;
+
+    c._ir_IF_FALSE(ctx, if_ref);
+    state.recordBlockStart(ctx.unnamed_0.control);
+    state.exit_kind = .falls_through;
+    var false_sp: usize = 1;
+    stack[0] = .{ .row_region = state.nextRowId() };
+    if (false_body) |fb| {
+        try compileInstructions(state, fb, stack, &false_sp);
+    } else {
+        emitIfBranchDispatch(state, stack, &false_sp, false_entry.raw_at_slot);
+    }
+    const false_exit_kind = state.exit_kind;
+    var false_ends_on_row = false;
+    if (exitFallsThrough(false_exit_kind)) {
+        finalizeRowBranch(state, stack, false_sp, saved_base_idx);
+        false_ends_on_row = hasRowRegion(stack, false_sp);
+    }
+
+    const true_diverged = !exitFallsThrough(true_exit_kind);
+    const false_diverged = !exitFallsThrough(false_exit_kind);
+
+    if (true_diverged and false_diverged) {
+        state.exit_kind = mergeNonFallthroughExitKinds(true_exit_kind, false_exit_kind);
+        return;
+    } else if (true_diverged) {
+        // Only the false path continues; it falls through after IF_FALSE.
+        reloadBaseAfterDynamicCall(state);
+        sp.* = 1;
+        stack[0] = .{ .row_region = state.nextRowId() };
+        state.exit_kind = saved_exit_kind;
+    } else if (false_diverged) {
+        c._ir_BEGIN(ctx, end_true);
+        reloadBaseAfterDynamicCall(state);
+        sp.* = 1;
+        stack[0] = .{ .row_region = state.nextRowId() };
+        state.exit_kind = saved_exit_kind;
+    } else {
+        // Both branches fall through. When they leave different physical depths
+        // (each branch stored its own sp via finalizeRowBranch), the word's
+        // runtime output depth genuinely varies, so a caller must collapse to a
+        // row rather than trust the declared output count. When both leave equal
+        // concrete depths, the merge reconciles to that fixed depth, normalizing
+        // away any variability a branch inherited from a variable-arity callee.
+        // An arm that collapsed to an opaque row carries no trustworthy depth
+        // (its abstract sp is 1 regardless of runtime depth), so it cannot
+        // disprove a difference detected at a deeper if-over-row.
+        state.variable_arity = mergedVariableArity(state.variable_arity, true_sp, false_sp, true_ends_on_row or false_ends_on_row);
+        const end_false = c._ir_END(ctx);
+        c._ir_MERGE_2(ctx, end_true, end_false);
+        state.recordBlockStart(ctx.unnamed_0.control);
+        reloadBaseAfterDynamicCall(state);
+        sp.* = 1;
+        stack[0] = .{ .row_region = state.nextRowId() };
+        state.exit_kind = saved_exit_kind;
+    }
+    state.loop_end_set = saved_loop_end_set;
 }
 
 /// Emit a runtime quotation dispatch for an `if` branch where the quotation
@@ -4177,6 +4439,14 @@ fn compileInstructions(
     const bail_status = state.bail_status;
 
     for (instructions, 0..) |instr, idx| {
+        if (std.posix.getenv("ONEZ_DEBUG_TRACE")) |tgt| {
+            if (state.self_name) |sn| {
+                if (std.mem.eql(u8, sn, tgt)) {
+                    const nm = instr.op.callTargetName() orelse @tagName(instr.op);
+                    std.debug.print("TRACE {s} sp={d} hasrow={} op={s} name={s}\n", .{ sn, sp.*, hasRowRegion(stack, sp.*), @tagName(instr.op), nm });
+                }
+            }
+        }
         if (state.dynamic_call_emitted) {
             state.not_compilable_reason = .post_dynamic_call;
             return IrCodegenError.NotCompilable;
@@ -4418,7 +4688,17 @@ fn compileInstructions(
             .call_word, .call_word_direct => {
                 const name = instr.op.callTargetName().?;
                 if (std.mem.eql(u8, name, "dup")) {
-                    if (sp.* < 1) return IrCodegenError.StackUnderflow;
+                    if (sp.* < 1) {
+                        if (state.aot_mode) {
+                            if (try emitInlineRowUnderflow(state, stack, sp, name, instr.line)) continue;
+                            break;
+                        }
+                        return IrCodegenError.StackUnderflow;
+                    }
+                    if (state.aot_mode and stack[sp.* - 1] == .row_region) {
+                        if (try emitInlineRowUnderflow(state, stack, sp, name, instr.line)) continue;
+                        break;
+                    }
                     stack[sp.*] = try cloneStackEntry(state, state.base_addr, stack[sp.* - 1], sp.*);
                     sp.* += 1;
                 } else if (std.mem.eql(u8, name, "drop")) {
@@ -4445,15 +4725,48 @@ fn compileInstructions(
                         sp.* -= 1;
                     }
                 } else if (std.mem.eql(u8, name, "swap")) {
-                    if (sp.* < 2) return IrCodegenError.StackUnderflow;
+                    if (sp.* < 2) {
+                        // Reaches one below the abstract base into the caller
+                        // row (the `swap drop` shape after a row-collapsing
+                        // call); emit native swap against the live stack.
+                        if (state.aot_mode) {
+                            if (try emitInlineRowUnderflow(state, stack, sp, name, instr.line)) continue;
+                            break;
+                        }
+                        return IrCodegenError.StackUnderflow;
+                    }
                     const top = stack[sp.* - 1];
                     const second = stack[sp.* - 2];
+                    if (state.aot_mode and (top == .row_region or second == .row_region)) {
+                        // A swap whose pair touches the row cannot be tracked as
+                        // an abstract reorder -- that would move the row off its
+                        // pinned slot 0 and desync a later live sp-relative op.
+                        // Emit the native swap against the live physical stack
+                        // and collapse to a fresh row pinned at slot 0, the same
+                        // sp-relative path the indexed ops and the sp<2 swap use.
+                        if (try emitInlineRowUnderflow(state, stack, sp, name, instr.line)) continue;
+                        break;
+                    }
                     // Track swap abstractly without physical modification.
                     // flushToPhysicalStack resolves cross-references later.
                     stack[sp.* - 2] = top;
                     stack[sp.* - 1] = second;
                 } else if (std.mem.eql(u8, name, "over")) {
-                    if (sp.* < 2) return IrCodegenError.StackUnderflow;
+                    if (sp.* < 2) {
+                        if (state.aot_mode) {
+                            if (try emitInlineRowUnderflow(state, stack, sp, name, instr.line)) continue;
+                            break;
+                        }
+                        return IrCodegenError.StackUnderflow;
+                    }
+                    if (state.aot_mode and (stack[sp.* - 1] == .row_region or stack[sp.* - 2] == .row_region)) {
+                        // The over source or the top is the row: cloning a
+                        // concrete value above the row would un-pin it, so emit
+                        // the native over against the live stack and collapse to
+                        // a fresh row pinned at slot 0.
+                        if (try emitInlineRowUnderflow(state, stack, sp, name, instr.line)) continue;
+                        break;
+                    }
                     stack[sp.*] = try cloneStackEntry(state, state.base_addr, stack[sp.* - 2], sp.*);
                     sp.* += 1;
                 } else if (std.mem.eql(u8, name, "t")) {
@@ -4641,6 +4954,10 @@ fn compileInstructions(
                         },
                         .raw_at_slot => |s| emitSlotTruthiness(ctx, state.base_addr, s, state),
                         .row_region => {
+                            if (state.aot_mode) {
+                                try emitIfOverRow(state, stack, sp, true_entry, false_entry, true_body, false_body);
+                                continue;
+                            }
                             state.not_compilable_reason = .quotation_truthiness;
                             return IrCodegenError.NotCompilable;
                         },
@@ -4667,6 +4984,11 @@ fn compileInstructions(
                     // that are only defined on the IF_TRUE path.
                     const saved_items_ptr = state.items_ptr;
                     const saved_base_addr = state.base_addr;
+                    // A row-collapsing op in the true branch mutates these; the
+                    // false branch and the merge must resume from the pre-if
+                    // values that dominate both paths.
+                    const saved_base_idx = state.base_idx;
+                    const saved_sp_val = state.sp_val;
 
                     // Infer the branch effect when one branch is raw_at_slot.
                     // The raw_at_slot branch is assumed to have the same effect
@@ -4713,6 +5035,17 @@ fn compileInstructions(
                     // get END for well-formed END/MERGE structure.
                     if (if (state.aot_mode) exitFallsThrough(true_exit_kind) else true_exit_kind != .loop_diverged) {
                         flushToPhysicalStack(state, stack, sp.*);
+                        // Persist the physical sp so a row-aware merge can reload
+                        // it. A branch that collapsed to a fresh row moved base_idx
+                        // and already left the runtime sp live; one that only ran
+                        // abstract ops over a pre-existing row kept base_idx and
+                        // must store the height. Harmless with no row, as it equals
+                        // the epilogue's own store.
+                        if (state.aot_mode and state.base_idx == saved_base_idx) {
+                            const sp_const = c.ir_const_addr(ctx, sp.*);
+                            const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, sp_const);
+                            c._ir_STORE(ctx, state.sp_ptr, new_sp);
+                        }
                         end_true = c._ir_END(ctx);
                     }
 
@@ -4720,6 +5053,8 @@ fn compileInstructions(
                     // it uses refs from before the IF that dominate both paths.
                     state.items_ptr = saved_items_ptr;
                     state.base_addr = saved_base_addr;
+                    state.base_idx = saved_base_idx;
+                    state.sp_val = saved_sp_val;
 
                     // Emit false branch
                     c._ir_IF_FALSE(ctx, if_ref);
@@ -4775,10 +5110,32 @@ fn compileInstructions(
                     } else {
                         // Neither branch terminated: normal merge.
                         flushToPhysicalStack(state, saved_stack, false_sp);
+                        const false_has_row = hasRowRegion(saved_stack, false_sp);
+                        if (state.aot_mode and state.base_idx == saved_base_idx) {
+                            const sp_const = c.ir_const_addr(ctx, false_sp);
+                            const new_sp = c.ir_fold2(ctx, c.IR_OPT(c.IR_ADD, c.IR_ADDR), state.base_idx, sp_const);
+                            c._ir_STORE(ctx, state.sp_ptr, new_sp);
+                        }
                         const end_false = c._ir_END(ctx);
                         c._ir_MERGE_2(ctx, end_true, end_false);
                         state.recordBlockStart(ctx.unnamed_0.control);
-                        if (!symbolicShapeMatches(stack, sp.*, saved_stack, false_sp)) return IrCodegenError.StackShapeMismatch;
+                        if (!symbolicShapeMatches(stack, sp.*, saved_stack, false_sp)) {
+                            const true_has_row = hasRowRegion(stack, sp.*);
+                            // A row on either side means one branch left an opaque
+                            // result; the two physical tops still agree, so rejoin
+                            // to a single fresh row read from the live sp both
+                            // paths stored. A genuine depth mismatch with no row
+                            // is still a stack-effect error.
+                            if (state.aot_mode and (true_has_row or false_has_row)) {
+                                reloadBaseAfterDynamicCall(state);
+                                sp.* = 1;
+                                stack[0] = .{ .row_region = state.nextRowId() };
+                                state.exit_kind = saved_exit_kind;
+                                state.loop_end_set = saved_loop_end_set;
+                                continue;
+                            }
+                            return IrCodegenError.StackShapeMismatch;
+                        }
                         if (state.refresh_stack_fn != c.IR_UNUSED) {
                             refreshCachedStackPointer(state);
                         }
@@ -4821,6 +5178,32 @@ fn compileInstructions(
                                 const is_null = c.ir_fold2(ctx, c.IR_OPT(c.IR_EQ, c.IR_BOOL), code_ptr_val, null_addr);
                                 const if_null = c._ir_IF(ctx, is_null);
 
+                                // Both branches flush the pending abstract stack
+                                // to physical memory, but flushToPhysicalStack
+                                // mutates the shared `stack`/`sp` state, resetting
+                                // each entry to physical identity. The cold branch
+                                // is emitted first, so its flush would leave the
+                                // hot branch flushing an already-identity stack --
+                                // a silent no-op that drops the physical
+                                // rearrangement the direct call needs (e.g. a
+                                // preceding `pick-n swap` that left a cross-slot
+                                // reference). Snapshot here and restore before the
+                                // hot branch's flush so each branch flushes from
+                                // the same pre-flush state. The cold branch's
+                                // `sp += 1` widens the flush by one slot, so the
+                                // snapshot covers `sp + 1` entries. The cold
+                                // branch's callback also refreshes the cached
+                                // items_ptr / base_addr to refs defined inside the
+                                // cold block, which do not dominate the hot block;
+                                // restore those too so the hot branch's flush moves
+                                // are anchored to a dominating base.
+                                const snapshot_len = @min(sp.* + 1, stack.len);
+                                var saved_stack: [max_abstract_stack_depth]StackEntry = undefined;
+                                @memcpy(saved_stack[0..snapshot_len], stack[0..snapshot_len]);
+                                const saved_sp = sp.*;
+                                const saved_items_ptr = state.items_ptr;
+                                const saved_base_addr = state.base_addr;
+
                                 // Cold path: interpreter fallback for quotations
                                 // without a code_ptr (e.g., >quotation-constructed).
                                 c._ir_IF_TRUE_cold(ctx, if_null);
@@ -4842,6 +5225,10 @@ fn compileInstructions(
                                 // Hot path: quotation is compiled, call directly
                                 c._ir_IF_FALSE(ctx, if_null);
                                 {
+                                    @memcpy(stack[0..snapshot_len], saved_stack[0..snapshot_len]);
+                                    sp.* = saved_sp;
+                                    state.items_ptr = saved_items_ptr;
+                                    state.base_addr = saved_base_addr;
                                     flushToPhysicalStack(state, stack, sp.*);
 
                                     const new_sp_const = c.ir_const_addr(ctx, sp.*);
@@ -4869,6 +5256,14 @@ fn compileInstructions(
                                 if (sp.* < info.input_count) return IrCodegenError.StackUnderflow;
                                 sp.* = sp.* - info.input_count + info.output_count;
                                 resetStackToPhysical(stack, sp.*);
+                            } else if (state.aot_mode and state.interpreter_free) {
+                                // Strict AOT: the cold path above re-enters the
+                                // interpreter when the runtime quotation has no
+                                // compiled code_ptr, which fatals at runtime in
+                                // an interpreter-free binary. Reject the build
+                                // instead of compiling a path that cannot run.
+                                state.not_compilable_reason = .abstract_stack_underflow;
+                                return IrCodegenError.NotCompilable;
                             } else {
                                 // Unresolved quotation effect (row variables).
                                 // Reload physical sp and insert row_region so
@@ -5311,8 +5706,22 @@ fn compileInstructions(
                     emitCallbackPostCheck(state, call_result, call_result, null, .{ .builtin = .{ .kind = frame_kind, .line = instr.line } });
 
                     sp.* -= 2;
-                    state.dynamic_call_emitted = true;
-                    state.error_handler_terminal = true;
+                    if (state.aot_mode and idx != instructions.len - 1) {
+                        // The handler callback ran a quotation whose row-variable
+                        // output makes the stack opaque, like with-parameter.
+                        // Collapse to a fresh row so the instructions that consume
+                        // its result keep compiling, rather than abandoning at the
+                        // next instruction. When the op is last, the word returns
+                        // through the live-sp path below instead.
+                        if (exitFallsThrough(state.exit_kind)) {
+                            reloadBaseAfterDynamicCall(state);
+                            sp.* = 1;
+                            stack[0] = .{ .row_region = state.nextRowId() };
+                        }
+                    } else {
+                        state.dynamic_call_emitted = true;
+                        state.error_handler_terminal = true;
+                    }
                 } else if (isDynamicVarOp(name)) {
                     const is_get = std.mem.eql(u8, name, "get");
                     const required: usize = if (is_get) 1 else 3;
@@ -5371,6 +5780,40 @@ fn compileInstructions(
                 {
                     // Self-recursive tail call: emit back-edge to LOOP_BEGIN
                     const ic = state.input_count;
+                    // When a symbolic row sits under the call the physical depth
+                    // is unknown, so the loop-back-edge argument copy cannot be
+                    // laid out. Emit an ordinary recursive call against the live
+                    // stack and collapse to a row instead.
+                    if (state.aot_mode and (sp.* < ic or hasRowRegion(stack, sp.*))) {
+                        // Bounded-row drift guard: a tail recursion consuming `ic` inputs cannot
+                        // leave more than `ic` tracked entries above a bounded row.
+                        //
+                        // The surplus strands above the row and accumulates every iteration. When
+                        // the abstract stack is a single row pinned at slot 0 with more than `ic`
+                        // concrete entries above it, the body is not stack-neutral across the row;
+                        // emitting the recursive call against the live stack would miscompile into
+                        // a growing stack that faults at runtime, so reject cleanly.
+                        //
+                        // Collapsed shapes (0..ic entries above the row) keep the live-stack
+                        // recursive fallback.
+                        if (sp.* > 1 and stack[0].isRowRegion() and !hasRowRegion(stack[1..sp.*], sp.* - 1) and sp.* - 1 > @as(usize, ic)) {
+                            return IrCodegenError.StackShapeMismatch;
+                        }
+
+                        const res = state.resolver orelse {
+                            state.not_compilable_reason = .unresolvable_word;
+                            return IrCodegenError.NotCompilable;
+                        };
+
+                        const resolved = res.resolve(name, res.user_data) orelse {
+                            state.not_compilable_reason = .unresolvable_word;
+                            return IrCodegenError.NotCompilable;
+                        };
+
+                        if (try emitDynamicRowFallback(state, stack, sp, name, resolved, instr.line)) continue;
+                        break;
+                    }
+
                     if (sp.* < ic) return IrCodegenError.StackUnderflow;
 
                     // Bail if both if-branches already set a loop end
@@ -5503,35 +5946,65 @@ fn compileInstructions(
                         return IrCodegenError.NotCompilable;
                     };
 
-                    // Indexed stack ops: a literal depth either rewrites the
-                    // abstract stack in place over a row, or rejects when it
-                    // targets the row interior. A runtime depth has no literal to
-                    // inspect, so emit the native op against the live stack and
-                    // collapse to a row_region: the native addresses the slot from
-                    // the runtime `n`, performs the shuffle, and raises the same
-                    // out-of-range error the interpreter does.
+                    // Literal-count `array-n` folds to a concrete-arity array construction: the count
+                    // names exactly how many elements the native consumes, so emit the native against
+                    // the live stack and settle the abstract stack with concrete in / out counts
+                    // instead of collapsing to an opaque row_region. A row sitting below the packed
+                    // elements is preserved by settleRowAwareStack. A non-literal runtime count
+                    // falls through to the unchanged row-variable handling below.
+                    if (resolved.is_native and std.mem.eql(u8, name, "array-n")) {
+                        if (extractPrecedingLiteralDepth(instructions, idx)) |count| {
+                            const effective_in = count + 1;
+                            if (sp.* < effective_in) return IrCodegenError.StackUnderflow;
+                            try materializeQuotations(state, stack, sp.*);
+                            flushToPhysicalStack(state, stack, sp.*);
+                            const ctx_val = emitCallbackPreamble(state, sp.*);
+                            emitNativeWordCall(state, ctx_val, name, resolved, instr.line);
+                            if (exitFallsThrough(state.exit_kind)) {
+                                settleRowAwareStack(state, stack, sp, effective_in, 1);
+                            }
+                            continue;
+                        }
+                    }
+
+                    // Indexed stack ops over a symbolic row.
+                    //
+                    // A literal depth that provably stays above the row rewrites the abstract stack in
+                    // place; otherwise, the depth reaches into the opaque row, or reaches below the
+                    // modeled entries into it, the op is emitted against the live physical stack and
+                    // the abstract stack collapses to a fresh row_region, exactly as a runtime depth
+                    // and the inline row-underflow shuffles do.
+                    //
+                    // A literal depth with no row present falls through to the general native emission,
+                    // which resets the abstract stack to mirror the physical one.
                     if (isIndexedStackOp(name)) {
                         if (extractPrecedingLiteralDepth(instructions, idx)) |depth| {
-                            // The depth argument is on top of the abstract stack.
-                            // After popping it, the deepest position the operation
-                            // can touch is sp - 2 - depth (0-indexed from bottom).
-                            if (sp.* >= 2 and depth <= sp.* - 2) {
-                                const target = sp.* - 2 - depth;
-                                if (findRowRegionIndex(stack, sp.*)) |row_idx| {
-                                    if (target <= row_idx) {
-                                        state.not_compilable_reason = .indexed_access_into_row;
-                                        return IrCodegenError.NotCompilable;
-                                    }
-                                    // Row exists but access targets known slots.
-                                    // Rewrite the StackEntry array directly
-                                    // instead of calling the native function.
+                            if (findRowRegionIndex(stack, sp.*)) |row_idx| {
+                                // After popping the depth literal, the deepest slot the op can touch is:
+                                //
+                                //     sp - 2 - depth
+                                //
+                                // The op stays above the row only when that slot is a known entry strictly
+                                // above the row_idx. A depth that exceeds the modeled entries (sp - 2), or
+                                // lands at or below the row reaches into the opaque region and must be
+                                // emitted live.
+                                const stays_above = sp.* >= 2 and depth <= sp.* - 2 and (sp.* - 2 - depth) > row_idx;
+                                if (stays_above) {
                                     try rewriteIndexedStackOp(state, name, stack, sp, depth);
                                     continue;
                                 }
+
+                                if (state.aot_mode) {
+                                    if (try emitDynamicRowFallback(state, stack, sp, name, resolved, instr.line)) continue;
+                                    break;
+                                }
+
+                                state.not_compilable_reason = .indexed_access_into_row;
+                                return IrCodegenError.NotCompilable;
                             }
-                            // Literal depth with no row: fall through to the
-                            // general native emission, which resets the abstract
-                            // stack to mirror the physically-rearranged stack.
+
+                            // Literal depth with no row: fall through to the general native emission,
+                            // which resets the abstract stack to mirror the physically-rearranged stack.
                         } else if (state.aot_mode) {
                             if (try emitDynamicRowFallback(state, stack, sp, name, resolved, instr.line)) {
                                 continue;
@@ -5576,7 +6049,16 @@ fn compileInstructions(
                             // `compound_uncompiled` is non-zero. The static cross-check in
                             // `AotFallbackStaticCheck` guards the classification contract by
                             // comparing the build-time inventory against the assembled C.
-                            if (try emitDynamicRowFallback(state, stack, sp, name, resolved, instr.line)) {
+                            //
+                            // When the callee keeps concrete outputs above its
+                            // output row variable (e.g. `2dip`'s `x y`), preserve
+                            // them as live entries above the bounded row so a
+                            // combinator threading them -- `times` decrementing
+                            // its counter after `dup 2dip` -- keeps operating on
+                            // real entries instead of reaching into a collapsed
+                            // region.
+                            const preserve = trailingConcreteOutputs(callee_eff);
+                            if (try emitDynamicRowFallbackPreserving(state, stack, sp, name, resolved, instr.line, preserve)) {
                                 continue;
                             }
                             break;
@@ -5588,7 +6070,17 @@ fn compileInstructions(
 
                     if (resolved.is_native) {
                         // Generic native word callback
-                        if (sp.* < effective_in) return IrCodegenError.StackUnderflow;
+                        if (sp.* < effective_in) {
+                            // Reaching below the declared inputs touches the
+                            // implicit caller row. In AOT mode emit the native
+                            // against the live stack and collapse to a row,
+                            // rather than rejecting as an abstract underflow.
+                            if (state.aot_mode) {
+                                if (try emitDynamicRowFallback(state, stack, sp, name, resolved, instr.line)) continue;
+                                break;
+                            }
+                            return IrCodegenError.StackUnderflow;
+                        }
 
                         try materializeQuotations(state, stack, sp.*);
                         flushToPhysicalStack(state, stack, sp.*);
@@ -5622,7 +6114,13 @@ fn compileInstructions(
                         // the AOT binary works across process boundaries. The
                         // protocol and combinator bounds use parallel slot
                         // tables and helper exports.
-                        if (sp.* < effective_in) return IrCodegenError.StackUnderflow;
+                        if (sp.* < effective_in) {
+                            // Reaches into the implicit caller row: route the
+                            // bounded generic through plain generic dispatch
+                            // against the live stack and collapse to a row.
+                            if (try emitDynamicRowFallback(state, stack, sp, name, resolved, instr.line)) continue;
+                            break;
+                        }
 
                         try materializeQuotations(state, stack, sp.*);
                         flushToPhysicalStack(state, stack, sp.*);
@@ -5641,7 +6139,14 @@ fn compileInstructions(
                         // A plain (non-bounded) generic instead routes through the
                         // dispatch helper so a registered method runs, falling to
                         // the word's default body on a miss.
-                        if (sp.* < effective_in) return IrCodegenError.StackUnderflow;
+                        if (sp.* < effective_in) {
+                            // A compound or generic word reaching below its
+                            // declared inputs touches the implicit caller row;
+                            // emit it against the live stack and collapse to a
+                            // row. This is the `(file-use-targets) nip` shape.
+                            if (try emitDynamicRowFallback(state, stack, sp, name, resolved, instr.line)) continue;
+                            break;
+                        }
 
                         try materializeQuotations(state, stack, sp.*);
                         flushToPhysicalStack(state, stack, sp.*);
@@ -5658,7 +6163,11 @@ fn compileInstructions(
                         }
 
                         if (exitFallsThrough(state.exit_kind)) {
-                            settleRowAwareStack(state, stack, sp, effective_in, effective_out);
+                            if (resolved.returns_row) {
+                                collapseToFreshRow(state, stack, sp);
+                            } else {
+                                settleRowAwareStack(state, stack, sp, effective_in, effective_out);
+                            }
                         }
                     } else if (resolved.bounded_constraint != null) {
                         // Bounded generic dispatch: emit the helper that
@@ -5749,8 +6258,12 @@ fn compileInstructions(
                                 refreshCachedStackPointer(state);
                             }
 
-                            // Adjust abstract stack based on specialized effect
-                            settleRowAwareStack(state, stack, sp, effective_in, effective_out);
+                            if (resolved.returns_row) {
+                                collapseToFreshRow(state, stack, sp);
+                            } else {
+                                // Adjust abstract stack based on specialized effect
+                                settleRowAwareStack(state, stack, sp, effective_in, effective_out);
+                            }
                         }
                     }
                 }
@@ -6602,9 +7115,10 @@ pub fn emitWordCAot(
     slot_maps: ?*const AotImageSlotMaps,
     emit_slot_table_literals: bool,
     source_file: ?[]const u8,
+    interpreter_free: bool,
     freestanding: bool,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
-    return emitWordCAotWithCName(instructions, input_count, output_count, name, null, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, reason_out, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out, slot_maps, emit_slot_table_literals, source_file, freestanding);
+    return emitWordCAotWithCName(instructions, input_count, output_count, name, null, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, reason_out, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out, slot_maps, emit_slot_table_literals, source_file, interpreter_free, freestanding);
 }
 
 /// Like emitWordCAot but with a pre-mangled C function name override.
@@ -6634,16 +7148,17 @@ fn emitWordCAotWithCName(
     slot_maps: ?*const AotImageSlotMaps,
     emit_slot_table_literals: bool,
     source_file: ?[]const u8,
+    interpreter_free: bool,
     freestanding: bool,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)![]u8 {
     var reason: ?NotCompilableReason = null;
-    const discovered = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, null, &reason, quotation_id_map, pic_table, interp_ctx, null, null, null, slot_maps, emit_slot_table_literals, source_file, freestanding) catch |err| {
+    const discovered = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, null, &reason, quotation_id_map, pic_table, interp_ctx, null, null, null, slot_maps, emit_slot_table_literals, source_file, interpreter_free, freestanding) catch |err| {
         if (reason_out) |ro| ro.* = reason;
         return err;
     };
     if (discovered.body) |b| allocator.free(b);
     reason = null;
-    const result = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, discovered.peak_stack_depth, &reason, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out, slot_maps, emit_slot_table_literals, source_file, freestanding) catch |err| {
+    const result = emitWordCAotPass(instructions, input_count, output_count, name, c_name_override, resolver, self_name, aot_compiled_names, string_literals, quotation_literals, array_literals, allocator, stack_effect, discovered.peak_stack_depth, &reason, quotation_id_map, pic_table, interp_ctx, pic_stats_out, aot_fallback_emit_count_out, aot_fallback_report_out, slot_maps, emit_slot_table_literals, source_file, interpreter_free, freestanding) catch |err| {
         if (reason_out) |ro| ro.* = reason;
         return err;
     };
@@ -6653,6 +7168,11 @@ fn emitWordCAotWithCName(
 const EmitWordCAotPassResult = struct {
     body: ?[]u8,
     peak_stack_depth: u32,
+    /// True when the word's compiled body returns through the row / dynamic-call
+    /// finalization branch rather than the concrete epilogue, so its result
+    /// depth is runtime-determined. Callers consult this to collapse to a row at
+    /// the call site instead of trusting the declared output count.
+    returns_row: bool = false,
 };
 
 fn emitWordCAotPass(
@@ -6680,6 +7200,7 @@ fn emitWordCAotPass(
     slot_maps: ?*const AotImageSlotMaps,
     emit_slot_table_literals: bool,
     source_file: ?[]const u8,
+    interpreter_free: bool,
     freestanding: bool,
 ) (IrCodegenError || ir_mod.IrError || Allocator.Error)!EmitWordCAotPassResult {
     ValueLayout.ensureInit();
@@ -6949,6 +7470,7 @@ fn emitWordCAotPass(
         .append_word_trace_frame_fn = c.IR_UNUSED,
         .append_builtin_trace_frame_fn = c.IR_UNUSED,
         .aot_mode = true,
+        .interpreter_free = interpreter_free,
         .freestanding = freestanding,
         .aot_compiled_names = aot_compiled_names,
         .aot_proto_1arg = proto_1arg,
@@ -7021,9 +7543,17 @@ fn emitWordCAotPass(
         try emitEpilogue(&state, stack_buf, sp, input_count, output_count);
     }
 
+    // A word is reported as row-returning to callers only when its runtime
+    // output depth genuinely varies. A row at finalization is necessary but not
+    // sufficient: a deterministic-depth row (reach-below shuffles, indexed-row
+    // ops) leaves the declared output count faithful, so the caller keeps
+    // trusting it. variable_arity is set only by an `if` over a row whose
+    // branches leave different depths, and propagated through pass-through rows.
+    const returns_row = state.variable_arity;
+
     // Discovery pass: skip C emission, let the caller re-run with the peak.
     if (known_peak == null) {
-        return .{ .body = null, .peak_stack_depth = state.peak_sp };
+        return .{ .body = null, .peak_stack_depth = state.peak_sp, .returns_row = returns_row };
     }
 
     // Build the source-lines side table for the patched `ir_emit_c.c` so
@@ -7056,7 +7586,7 @@ fn emitWordCAotPass(
     }
 
     const body = try ir_mod.emitC(&ctx, c_name.ptr, allocator, source_lines_ptr);
-    return .{ .body = body, .peak_stack_depth = state.peak_sp };
+    return .{ .body = body, .peak_stack_depth = state.peak_sp, .returns_row = returns_row };
 }
 
 /// Append an `asm("name")` declaration attribute to `out` so the C compiler renames the linker symbol
@@ -7384,8 +7914,15 @@ pub fn emitProgramC(
         try word_map.put(allocator, w.name, w);
     }
 
+    // Names of words whose compiled body returns through the row / dynamic-call
+    // finalization branch. Populated by the row-returning fixpoint below, before
+    // Pass 1a, and consulted by the resolver so call sites collapse to a row.
+    var returns_row_names: std.StringHashMapUnmanaged(void) = .{};
+    defer returns_row_names.deinit(allocator);
+
     const AotResolverData = struct {
         map: *const std.StringHashMapUnmanaged(AotWordDesc),
+        returns_row_names: *const std.StringHashMapUnmanaged(void),
 
         fn resolve(name_ptr: []const u8, user_data: *anyopaque) ?ResolvedWord {
             const self: *const @This() = @ptrCast(@alignCast(user_data));
@@ -7401,6 +7938,7 @@ pub fn emitProgramC(
                 .bounded_constraint = entry.bounded_constraint,
                 .bounded_arity = entry.bounded_arity,
                 .is_generic = entry.is_generic,
+                .returns_row = self.returns_row_names.contains(name_ptr),
             };
             if (entry.stack_effect) |*eff| {
                 if (stack_effect_mod.hasAnyRowVariable(eff.*)) {
@@ -7411,7 +7949,13 @@ pub fn emitProgramC(
         }
     };
 
-    var resolver_data = AotResolverData{ .map = &word_map };
+    // Build-time strict flag: an explicit `--interpreter-fallback=false` build
+    // must reject any construct that would re-enter the interpreter at runtime,
+    // rather than compiling a path that fatals in an interpreter-free binary.
+    // Auto and permissive builds keep the row-region continuation.
+    const strict_interpreter_free = interpreter_fallback == .false;
+
+    var resolver_data = AotResolverData{ .map = &word_map, .returns_row_names = &returns_row_names };
     const resolver = WordResolver{
         .resolve = &AotResolverData.resolve,
         .user_data = @ptrCast(&resolver_data),
@@ -7491,6 +8035,70 @@ pub fn emitProgramC(
     // name-lookup fallback for type-carrier literals.
     const emit_slot_table_literals = slot_maps_ptr != null;
 
+    // Row-returning fixpoint: discover, before Pass 1a, which words compile to a
+    // row-returning body. A word's declared output count does not faithfully
+    // model such a call result, so the call site must collapse to a row instead
+    // of trusting the declared concrete effect (see ResolvedWord.returns_row).
+    // The property is a monotonic fixpoint over the call graph: a word becomes
+    // row-returning if its body reaches the row / dynamic-call finalization
+    // branch, which itself can depend on a callee already being row-returning.
+    // Each round trial-compiles every non-native word not yet marked; on a
+    // success that returns a row, the word is added to the set, which makes more
+    // callers compile and reveal their own row-returning shape on the next
+    // round. The set only grows and is bounded by the word count, so the loop
+    // converges. A word that fails to compile this round is simply retried next
+    // round once any blocking callee is marked. The resolver reads
+    // `returns_row_names` through a stable pointer, so the growing set is visible
+    // to each round's trial compilations.
+    {
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (words) |*w| {
+                if (w.is_native) continue;
+                if (returns_row_names.contains(w.name)) continue;
+                var reason: ?NotCompilableReason = null;
+                const discovered = emitWordCAotPass(
+                    w.instructions,
+                    w.input_count,
+                    w.output_count,
+                    w.name,
+                    w.name,
+                    resolver,
+                    w.name,
+                    &compiled_names,
+                    null,
+                    null,
+                    null,
+                    allocator,
+                    if (w.stack_effect != null) &w.stack_effect.? else null,
+                    null,
+                    &reason,
+                    null,
+                    w.pic_snapshot,
+                    interp_ctx,
+                    null,
+                    null,
+                    null,
+                    slot_maps_ptr,
+                    emit_slot_table_literals,
+                    w.source_file,
+                    strict_interpreter_free,
+                    meta.freestanding,
+                ) catch continue;
+                if (discovered.body) |b| allocator.free(b);
+                if (discovered.returns_row) {
+                    try returns_row_names.put(allocator, w.name, {});
+                    changed = true;
+                }
+            }
+        }
+    }
+    if (std.posix.getenv("ONEZ_DEBUG_ROWRET") != null) {
+        var it = returns_row_names.keyIterator();
+        while (it.next()) |k| std.debug.print("ROWRET {s}\n", .{k.*});
+    }
+
     // 4. Two-pass compilation: first determine which words compile,
     // then re-compile with only the compilable set so that cross-word calls
     // to uncompiled compound callees use `jitInterpretedCall` (permissive
@@ -7528,6 +8136,7 @@ pub fn emitProgramC(
             slot_maps_ptr,
             emit_slot_table_literals,
             w.source_file,
+            strict_interpreter_free,
             meta.freestanding,
         ) catch |err| {
             if (reason) |r| {
@@ -7570,6 +8179,7 @@ pub fn emitProgramC(
             slot_maps_ptr,
             emit_slot_table_literals,
             q.source_file,
+            strict_interpreter_free,
             meta.freestanding,
         ) catch continue;
         allocator.free(trial);
@@ -7636,6 +8246,7 @@ pub fn emitProgramC(
             slot_maps_ptr,
             emit_slot_table_literals,
             w.source_file,
+            strict_interpreter_free,
             meta.freestanding,
         ) catch |err| switch (err) {
             error.NotCompilable => continue,
@@ -7680,6 +8291,7 @@ pub fn emitProgramC(
             slot_maps_ptr,
             emit_slot_table_literals,
             q.source_file,
+            strict_interpreter_free,
             meta.freestanding,
         ) catch |err| switch (err) {
             error.NotCompilable => continue,
@@ -7809,13 +8421,32 @@ pub fn emitProgramC(
     //              build fails with a method-body-specific diagnostic.
     {
         const can_link_interpreter = !(interpreter_fallback == .false and lock_interpreter_setting);
+        // Interpreter-run method bodies (e.g. generated struct field
+        // getters) push a runtime `.struct_type` literal the by-value
+        // serializer rejects. When a slot map is available, route them
+        // through the image serializer so the literal slot-encodes and
+        // the dispatch replay resolves it to the live runtime StructType;
+        // otherwise such a method runs as a no-op when dispatched by an
+        // interpreted quotation (`jitCallQuotation`).
+        const method_slot_maps: ?ibc.SlotEncodingMaps = if (image_collection) |*coll| .{
+            .typevalue_slot_index = &coll.effect_table.type_slot_index,
+            .struct_type_slot_index = &coll.struct_index,
+            .marker_slot_index = &coll.effect_table.marker_slot_index,
+            .parameter_slot_index = &coll.effect_table.parameter_slot_index,
+            .tagged_slot_index = &coll.effect_table.tagged_slot_index,
+            .mutable_map_slot_index = &coll.effect_table.mutable_map_slot_index,
+        } else null;
         var uncompiled_q: std.ArrayListUnmanaged(UncompiledQuotation) = .{};
         defer uncompiled_q.deinit(allocator);
         for (quotations) |q| {
             if (q.is_method_body) {
                 if (q.compiled) continue;
                 if (emit_runtime_image and can_link_interpreter) {
-                    const bytes = serializeQuotationInstructions(q.instructions, allocator) catch |err| switch (err) {
+                    const maybe_bytes = if (method_slot_maps) |*sm|
+                        ibc.serializeQuotationInstructionsForImage(q.instructions, allocator, sm)
+                    else
+                        serializeQuotationInstructions(q.instructions, allocator);
+                    const bytes = maybe_bytes catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.NotEncodable => {
                             try uncompiled_q.append(allocator, .{
@@ -8182,6 +8813,23 @@ pub fn emitProgramC(
         defer dispatch_id_names.deinit(allocator);
         for (words) |w| {
             if (w.dispatch_id != 0) try dispatch_id_names.put(allocator, w.dispatch_id, w.name);
+        }
+        // The post-freeze word list above omits empty-body generated generics
+        // (struct field getters/setters), whose dispatch entries still need a
+        // generic name so the loader can patch the loaded word's dispatch_id
+        // to match its replayed methods. Add every module-cache word carrying
+        // a dispatch_id, covering those getters.
+        {
+            var mod_it = ctx.module_cache_value.map.valueIterator();
+            while (mod_it.next()) |cached| {
+                if (cached.* != .module) continue;
+                var w_it = cached.*.module.words.iterator();
+                while (w_it.next()) |we| {
+                    if (we.value_ptr.dispatch_id != 0) {
+                        try dispatch_id_names.put(allocator, we.value_ptr.dispatch_id, we.key_ptr.*);
+                    }
+                }
+            }
         }
 
         const stats = aot_image_emit_mod.emitImageCFromCollection(
@@ -8551,8 +9199,14 @@ pub fn emitProgramC(
     // Replay the image's method dispatch entries now that both the image
     // surfaces (modules, typevalue slots) and the quotation-function table
     // are in place. Each entry's compiled body resolves through the
-    // just-registered quotation table.
-    if ((meta.runtime_image_present or meta.metadata_image_present) and quotations.len > 0) {
+    // just-registered quotation table; interpreter-run entries resolve their
+    // body bytecode directly, so replay runs even with no compiled
+    // quotations (a method reached only through an interpreted quotation has
+    // no compiled body but still needs its dispatch entry registered).
+    //
+    // The freestanding runtime exports no replay entry point, so a freestanding
+    // build skips the call and links without it.
+    if ((meta.runtime_image_present or meta.metadata_image_present) and !meta.freestanding) {
         try out.appendSlice(allocator,
             \\    if (onez_replay_method_dispatch(rt) != 0) {
             \\        onez_print_error(rt);
@@ -11233,6 +11887,33 @@ test "emitProgramC: freestanding preamble drops libc and emits kernel_main" {
     try testing.expect(std.mem.indexOf(u8, source, "#include <stddef.h>") != null);
 }
 
+test "emitProgramC: method dispatch replay is called on hosted builds only" {
+    // The freestanding runtime exports no `onez_replay_method_dispatch`, so a
+    // freestanding image that called it would fail to link.
+    const body_instrs = makeInstructions(.{@as(i64, 1)});
+
+    const words = [_]AotWordDesc{
+        .{ .name = "main", .instructions = &body_instrs, .input_count = 0, .output_count = 1, .word_id = 0 },
+    };
+
+    var hosted_meta = test_aot_metadata;
+    hosted_meta.runtime_image_present = true;
+
+    var hosted_diag: CodegenDiagnostics = .{};
+    const hosted = try emitProgramC(&words, &.{}, 0, 0, &.{}, .auto, false, hosted_meta, &hosted_diag, null, false, testing.allocator);
+    defer testing.allocator.free(hosted);
+    try testing.expect(std.mem.indexOf(u8, hosted, "onez_replay_method_dispatch(rt)") != null);
+
+    var free_meta = hosted_meta;
+    free_meta.freestanding = true;
+    free_meta.target_triple = "riscv64-freestanding-none";
+
+    var free_diag: CodegenDiagnostics = .{};
+    const freestanding = try emitProgramC(&words, &.{}, 0, 0, &.{}, .auto, false, free_meta, &free_diag, null, false, testing.allocator);
+    defer testing.allocator.free(freestanding);
+    try testing.expect(std.mem.indexOf(u8, freestanding, "onez_replay_method_dispatch(rt)") == null);
+}
+
 test "compile double: 2 *" {
     const instrs = makeInstructions(.{ @as(i64, 2), "*" });
     const result = try compileWord(&instrs, 1, 1, null, null, null, null, null);
@@ -12975,6 +13656,7 @@ test "emitWordCAot emits named callback for safepoint" {
         false,
         null,
         false,
+        false,
     ) catch |err| {
         // times requires a quotation on stack which we don't have in this
         // minimal test -- NotCompilable is expected. Skip this test case
@@ -13019,6 +13701,7 @@ test "emitWordCAot basic arithmetic" {
         false,
         null,
         false,
+        false,
     );
     defer testing.allocator.free(source);
 
@@ -13060,6 +13743,7 @@ test "emitWordCAot quotation call emits code_ptr dispatch" {
         false,
         null,
         false,
+        false,
     ) catch |err| {
         if (err == error.NotCompilable) return;
         return err;
@@ -13094,13 +13778,13 @@ test "emitWordCAot freestanding routes non-generic natives through jitNativeWord
     var compiled_names: std.StringHashMapUnmanaged(u32) = .{};
     defer compiled_names.deinit(testing.allocator);
 
-    const hosted = try emitWordCAot(&instrs, 1, 0, "flush-it", resolver, null, &compiled_names, null, null, null, testing.allocator, null, null, null, null, null, null, null, null, null, false, null, false);
+    const hosted = try emitWordCAot(&instrs, 1, 0, "flush-it", resolver, null, &compiled_names, null, null, null, testing.allocator, null, null, null, null, null, null, null, null, null, false, null, false, false);
     defer testing.allocator.free(hosted);
 
     try testing.expect(std.mem.indexOf(u8, hosted, "onez_n_stream_flush") != null);
     try testing.expect(std.mem.indexOf(u8, hosted, "jitNativeWordCall") == null);
 
-    const freestanding = try emitWordCAot(&instrs, 1, 0, "flush-it", resolver, null, &compiled_names, null, null, null, testing.allocator, null, null, null, null, null, null, null, null, null, false, null, true);
+    const freestanding = try emitWordCAot(&instrs, 1, 0, "flush-it", resolver, null, &compiled_names, null, null, null, testing.allocator, null, null, null, null, null, null, null, null, null, false, null, false, true);
     defer testing.allocator.free(freestanding);
 
     try testing.expect(std.mem.indexOf(u8, freestanding, "onez_n_") == null);
@@ -14361,6 +15045,175 @@ test "extractPrecedingLiteralDepth: extracts zero depth" {
         .{ .op = .{ .call_word = "pick-n" }, .line = 1 },
     };
     try testing.expectEqual(@as(?usize, 0), extractPrecedingLiteralDepth(&instrs, 1));
+}
+
+// --- array-n fold tests ---
+
+test "array-n fold: a literal count selects the fold path" {
+    // `3 array-n` exposes its element span as a non-negative fixnum literal, so
+    // the fold reads the count and consumes `count + 1` (elements + the count
+    // literal) producing one array.
+    const instrs = [_]Instruction{
+        .{ .op = .{ .push_literal = .{ .fixnum = 3 } }, .line = 1 },
+        .{ .op = .{ .call_word = "array-n" }, .line = 1 },
+    };
+    try testing.expectEqual(@as(?usize, 3), extractPrecedingLiteralDepth(&instrs, 1));
+}
+
+test "array-n fold: a runtime count falls through" {
+    // A count produced by another word is not a literal, so the fold does not
+    // fire and the call falls through to the row-variable handling.
+    const instrs = [_]Instruction{
+        .{ .op = .{ .call_word = "#len" }, .line = 1 },
+        .{ .op = .{ .call_word = "array-n" }, .line = 1 },
+    };
+    try testing.expectEqual(@as(?usize, null), extractPrecedingLiteralDepth(&instrs, 1));
+}
+
+test "array-n fold: settling preserves a row below the packed elements" {
+    // Abstract stack: [row(0), raw(1), raw(2), raw(3), count]  sp=5, count=3.
+    // The fold settles with inputs = count + 1 = 4, outputs = 1. The pack
+    // consumes only the entries above the row, so the row is preserved and a
+    // single array slot is left on top: [row(0), array]  sp=2.
+    var state = makeTestState();
+    var stack = [_]StackEntry{
+        .{ .row_region = 0 },
+        .{ .raw_at_slot = 1 },
+        .{ .raw_at_slot = 2 },
+        .{ .raw_at_slot = 3 },
+        .{ .i64_ref = @as(c.ir_ref, 3) },
+    };
+    var sp: usize = 5;
+    settleRowAwareStack(&state, &stack, &sp, 4, 1);
+    try testing.expectEqual(@as(usize, 2), sp);
+    try testing.expectEqual(StackEntry{ .row_region = 0 }, stack[0]);
+    try testing.expectEqual(StackEntry{ .raw_at_slot = 1 }, stack[1]);
+}
+
+// --- row-underflow fallback tests ---
+
+const RowUnderflowResolver = struct {
+    fn resolve(name: []const u8, _: *anyopaque) ?ResolvedWord {
+        if (std.mem.eql(u8, name, "swap")) {
+            return .{ .word_id = 0, .input_count = 2, .output_count = 2, .is_native = true };
+        }
+        return null;
+    }
+};
+
+test "row underflow: a word reaching below its declared inputs compiles in AOT mode" {
+    // `( a -- b ) [ swap ]` -- swap needs two operands but the word declares one,
+    // so it reaches one below the abstract base into the implicit caller row. AOT
+    // codegen emits the op against the live stack and collapses to a row instead
+    // of rejecting as an abstract underflow.
+    var dummy: u8 = 0;
+    const resolver = WordResolver{
+        .resolve = RowUnderflowResolver.resolve,
+        .user_data = @ptrCast(&dummy),
+        .dispatch_table_ptr = @ptrFromInt(1),
+    };
+    const instrs = makeInstructions(.{"swap"});
+    var compiled_names: std.StringHashMapUnmanaged(u32) = .{};
+    defer compiled_names.deinit(testing.allocator);
+
+    const source = try emitWordCAot(
+        &instrs,
+        1,
+        1,
+        "reach-below",
+        resolver,
+        null,
+        &compiled_names,
+        null,
+        null,
+        null,
+        testing.allocator,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        false,
+        null,
+        false,
+        false,
+    );
+    defer testing.allocator.free(source);
+    // The word body compiled to a C function rather than being rejected.
+    try testing.expect(std.mem.indexOf(u8, source, "onez_w_reach_below") != null);
+}
+
+test "row underflow: the same word is rejected in non-AOT (JIT) C emission" {
+    // emitWordC does not set aot_mode, so reaching below the abstract base stays
+    // a StackUnderflow -- JIT behavior is unchanged by the AOT-only fallback.
+    const instrs = makeInstructions(.{"swap"});
+    try testing.expectError(
+        IrCodegenError.StackUnderflow,
+        emitWordC(&instrs, 1, 1, "reach-below", testing.allocator),
+    );
+}
+
+test "mergedVariableArity: concrete arms reset, opaque-row arms accumulate" {
+    // Both arms concrete: equal depths reset the flag (the build-semantic-context
+    // normalization), unequal depths set it.
+    try testing.expect(!mergedVariableArity(true, 1, 1, false));
+    try testing.expect(mergedVariableArity(false, 2, 1, false));
+    // An opaque-row arm carries no trustworthy depth: a deeper-detected
+    // difference survives even though both arms read sp 1, and an equal-depth
+    // row pair never clobbers it back to false.
+    try testing.expect(mergedVariableArity(true, 1, 1, true));
+    try testing.expect(!mergedVariableArity(false, 1, 1, true));
+    try testing.expect(mergedVariableArity(false, 2, 1, true));
+}
+
+test "swap over a row compiles in AOT mode with the row pinned at slot 0" {
+    // `( a -- b ) [ swap 5 swap ]` -- the first swap reaches below the declared
+    // input and collapses to a row; pushing the literal 5 and swapping it under
+    // the row top now emits a native swap against the live stack and collapses to
+    // a fresh row pinned at slot 0, rather than rejecting as an abstract reorder.
+    var dummy: u8 = 0;
+    const resolver = WordResolver{
+        .resolve = RowUnderflowResolver.resolve,
+        .user_data = @ptrCast(&dummy),
+        .dispatch_table_ptr = @ptrFromInt(1),
+    };
+    const instrs = makeInstructions(.{ "swap", @as(i64, 5), "swap" });
+    var compiled_names: std.StringHashMapUnmanaged(u32) = .{};
+    defer compiled_names.deinit(testing.allocator);
+
+    const source = try emitWordCAot(
+        &instrs,
+        1,
+        1,
+        "swap-over-row",
+        resolver,
+        null,
+        &compiled_names,
+        null,
+        null,
+        null,
+        testing.allocator,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        false,
+        null,
+        false,
+        false,
+    );
+    defer testing.allocator.free(source);
+    // The word body compiled to a C function rather than being rejected.
+    try testing.expect(std.mem.indexOf(u8, source, "onez_w_swap_over_row") != null);
 }
 
 // --- rewriteIndexedStackOp tests ---
