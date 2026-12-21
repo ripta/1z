@@ -13626,6 +13626,7 @@ test "emitWordCAot emits named callback for safepoint" {
         false,
         null,
         false,
+        false,
     ) catch |err| {
         // times requires a quotation on stack which we don't have in this
         // minimal test -- NotCompilable is expected. Skip this test case
@@ -13670,6 +13671,7 @@ test "emitWordCAot basic arithmetic" {
         false,
         null,
         false,
+        false,
     );
     defer testing.allocator.free(source);
 
@@ -13711,6 +13713,7 @@ test "emitWordCAot quotation call emits code_ptr dispatch" {
         false,
         null,
         false,
+        false,
     ) catch |err| {
         if (err == error.NotCompilable) return;
         return err;
@@ -13745,13 +13748,13 @@ test "emitWordCAot freestanding routes non-generic natives through jitNativeWord
     var compiled_names: std.StringHashMapUnmanaged(u32) = .{};
     defer compiled_names.deinit(testing.allocator);
 
-    const hosted = try emitWordCAot(&instrs, 1, 0, "flush-it", resolver, null, &compiled_names, null, null, null, testing.allocator, null, null, null, null, null, null, null, null, null, false, null, false);
+    const hosted = try emitWordCAot(&instrs, 1, 0, "flush-it", resolver, null, &compiled_names, null, null, null, testing.allocator, null, null, null, null, null, null, null, null, null, false, null, false, false);
     defer testing.allocator.free(hosted);
 
     try testing.expect(std.mem.indexOf(u8, hosted, "onez_n_stream_flush") != null);
     try testing.expect(std.mem.indexOf(u8, hosted, "jitNativeWordCall") == null);
 
-    const freestanding = try emitWordCAot(&instrs, 1, 0, "flush-it", resolver, null, &compiled_names, null, null, null, testing.allocator, null, null, null, null, null, null, null, null, null, false, null, true);
+    const freestanding = try emitWordCAot(&instrs, 1, 0, "flush-it", resolver, null, &compiled_names, null, null, null, testing.allocator, null, null, null, null, null, null, null, null, null, false, null, false, true);
     defer testing.allocator.free(freestanding);
 
     try testing.expect(std.mem.indexOf(u8, freestanding, "onez_n_") == null);
@@ -15107,6 +15110,7 @@ test "row underflow: a word reaching below its declared inputs compiles in AOT m
         false,
         null,
         false,
+        false,
     );
     defer testing.allocator.free(source);
     // The word body compiled to a C function rather than being rejected.
@@ -15174,6 +15178,7 @@ test "swap over a row compiles in AOT mode with the row pinned at slot 0" {
         null,
         false,
         null,
+        false,
         false,
     );
     defer testing.allocator.free(source);
