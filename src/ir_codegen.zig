@@ -9203,7 +9203,10 @@ pub fn emitProgramC(
     // body bytecode directly, so replay runs even with no compiled
     // quotations (a method reached only through an interpreted quotation has
     // no compiled body but still needs its dispatch entry registered).
-    if (meta.runtime_image_present or meta.metadata_image_present) {
+    //
+    // The freestanding runtime exports no replay entry point, so a freestanding
+    // build skips the call and links without it.
+    if ((meta.runtime_image_present or meta.metadata_image_present) and !meta.freestanding) {
         try out.appendSlice(allocator,
             \\    if (onez_replay_method_dispatch(rt) != 0) {
             \\        onez_print_error(rt);
@@ -11882,6 +11885,33 @@ test "emitProgramC: freestanding preamble drops libc and emits kernel_main" {
     try testing.expect(std.mem.indexOf(u8, source, "#include <stdint.h>") != null);
     try testing.expect(std.mem.indexOf(u8, source, "#include <stdbool.h>") != null);
     try testing.expect(std.mem.indexOf(u8, source, "#include <stddef.h>") != null);
+}
+
+test "emitProgramC: method dispatch replay is called on hosted builds only" {
+    // The freestanding runtime exports no `onez_replay_method_dispatch`, so a
+    // freestanding image that called it would fail to link.
+    const body_instrs = makeInstructions(.{@as(i64, 1)});
+
+    const words = [_]AotWordDesc{
+        .{ .name = "main", .instructions = &body_instrs, .input_count = 0, .output_count = 1, .word_id = 0 },
+    };
+
+    var hosted_meta = test_aot_metadata;
+    hosted_meta.runtime_image_present = true;
+
+    var hosted_diag: CodegenDiagnostics = .{};
+    const hosted = try emitProgramC(&words, &.{}, 0, 0, &.{}, .auto, false, hosted_meta, &hosted_diag, null, false, testing.allocator);
+    defer testing.allocator.free(hosted);
+    try testing.expect(std.mem.indexOf(u8, hosted, "onez_replay_method_dispatch(rt)") != null);
+
+    var free_meta = hosted_meta;
+    free_meta.freestanding = true;
+    free_meta.target_triple = "riscv64-freestanding-none";
+
+    var free_diag: CodegenDiagnostics = .{};
+    const freestanding = try emitProgramC(&words, &.{}, 0, 0, &.{}, .auto, false, free_meta, &free_diag, null, false, testing.allocator);
+    defer testing.allocator.free(freestanding);
+    try testing.expect(std.mem.indexOf(u8, freestanding, "onez_replay_method_dispatch(rt)") == null);
 }
 
 test "compile double: 2 *" {
