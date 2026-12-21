@@ -1,2 +1,2 @@
-macos
-aarch64
+os matches host
+arch matches host
