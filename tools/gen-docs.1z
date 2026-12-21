@@ -8,6 +8,10 @@ use "os/path" ;
 use "strings" ;
 use "sequences" ;
 use "runtime/introspect" ;
+use "doc/extract" ;
+use "doc/render" ;
+use "doc/report" ;
+use "config" ;
 
 \ --- Step 1: Discover stdlib modules ---
 
@@ -27,6 +31,47 @@ module-word-infos: ( module -- array ) [
   dup @keys swap
   [ swap native.>word (raw>word-info) ] curry
   #map #collect
+] ;
+
+\ Source-level doc-comment and definition-line maps for a module key, built by
+\ tokenizing the module's source file once. Empty maps when no source file
+\ exists; the "prelude" group has no lib/ source file, so it falls back to empty
+\ maps and the introspection `doc>>` text with no cross-reference.
+module-token-maps: ( key -- doc-map line-map ) [
+  >string stdlib-dir swap path-join ".1z" #append
+  dup file-exists?
+  [ extract-doc-info-from-file ]
+  [ drop M{ } M{ } ]
+  if
+] ;
+
+\ Repo-relative source path (lib/<key>.1z) for a module key, or f when the key
+\ has no lib/ source file. The displayed path uses the fixed lib/ layout rather
+\ than the resolved stdlib-dir, which is the zig-out/lib symlink.
+module-source-rel: ( key -- rel-or-f ) [
+  >string
+  dup stdlib-dir swap path-join ".1z" #append file-exists?
+  [ "lib/" swap #append ".1z" #append ]
+  [ drop f ]
+  if
+] ;
+
+\ Read the documentation source base URL from ./1z.conf if present, else f.
+\ When set, source cross-references become clickable links.
+load-source-base-url: ( -- base-url-or-f ) [
+  "1z.conf" file-exists?
+  [ "1z.conf" load-config-data f "source-base-url" config-get-or ]
+  [ f ]
+  if
+] ;
+
+\ Build the per-module render context hash carried into each word's render.
+(make-ctx): ( doc-map line-map rel base -- ctx ) [
+  H{ }
+  swap "base" swap @set
+  swap "rel" swap @set
+  swap "lines" swap @set
+  swap "docs" swap @set
 ] ;
 
 \ Load one module without importing it, then file its words under its name in
@@ -117,8 +162,70 @@ render-type-info: ( wi -- str ) [
   if
 ] ;
 
+\ Render the documentation paragraph for a word. Prefer the source-level
+\ doc-comment from the module's token map, which preserves paragraph breaks and
+\ indented code examples; fall back to the introspection `doc>>` field, then to
+\ an undocumented marker.
+render-doc-section: ( doc-map wi -- str ) [
+  over over name>> @has?
+  [
+    swap over name>> @get format-doc-comment "\n" #append
+    swap drop
+  ]
+  [
+    nip doc>> dup f =
+    [ drop "*Undocumented.*\n" ]
+    [ "\n" #append ]
+    if
+  ]
+  if
+] ;
+
+\ Look up a word's definition line in the line map, returning the line or f.
+(line-or-f): ( lines name -- line-or-f ) [
+  @get? dup option:some? [ option:some> ] [ drop f ] if
+] ;
+
+\ Render the source cross-reference for a word from the render context, or the
+\ empty string when the module has no source file or the line is unknown.
+render-source-ref: ( ctx wi -- str ) [
+  name>>
+  over "lines" @get over (line-or-f)
+  nip
+  over "rel" @get
+  2 pick-n "base" @get
+  swap 2 pick-n
+  format-source-ref
+  nip nip
+] ;
+
+\ Emit a stderr warning for one undocumented public word, citing its source
+\ location from the render context. Documented or non-public words are ignored.
+(warn-one): ( ctx wi -- ) [
+  over "docs" @get over undocumented-public-word?
+  [
+    over "rel" @get
+    2 pick-n "lines" @get 2 pick-n name>> (line-or-f)
+    2 pick-n name>>
+    format-undocumented-warning eprint-line
+    2drop
+  ]
+  [ 2drop ]
+  if
+] ;
+
+\ Warn on every undocumented public word in a source-backed module. Modules
+\ with no source file (rel is f), such as the prelude group, are skipped so
+\ every emitted warning can cite a concrete source location.
+warn-undocumented: ( ctx words -- ) [
+  over "rel" @get f =
+  [ 2drop ]
+  [ swap [ swap (warn-one) ] curry #each ]
+  if
+] ;
+
 \ Render a single word entry
-render-word: ( wi -- str ) [
+render-word: ( ctx wi -- str ) [
   "### " over name>> #append "\n\n" #append
 
   over markers>> render-markers #append
@@ -128,14 +235,19 @@ render-word: ( wi -- str ) [
   [ >string "`" swap #append "`\n\n" #append #append ]
   if
 
-  over doc>> dup f =
-  [ drop "*Undocumented.*\n" #append ]
-  [ #append "\n" #append ]
-  if
+  2 pick-n "docs" @get 2 pick-n render-doc-section #append
 
   over methods>> render-methods #append
 
-  swap render-type-info #append
+  over render-type-info #append
+
+  2 pick-n 2 pick-n render-source-ref
+  dup #len 0 =
+  [ drop ]
+  [ "\n" swap #append "\n" #append #append ]
+  if
+
+  nip nip
 ] ;
 
 \ Sort word-infos alphabetically by name
@@ -190,13 +302,16 @@ write-index-page: ( content -- ) [
   stream-close
 ] ;
 
-\ Render a full module page
-render-module-page: ( name words -- str ) [
-  sort-words  \ name sorted-words
-  swap        \ sorted-words name
-  "# " swap #append "\n\n" #append  \ sorted-words "# name\n\n"
-  swap >iterator [ render-word "\n" #append ] #map #collect "" #join
-  #append
+\ Render a full module page. The render context supplies source-level
+\ doc-comments and source locations, curried into each word's render.
+render-module-page: ( ctx name words -- str ) [
+  sort-words >iterator  \ doc-map name iter
+  2 pick-n [ swap render-word "\n" #append ] curry
+  #map #collect "" #join  \ doc-map name body
+  swap                    \ doc-map body name
+  "# " swap #append "\n\n" #append  \ doc-map body "# name\n\n"
+  swap #append  \ doc-map page
+  nip
 ] ;
 
 \ --- Step 5: Write files ---
@@ -221,20 +336,29 @@ H{ } prelude-group
 
 "docs/reference" ensure-directory
 
-\ Generate one module's docs. Called via curry: TOS=grouped, below=key.
-generate-one: ( key grouped -- ) [
-  swap  \ grouped key
-  dup >string "  " swap #append "..." #append eprint-line
-  dup >string                      \ grouped key name
-  [ @get ] dip swap                \ name words
-  over [ render-module-page ] dip  \ content name
-  swap write-module-page
+\ Generate one module's docs. Called via double curry, so the per-key call
+\ supplies the iterated key with base-url and grouped captured.
+generate-one: ( key base-url grouped -- ) [
+  2 pick-n >string "  " swap #append "..." #append eprint-line
+  2 pick-n module-token-maps       \ key base-url grouped doc-map line-map
+  4 pick-n module-source-rel       \ key base-url grouped doc-map line-map rel
+  4 pick-n                         \ key base-url grouped doc-map line-map rel base-url
+  (make-ctx)                       \ key base-url grouped ctx
+  3 pick-n >string                 \ key base-url grouped ctx name
+  2 pick-n 5 pick-n @get           \ key base-url grouped ctx name words
+  2 pick-n over warn-undocumented  \ warn on undocumented public words
+  render-module-page               \ key base-url grouped content
+  3 pick-n >string swap            \ key base-url grouped name content
+  write-module-page
+  3drop
 ] ;
 
 "Generating documentation..." eprint-line
-dup
-dup @keys [ >string ] #sort-by
-swap [ generate-one ] curry #each
+load-source-base-url
+over [ generate-one ] curry
+curry
+over @keys [ >string ] #sort-by
+swap #each
 
 "Generating index..." eprint-line
 render-index-page write-index-page
