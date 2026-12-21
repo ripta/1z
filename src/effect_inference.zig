@@ -99,6 +99,13 @@ fn recoverLocalName(instructions: []const Instruction, semi_index: usize) ?Local
     return null;
 }
 
+/// A `case`/`cond` branches array has a default arm when at least one top-level
+/// element is a bare quotation; keyed arms are nested arrays `{ key [body] }`.
+fn branchesHaveDefault(branches: []const Value) bool {
+    for (branches) |elem| if (elem == .quotation) return true;
+    return false;
+}
+
 /// A quotation-local definition encountered while walking a body, together with
 /// whether it has been referenced. Scoped to a single body walk, so combinator
 /// arms get their own fresh set.
@@ -151,11 +158,13 @@ pub const CheckPragmaSettings = struct {
     suppress_undeclared: bool,
     type_check_mode: InferenceEngine.TypeCheckMode,
     arity_check_mode: InferenceEngine.ArityCheckMode,
+    default_arm_mode: InferenceEngine.DefaultArmMode,
 };
 
-/// Read the `suppress-checks`, `suppress-undeclared`, `type-check`, and
-/// `callsite-arity-mismatch` pragmas from the given context and translate
-/// them into the settings consumed by `InferenceEngine.init`.
+/// Read the `suppress-checks`, `suppress-undeclared`, `type-check`,
+/// `callsite-arity-mismatch`, and `missing-default-arm` pragmas from the given
+/// context and translate them into the settings consumed by
+/// `InferenceEngine.init`.
 pub fn readCheckPragmas(ctx: *const Context) CheckPragmaSettings {
     var settings: CheckPragmaSettings = .{
         .severity_override = null,
@@ -163,6 +172,7 @@ pub fn readCheckPragmas(ctx: *const Context) CheckPragmaSettings {
         .suppress_undeclared = false,
         .type_check_mode = .err,
         .arity_check_mode = .err,
+        .default_arm_mode = .err,
     };
 
     if (ctx.getPragma("suppress-checks")) |pragma_val| {
@@ -207,6 +217,19 @@ pub fn readCheckPragmas(ctx: *const Context) CheckPragmaSettings {
                     settings.arity_check_mode = .off;
                 } else if (std.mem.eql(u8, s, "warning")) {
                     settings.arity_check_mode = .warning;
+                }
+            },
+            else => {},
+        }
+    }
+
+    if (ctx.getPragma("missing-default-arm")) |pragma_val| {
+        switch (pragma_val) {
+            .string => |s| {
+                if (std.mem.eql(u8, s, "off")) {
+                    settings.default_arm_mode = .off;
+                } else if (std.mem.eql(u8, s, "warning")) {
+                    settings.default_arm_mode = .warning;
                 }
             },
             else => {},
@@ -302,6 +325,7 @@ pub const InferenceEngine = struct {
     any_type_sentinel: ?*const TypeValue,
     type_check_mode: TypeCheckMode,
     arity_check_mode: ArityCheckMode,
+    default_arm_mode: DefaultArmMode,
     type_cache: std.StringHashMapUnmanaged(?[]StackEntry),
     ctx: ?*Context,
 
@@ -316,6 +340,7 @@ pub const InferenceEngine = struct {
 
     pub const TypeCheckMode = enum { err, warning, off };
     pub const ArityCheckMode = enum { err, warning, off };
+    pub const DefaultArmMode = enum { err, warning, off };
 
     pub fn init(
         dictionary: *const Dictionary,
@@ -329,6 +354,7 @@ pub const InferenceEngine = struct {
         any_type_sentinel: ?*const TypeValue,
         type_check_mode: TypeCheckMode,
         arity_check_mode: ArityCheckMode,
+        default_arm_mode: DefaultArmMode,
         ctx: ?*Context,
     ) InferenceEngine {
         return .{
@@ -348,6 +374,7 @@ pub const InferenceEngine = struct {
             .any_type_sentinel = any_type_sentinel,
             .type_check_mode = type_check_mode,
             .arity_check_mode = arity_check_mode,
+            .default_arm_mode = default_arm_mode,
             .ctx = ctx,
         };
     }
@@ -660,6 +687,7 @@ pub const InferenceEngine = struct {
         var uncertain: bool = false;
         var uncertain_source: ?[]const u8 = null;
         var uncertain_is_polymorphic: bool = false;
+        var uncertain_is_dynamic: bool = false;
         var dead_code: bool = false;
         var dead_code_warned: bool = false;
         const DeadCodeCause = union(enum) { underflow, terminal_call: []const u8, terminal_branch };
@@ -738,6 +766,7 @@ pub const InferenceEngine = struct {
                                             uncertain = true;
                                             uncertain_source = name;
                                             uncertain_is_polymorphic = true;
+                                            uncertain_is_dynamic = false;
                                             continue;
                                         }
                                     }
@@ -764,6 +793,33 @@ pub const InferenceEngine = struct {
                     const wd = word_def.?;
 
                     const combinator_kind = classifyCombinator(&wd);
+
+                    // A `partial-dispatch` word (`case`, `cond`) whose branches
+                    // array literal has no default arm can fall through to a
+                    // `no-matching-branch` runtime error. The branches array is
+                    // the literal pushed just before the call; a dynamically
+                    // built value is not inspectable here and is left unchecked.
+                    // Emit before dispatch so the warning fires regardless of the
+                    // combinator path taken below.
+                    if (idx > 0 and self.default_arm_mode != .off and isPartialDispatch(&wd) and self.isInCheckedSource(caller.source_file)) {
+                        switch (instructions[idx - 1].op) {
+                            .push_literal => |val| if (val == .array and !branchesHaveDefault(val.array)) {
+                                const severity: Severity = if (self.default_arm_mode == .warning) .warning else .err;
+                                try self.emitDiagnostic(.{
+                                    .word_name = caller.word_name,
+                                    .source_file = caller.source_file,
+                                    .source_line = instr.line,
+                                    .severity = severity,
+                                    .message = try std.fmt.allocPrint(
+                                        self.allocator,
+                                        "{s} expression has no default arm",
+                                        .{name},
+                                    ),
+                                });
+                            },
+                            else => {},
+                        }
+                    }
 
                     // Try row-polymorphic path for any word with row-poly effect and quotation annotations
                     if (wd.stack_effect) |eff| {
@@ -865,13 +921,14 @@ pub const InferenceEngine = struct {
                     }
                     if (dead_code) continue;
 
-                    if (isDynamicCall(name)) {
+                    if (isDynamicCall(&wd)) {
                         if (wd.stack_effect) |eff| {
                             if (computeDeclaredDelta(eff)) |result| {
                                 delta += result.known;
                                 try adjustStackModel(&stack_model, result.known, self.allocator);
                                 uncertain = true;
                                 uncertain_source = name;
+                                uncertain_is_dynamic = true;
                                 continue;
                             }
                         }
@@ -890,6 +947,7 @@ pub const InferenceEngine = struct {
                                     try adjustStackModel(&stack_model, result.known, self.allocator);
                                     uncertain = true;
                                     uncertain_source = name;
+                                    uncertain_is_dynamic = false;
                                     continue;
                                 }
                             }
@@ -903,7 +961,7 @@ pub const InferenceEngine = struct {
         body_is_terminal = dead_code;
 
         if (dead_code or uncertain) {
-            if (uncertain and uncertain_source != null and !isDynamicCall(uncertain_source.?)) {
+            if (uncertain and uncertain_source != null and !uncertain_is_dynamic) {
                 self.last_unknown_callee = uncertain_source;
                 self.last_unknown_is_polymorphic = uncertain_is_polymorphic;
             }
@@ -1668,8 +1726,11 @@ fn computeDeclaredDelta(effect: StackEffect) ?InferenceResult {
     return .{ .known = outputs - inputs };
 }
 
-fn isDynamicCall(name: []const u8) bool {
-    return std.mem.eql(u8, name, "eval-string");
+fn isDynamicCall(word_def: *const WordDefinition) bool {
+    for (word_def.markers) |mk| {
+        if (markers.isDynamicEvalMarker(mk)) return true;
+    }
+    return false;
 }
 
 fn isGeneric(word_def: *const WordDefinition) bool {
@@ -1677,6 +1738,13 @@ fn isGeneric(word_def: *const WordDefinition) bool {
         if (markers.isGenericMarker(mk)) return true;
     }
 
+    return false;
+}
+
+fn isPartialDispatch(word_def: *const WordDefinition) bool {
+    for (word_def.markers) |mk| {
+        if (markers.isPartialDispatchMarker(mk)) return true;
+    }
     return false;
 }
 
@@ -1709,7 +1777,7 @@ test "native word uses declared effect" {
         .action = .{ .native = dummy },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("dup");
@@ -1755,7 +1823,7 @@ test "compound word with inferrable body" {
         .action = .{ .compound = instrs },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("my-word");
@@ -1782,7 +1850,7 @@ test "row-variable effect returns unknown" {
         .action = .{ .compound = instrs },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("row-word");
@@ -1838,7 +1906,7 @@ test "branch combinator with agreeing quotations" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -1896,13 +1964,288 @@ test "branch combinator with disagreeing quotations emits diagnostic" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
     try testing.expectEqual(InferenceResult.unknown, result);
     try testing.expectEqual(@as(usize, 1), engine.diagnostics.items.len);
     try testing.expectEqual(Severity.err, engine.diagnostics.items[0].severity);
+}
+
+fn putCaseWord(dict: *Dictionary) !void {
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
+    }.f;
+    try dict.put("case", .{
+        .name = "case",
+        .markers = &.{
+            @constCast(&markers.branch_combinator_marker),
+            @constCast(&markers.partial_dispatch_marker),
+        },
+        .stack_effect = .{
+            .inputs = &.{ .{ .name = "val" }, .{ .name = "branches" } },
+            .outputs = &.{.{ .name = "x" }},
+        },
+        .action = .{ .native = dummy },
+    });
+}
+
+fn putCondWord(dict: *Dictionary) !void {
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
+    }.f;
+    try dict.put("cond", .{
+        .name = "cond",
+        .markers = &.{
+            @constCast(&markers.branch_combinator_marker),
+            @constCast(&markers.partial_dispatch_marker),
+        },
+        .stack_effect = .{
+            .inputs = &.{.{ .name = "branches" }},
+            .outputs = &.{.{ .name = "x" }},
+        },
+        .action = .{ .native = dummy },
+    });
+}
+
+test "case without default arm warns" {
+    var dict = Dictionary.init(testing.allocator);
+    defer dict.deinit();
+    var dispatch = DispatchTable.init(testing.allocator);
+    defer dispatch.deinit();
+
+    try putCaseWord(&dict);
+
+    const arm_body: []const Instruction = &.{makeInstr(.{ .push_literal = .{ .fixnum = 0 } })};
+    // { { 1 [ 0 ] } } -- a single keyed arm, no bare-quotation default.
+    const pair: []const Value = &.{ .{ .fixnum = 1 }, .{ .quotation = .{ .instructions = arm_body } } };
+    const branches: []const Value = &.{.{ .array = pair }};
+
+    const body: []const Instruction = &.{
+        makeInstr(.{ .push_literal = .{ .fixnum = 1 } }),
+        makeInstr(.{ .push_literal = .{ .array = branches } }),
+        makeInstr(.{ .call_word = "case" }),
+    };
+
+    try dict.put("test-word", .{
+        .name = "test-word",
+        .source_file = "test.1z",
+        .action = .{ .compound = body },
+    });
+
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .warning, null);
+    defer engine.deinit();
+
+    _ = try engine.inferWord("test-word");
+    try testing.expectEqual(@as(usize, 1), engine.diagnostics.items.len);
+    try testing.expectEqual(Severity.warning, engine.diagnostics.items[0].severity);
+    try testing.expectEqualStrings("case expression has no default arm", engine.diagnostics.items[0].message);
+}
+
+test "case with default arm does not warn" {
+    var dict = Dictionary.init(testing.allocator);
+    defer dict.deinit();
+    var dispatch = DispatchTable.init(testing.allocator);
+    defer dispatch.deinit();
+
+    try putCaseWord(&dict);
+
+    const arm_body: []const Instruction = &.{makeInstr(.{ .push_literal = .{ .fixnum = 0 } })};
+    const default_body: []const Instruction = &.{makeInstr(.{ .push_literal = .{ .fixnum = 9 } })};
+    const pair: []const Value = &.{ .{ .fixnum = 1 }, .{ .quotation = .{ .instructions = arm_body } } };
+    // { { 1 [ 0 ] } [ 9 ] } -- a keyed arm plus a bare-quotation default.
+    const branches: []const Value = &.{
+        .{ .array = pair },
+        .{ .quotation = .{ .instructions = default_body } },
+    };
+
+    const body: []const Instruction = &.{
+        makeInstr(.{ .push_literal = .{ .fixnum = 1 } }),
+        makeInstr(.{ .push_literal = .{ .array = branches } }),
+        makeInstr(.{ .call_word = "case" }),
+    };
+
+    try dict.put("test-word", .{
+        .name = "test-word",
+        .source_file = "test.1z",
+        .action = .{ .compound = body },
+    });
+
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .warning, null);
+    defer engine.deinit();
+
+    _ = try engine.inferWord("test-word");
+    try testing.expectEqual(@as(usize, 0), engine.diagnostics.items.len);
+}
+
+test "cond without default arm warns" {
+    var dict = Dictionary.init(testing.allocator);
+    defer dict.deinit();
+    var dispatch = DispatchTable.init(testing.allocator);
+    defer dispatch.deinit();
+
+    try putCondWord(&dict);
+
+    // { { [ pred ] [ body ] } } -- a single predicate/body pair, no default.
+    const pred_body: []const Instruction = &.{makeInstr(.{ .push_literal = .{ .boolean = false } })};
+    const arm_body: []const Instruction = &.{makeInstr(.{ .push_literal = .{ .fixnum = 0 } })};
+    const pair: []const Value = &.{
+        .{ .quotation = .{ .instructions = pred_body } },
+        .{ .quotation = .{ .instructions = arm_body } },
+    };
+    const branches: []const Value = &.{.{ .array = pair }};
+
+    const body: []const Instruction = &.{
+        makeInstr(.{ .push_literal = .{ .array = branches } }),
+        makeInstr(.{ .call_word = "cond" }),
+    };
+
+    try dict.put("test-word", .{
+        .name = "test-word",
+        .source_file = "test.1z",
+        .action = .{ .compound = body },
+    });
+
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .warning, null);
+    defer engine.deinit();
+
+    _ = try engine.inferWord("test-word");
+    try testing.expectEqual(@as(usize, 1), engine.diagnostics.items.len);
+    try testing.expectEqual(Severity.warning, engine.diagnostics.items[0].severity);
+    try testing.expectEqualStrings("cond expression has no default arm", engine.diagnostics.items[0].message);
+}
+
+test "case without default arm errors when default_arm_mode is err" {
+    var dict = Dictionary.init(testing.allocator);
+    defer dict.deinit();
+    var dispatch = DispatchTable.init(testing.allocator);
+    defer dispatch.deinit();
+
+    try putCaseWord(&dict);
+
+    const arm_body: []const Instruction = &.{makeInstr(.{ .push_literal = .{ .fixnum = 0 } })};
+    const pair: []const Value = &.{ .{ .fixnum = 1 }, .{ .quotation = .{ .instructions = arm_body } } };
+    const branches: []const Value = &.{.{ .array = pair }};
+
+    const body: []const Instruction = &.{
+        makeInstr(.{ .push_literal = .{ .fixnum = 1 } }),
+        makeInstr(.{ .push_literal = .{ .array = branches } }),
+        makeInstr(.{ .call_word = "case" }),
+    };
+
+    try dict.put("test-word", .{
+        .name = "test-word",
+        .source_file = "test.1z",
+        .action = .{ .compound = body },
+    });
+
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .err, null);
+    defer engine.deinit();
+
+    _ = try engine.inferWord("test-word");
+    try testing.expectEqual(@as(usize, 1), engine.diagnostics.items.len);
+    try testing.expectEqual(Severity.err, engine.diagnostics.items[0].severity);
+    try testing.expectEqualStrings("case expression has no default arm", engine.diagnostics.items[0].message);
+}
+
+test "case without default arm is silent when default_arm_mode is off" {
+    var dict = Dictionary.init(testing.allocator);
+    defer dict.deinit();
+    var dispatch = DispatchTable.init(testing.allocator);
+    defer dispatch.deinit();
+
+    try putCaseWord(&dict);
+
+    const arm_body: []const Instruction = &.{makeInstr(.{ .push_literal = .{ .fixnum = 0 } })};
+    const pair: []const Value = &.{ .{ .fixnum = 1 }, .{ .quotation = .{ .instructions = arm_body } } };
+    const branches: []const Value = &.{.{ .array = pair }};
+
+    const body: []const Instruction = &.{
+        makeInstr(.{ .push_literal = .{ .fixnum = 1 } }),
+        makeInstr(.{ .push_literal = .{ .array = branches } }),
+        makeInstr(.{ .call_word = "case" }),
+    };
+
+    try dict.put("test-word", .{
+        .name = "test-word",
+        .source_file = "test.1z",
+        .action = .{ .compound = body },
+    });
+
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
+    defer engine.deinit();
+
+    _ = try engine.inferWord("test-word");
+    try testing.expectEqual(@as(usize, 0), engine.diagnostics.items.len);
+}
+
+test "user word carrying dynamic-eval is treated as a dynamic call" {
+    const dummy: dictionary_mod.NativeFn = struct {
+        fn f(_: *Context) anyerror!void {}
+    }.f;
+    const eval_effect: StackEffect = .{
+        .inputs = &.{.{ .name = "s" }},
+        .outputs = &.{.{ .name = "x" }},
+    };
+    const caller_body: []const Instruction = &.{makeInstr(.{ .call_word = "my-eval" })};
+
+    // With the dynamic-eval marker, the call is treated as a dynamic call even
+    // though my-eval has a fully concrete declared effect, so the caller's
+    // inference is forced uncertain and returns .unknown -- with no diagnostic,
+    // since the dynamic source is excluded from the cannot-verify reporting.
+    {
+        var dict = Dictionary.init(testing.allocator);
+        defer dict.deinit();
+        var dispatch = DispatchTable.init(testing.allocator);
+        defer dispatch.deinit();
+
+        try dict.put("my-eval", .{
+            .name = "my-eval",
+            .markers = &.{@constCast(&markers.dynamic_eval_marker)},
+            .stack_effect = eval_effect,
+            .action = .{ .native = dummy },
+        });
+        try dict.put("caller", .{
+            .name = "caller",
+            .source_file = "test.1z",
+            .action = .{ .compound = caller_body },
+        });
+
+        var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
+        defer engine.deinit();
+
+        const result = try engine.inferWord("caller");
+        try testing.expect(result == .unknown);
+        try testing.expectEqual(@as(usize, 0), engine.diagnostics.items.len);
+    }
+
+    // The identical word without the marker is an ordinary concrete-effect
+    // callee, so the caller infers cleanly to a known delta of 0.
+    {
+        var dict = Dictionary.init(testing.allocator);
+        defer dict.deinit();
+        var dispatch = DispatchTable.init(testing.allocator);
+        defer dispatch.deinit();
+
+        try dict.put("my-eval", .{
+            .name = "my-eval",
+            .stack_effect = eval_effect,
+            .action = .{ .native = dummy },
+        });
+        try dict.put("caller", .{
+            .name = "caller",
+            .source_file = "test.1z",
+            .action = .{ .compound = caller_body },
+        });
+
+        var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
+        defer engine.deinit();
+
+        const result = try engine.inferWord("caller");
+        try testing.expect(result == .known and result.known == 0);
+        try testing.expectEqual(@as(usize, 0), engine.diagnostics.items.len);
+    }
 }
 
 test "loop combinator with zero-delta body" {
@@ -1968,7 +2311,7 @@ test "loop combinator with zero-delta body" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -2029,7 +2372,7 @@ test "loop combinator with non-zero-delta body emits diagnostic" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -2065,7 +2408,7 @@ test "transitive inference" {
         .action = .{ .compound = outer_body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("outer");
@@ -2092,7 +2435,7 @@ test "recursive cycle with declared effect breaks correctly" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("rec");
@@ -2115,7 +2458,7 @@ test "recursive cycle without declared effect returns unknown" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("rec-no-decl");
@@ -2158,7 +2501,7 @@ test "generic word with agreeing dispatch entries" {
         false,
     );
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("my-generic");
@@ -2203,7 +2546,7 @@ test "generic word with disagreeing dispatch entries emits diagnostic" {
         false,
     );
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("my-generic");
@@ -2263,7 +2606,7 @@ test "non-literal quotation args fall back to declared effect" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -2292,7 +2635,7 @@ test "declared vs inferred mismatch emits diagnostic" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("bad-decl");
@@ -2317,7 +2660,7 @@ test "unknown word returns unknown" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("calls-unknown");
@@ -2400,7 +2743,7 @@ test "row-poly keep with literal quotation computes delta" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -2487,7 +2830,7 @@ test "row-poly while with balanced quotations" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -2566,7 +2909,7 @@ test "row-poly while with unbalanced quotations emits diagnostic" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -2627,7 +2970,7 @@ test "row-poly keep with insufficient stack falls through" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     // Falls through to inferWord which returns unknown for row-poly keep
@@ -2694,7 +3037,7 @@ test "row-poly keep with non-literal quotation falls through" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     // Falls through to inferWord which returns unknown for row-poly keep
@@ -2762,7 +3105,7 @@ test "qualified name resolves to known delta" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -2817,7 +3160,7 @@ test "polymorphic qualified name falls back to declared delta with note" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     engine.checked_source = "test.1z";
     defer engine.deinit();
 
@@ -2864,7 +3207,7 @@ test "declared-delta fallback prevents cascade" {
         .action = .{ .compound = body_b },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     engine.checked_source = "test.1z";
     defer engine.deinit();
 
@@ -2933,7 +3276,7 @@ test "generated word calling polymorphic callee is silent" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .off, .off, .off, null);
     engine.checked_source = "test.1z";
     defer engine.deinit();
 
@@ -2981,7 +3324,7 @@ test "typed literal produces typed stack entry" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -3026,7 +3369,7 @@ test "type mismatch emits diagnostic" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -3074,7 +3417,7 @@ test "declared union input accepts matching typed value" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -3118,7 +3461,7 @@ test "declared any input accepts concrete typed value" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, &any_tv, .err, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, &any_tv, .err, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -3170,7 +3513,7 @@ test "declared parent enum input accepts tagged variant value" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -3223,7 +3566,7 @@ test "declared base input accepts parameterized tagged value" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -3287,7 +3630,7 @@ test "unknown type skips check" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -3332,7 +3675,7 @@ test "type check mode off skips all checks" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .off, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .off, .off, .off, null);
     defer engine.deinit();
 
     const result = try engine.inferWord("test-word");
@@ -3385,7 +3728,7 @@ test "protocol-bounded output flowing into same-protocol input emits no diagnost
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .err, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .err, .off, .off, null);
     defer engine.deinit();
 
     _ = try engine.inferWord("test-word");
@@ -3434,7 +3777,7 @@ test "protocol-bounded output flowing into different-protocol input defers silen
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .err, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, null, null, .err, .off, .off, null);
     defer engine.deinit();
 
     _ = try engine.inferWord("test-word");
@@ -3486,7 +3829,7 @@ test "protocol-bounded output flowing into concrete input defers silently" {
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off, .off, null);
     defer engine.deinit();
 
     _ = try engine.inferWord("test-word");
@@ -3529,7 +3872,7 @@ test "concrete typed entry flowing into protocol input without ctx is silently s
         .action = .{ .compound = body },
     });
 
-    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off, null);
+    var engine = InferenceEngine.init(&dict, &dispatch, &.{}, testing.allocator, null, false, true, &btv, null, .err, .off, .off, null);
     defer engine.deinit();
 
     _ = try engine.inferWord("test-word");
