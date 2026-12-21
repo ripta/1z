@@ -1822,6 +1822,7 @@ pub const AotImageSlotMaps = struct {
     parameter_slot_index: *const std.AutoHashMapUnmanaged(*const value_mod.Parameter, u32),
     tagged_slot_index: *const std.AutoHashMapUnmanaged(ibc.TaggedKey, u32),
     mutable_map_slot_index: *const std.AutoHashMapUnmanaged(*const value_mod.MutableMap, u32),
+    struct_instance_slot_index: *const std.AutoHashMapUnmanaged(*const value_mod.StructInstance, u32),
     protocol_slot_index: *const std.AutoHashMapUnmanaged(*const value_mod.ProtocolDescriptor, u32),
     combinator_slot_index: *const std.AutoHashMapUnmanaged(*const value_mod.ConstraintCombinator, u32),
 };
@@ -1872,6 +1873,10 @@ fn resolveTypedLiteralSlot(state: *const CompileState, val: Value) ?TypedLiteral
             null,
         .mutable_map => |m| if (maps.mutable_map_slot_index.get(m)) |slot|
             .{ .slot = slot, .helper_name = "onez_push_mutable_map_slot" }
+        else
+            null,
+        .struct_instance => |si| if (maps.struct_instance_slot_index.get(si)) |slot|
+            .{ .slot = slot, .helper_name = "onez_push_struct_instance_slot" }
         else
             null,
         else => null,
@@ -6502,13 +6507,19 @@ fn isNestedDefinedName(instructions: []const Instruction, target: []const u8) bo
 }
 
 /// Find a callee in `instructions` that is defined by a nested `;` statement in
-/// the same body and is not resolvable in the AOT compilation set. Returns the
-/// helper's name, or null when the word's failure is not a nested-definition
-/// case. Drives the build diagnostic that names the helper and recommends a
+/// the same body. Returns the helper's name, or null when the body calls no
+/// such helper. Drives both the per-word compile gate (the word must run
+/// interpreted) and the build diagnostic that names the helper and recommends a
 /// `private{ }` block. The returned slice borrows from the instruction stream.
+///
+/// A nested helper shadows any global word of the same name within the body, but
+/// compiled codegen resolves calls through the global-only resolver and cannot
+/// bind to the nested local; a same-named global (e.g. a generated struct
+/// converter) would otherwise be mis-bound, silently changing behavior. So a
+/// nested-defined callee is flagged even when a global namesake resolves, not
+/// only when the name is otherwise unresolvable.
 fn findUndiscoverableNestedDef(
     instructions: []const Instruction,
-    resolver: ?WordResolver,
 ) ?[]const u8 {
     for (instructions) |instr| {
         switch (instr.op) {
@@ -6516,9 +6527,6 @@ fn findUndiscoverableNestedDef(
                 const name = instr.op.callTargetName() orelse continue;
                 if (std.mem.eql(u8, name, ";")) continue;
                 if (isSupportedOp(name) or isStackOp(name)) continue;
-                if (resolver) |res| {
-                    if (res.resolve(name, res.user_data) != null) continue;
-                }
                 if (isNestedDefinedName(instructions, name)) return name;
             },
             .push_literal => {},
@@ -7800,6 +7808,7 @@ pub const AotMetadata = struct {
     runtime_image_parameter_slot_count: u32 = 0,
     runtime_image_tagged_slot_count: u32 = 0,
     runtime_image_mutable_map_slot_count: u32 = 0,
+    runtime_image_struct_instance_slot_count: u32 = 0,
     runtime_image_protocoldescriptor_slot_count: u32 = 0,
     runtime_image_constraintcombinator_slot_count: u32 = 0,
     /// Count of method dispatch-entry rows serialized into the image. An
@@ -7893,6 +7902,7 @@ pub fn emitProgramC(
         \\extern void *onez_init(void);
         \\extern void *onez_init_no_prelude(void);
         \\extern int onez_set_args(void *ctx, int argc, char **argv);
+        \\extern int onez_set_source(void *ctx, const char *data, unsigned long len);
         \\extern int32_t onez_runtime_register_compiled(void *rt, int32_t (**table)(uintptr_t), const char **names, uint32_t size);
         \\extern int32_t onez_runtime_register_quotations(void *rt, int32_t (**table)(uintptr_t), uint32_t size);
         \\extern int32_t onez_runtime_run(void *rt, uint32_t entry_word_id);
@@ -7901,7 +7911,8 @@ pub fn emitProgramC(
         \\extern int onez_set_static_libs(void *rt, const char **names, unsigned int count);
         \\extern int32_t onez_set_interpreter_fallback(void *rt, _Bool allowed);
         \\extern int32_t onez_set_trace_words(void *rt, const char *pattern);
-        \\extern int onez_load_runtime_image(void *rt, const void *header, void *typevalue_slots, void *struct_type_slots, void *marker_slots, void *parameter_slots, void *tagged_slots, void *mutable_map_slots, void *protocoldescriptor_slots, void *constraintcombinator_slots);
+        \\extern int32_t onez_set_stdlib_path_z(void *rt, const char *path);
+        \\extern int onez_load_runtime_image(void *rt, const void *header, void *typevalue_slots, void *struct_type_slots, void *marker_slots, void *parameter_slots, void *tagged_slots, void *mutable_map_slots, void *struct_instance_slots, void *protocoldescriptor_slots, void *constraintcombinator_slots);
         \\extern int onez_replay_method_dispatch(void *rt);
         \\
         \\
@@ -8022,6 +8033,7 @@ pub fn emitProgramC(
             .parameter_slot_index = &image_collection.?.effect_table.parameter_slot_index,
             .tagged_slot_index = &image_collection.?.effect_table.tagged_slot_index,
             .mutable_map_slot_index = &image_collection.?.effect_table.mutable_map_slot_index,
+            .struct_instance_slot_index = &image_collection.?.effect_table.struct_instance_slot_index,
             .protocol_slot_index = &image_collection.?.effect_table.protocol_slot_index,
             .combinator_slot_index = &image_collection.?.effect_table.combinator_slot_index,
         };
@@ -8112,6 +8124,16 @@ pub fn emitProgramC(
     defer failure_reasons.deinit(allocator);
     for (words) |*w| {
         if (w.is_native) continue;
+        // A word that calls a helper it defines via a nested `name: [ ... ] ;`
+        // statement in its own body cannot be compiled correctly: codegen
+        // resolves the call through the global-only resolver, which cannot see
+        // the nested-local, so a name that also exists globally (e.g. a
+        // generated struct converter) mis-binds to the global. Run such a word
+        // interpreted, where nested-scope shadowing is honored.
+        if (findUndiscoverableNestedDef(w.instructions) != null) {
+            try failure_reasons.put(allocator, w.name, .nested_definition);
+            continue;
+        }
         var reason: ?NotCompilableReason = null;
         const trial = emitWordCAot(
             w.instructions,
@@ -8372,7 +8394,7 @@ pub fn emitProgramC(
         var uncompiled: std.ArrayListUnmanaged(UncompiledWord) = .{};
         for (words) |w| {
             if (!w.is_prelude and !actually_compiled.contains(w.word_id)) {
-                if (findUndiscoverableNestedDef(w.instructions, resolver)) |nested| {
+                if (findUndiscoverableNestedDef(w.instructions)) |nested| {
                     try uncompiled.append(allocator, .{
                         .name = w.name,
                         .reason = .nested_definition,
@@ -8435,6 +8457,7 @@ pub fn emitProgramC(
             .parameter_slot_index = &coll.effect_table.parameter_slot_index,
             .tagged_slot_index = &coll.effect_table.tagged_slot_index,
             .mutable_map_slot_index = &coll.effect_table.mutable_map_slot_index,
+            .struct_instance_slot_index = &coll.effect_table.struct_instance_slot_index,
         } else null;
         var uncompiled_q: std.ArrayListUnmanaged(UncompiledQuotation) = .{};
         defer uncompiled_q.deinit(allocator);
@@ -8633,6 +8656,8 @@ pub fn emitProgramC(
     try out.appendSlice(allocator, "static inline int32_t onez_push_tagged_slot(uintptr_t ctx, uintptr_t slot) { return jitPushTaggedSlot(ctx, slot); }\n");
     try out.appendSlice(allocator, "extern int32_t jitPushMutableMapSlot(uintptr_t ctx, uintptr_t slot);\n");
     try out.appendSlice(allocator, "static inline int32_t onez_push_mutable_map_slot(uintptr_t ctx, uintptr_t slot) { return jitPushMutableMapSlot(ctx, slot); }\n");
+    try out.appendSlice(allocator, "extern int32_t jitPushStructInstanceSlot(uintptr_t ctx, uintptr_t slot);\n");
+    try out.appendSlice(allocator, "static inline int32_t onez_push_struct_instance_slot(uintptr_t ctx, uintptr_t slot) { return jitPushStructInstanceSlot(ctx, slot); }\n");
     try out.appendSlice(allocator, "extern int32_t aotSatisfiesAndDispatch(uintptr_t ctx, uintptr_t dispatch_id, uintptr_t slot_idx, uintptr_t arity, uintptr_t line);\n");
     try out.appendSlice(allocator, "extern int32_t aotSatisfiesAndDispatchCombinator(uintptr_t ctx, uintptr_t dispatch_id, uintptr_t slot_idx, uintptr_t arity, uintptr_t line);\n");
     try out.appendSlice(allocator, "extern int32_t aotTryDispatchGenericOrCall(uintptr_t ctx, uintptr_t dispatch_id, uintptr_t word_id);\n");
@@ -8870,6 +8895,7 @@ pub fn emitProgramC(
         meta.runtime_image_struct_type_slot_count = stats.struct_type_slot_count;
         meta.runtime_image_marker_slot_count = stats.marker_slot_count;
         meta.runtime_image_mutable_map_slot_count = stats.mutable_map_slot_count;
+        meta.runtime_image_struct_instance_slot_count = stats.struct_instance_slot_count;
         meta.runtime_image_protocoldescriptor_slot_count = stats.protocoldescriptor_slot_count;
         meta.runtime_image_constraintcombinator_slot_count = stats.constraintcombinator_slot_count;
         meta.runtime_image_dispatch_entry_slot_count = stats.dispatch_entry_slot_count;
@@ -9036,6 +9062,12 @@ pub fn emitProgramC(
                 \\
             );
         }
+        if (meta.runtime_image_struct_instance_slot_count > 0) {
+            try out.appendSlice(allocator,
+                \\    extern struct onez_struct_instance *onez_image_struct_instance_slots[];
+                \\
+            );
+        }
         if (meta.runtime_image_protocoldescriptor_slot_count > 0) {
             try out.appendSlice(allocator,
                 \\    extern struct onez_protocoldescriptor *onez_image_protocoldescriptor_slots[];
@@ -9070,6 +9102,10 @@ pub fn emitProgramC(
             "onez_image_mutable_map_slots, "
         else
             "NULL, ");
+        try out.appendSlice(allocator, if (meta.runtime_image_struct_instance_slot_count > 0)
+            "onez_image_struct_instance_slots, "
+        else
+            "NULL, ");
         try out.appendSlice(allocator, if (meta.runtime_image_protocoldescriptor_slot_count > 0)
             "onez_image_protocoldescriptor_slots, "
         else
@@ -9089,7 +9125,20 @@ pub fn emitProgramC(
     }
 
     if (!meta.freestanding) {
-        try out.appendSlice(allocator, "    onez_set_args(rt, argc, argv);\n");
+        // command-line-args excludes the program name, matching the
+        // interpreter (where it is the args after the script path). argv[0] is
+        // the program name, so program_args = argv[1..]; current_source stays
+        // argv[0] for error attribution, set after onez_set_args (which would
+        // otherwise derive current_source from the new argv[0]).
+        try out.appendSlice(allocator,
+            \\    if (argc > 0) {
+            \\        onez_set_args(rt, argc - 1, argv + 1);
+            \\        onez_set_source(rt, argv[0], __builtin_strlen(argv[0]));
+            \\    } else {
+            \\        onez_set_args(rt, 0, argv);
+            \\    }
+            \\
+        );
     }
 
     // Register statically linked FFI libraries.
@@ -9170,6 +9219,19 @@ pub fn emitProgramC(
             \\    {
             \\        const char *trace_env = getenv("ONEZ_TRACE_WORDS");
             \\        if (trace_env) onez_set_trace_words(rt, trace_env);
+            \\    }
+            \\
+        );
+
+        // Runtime stdlib resolution. A program that does a runtime `use` / `load`
+        // (e.g. an AOT lint binary parsing a source file with its own imports)
+        // resolves stdlib modules through the context's stdlib path, which the
+        // AOT binary otherwise leaves unset. Honor `ONEZ_STDLIB` just as the
+        // interpreter's CLI does, so such programs run without a baked-in path.
+        try out.appendSlice(allocator,
+            \\    {
+            \\        const char *stdlib_env = getenv("ONEZ_STDLIB");
+            \\        if (stdlib_env) onez_set_stdlib_path_z(rt, stdlib_env);
             \\    }
             \\
         );
@@ -10762,6 +10824,33 @@ export fn jitPushMutableMapSlot(ctx_raw: usize, slot: usize) callconv(.c) i32 {
     return 0;
 }
 
+/// Push the image's struct instance for `slot` onto the stack. A struct
+/// instance has no refcount header of its own; the image owns the canonical
+/// `*StructInstance`, so retain its field vector to balance the release that
+/// occurs when the pushed copy is dropped.
+export fn jitPushStructInstanceSlot(ctx_raw: usize, slot: usize) callconv(.c) i32 {
+    if (ctx_raw == 0) return 1;
+    const ctx: *Context = @ptrFromInt(ctx_raw);
+    const table = ctx.image_struct_instance_slots orelse {
+        recordSlotMiss(ctx, "struct_instance", slot);
+        ctx.jit_pending_error = error.WordNotFound;
+        return 2;
+    };
+    const si = table[slot] orelse {
+        recordSlotMiss(ctx, "struct_instance", slot);
+        ctx.jit_pending_error = error.WordNotFound;
+        return 2;
+    };
+    const val: Value = .{ .struct_instance = si };
+    container_backing.retainValue(val);
+    ctx.stack.push(val) catch {
+        container_backing.releaseValue(val);
+        ctx.jit_pending_error = error.OutOfMemory;
+        return 2;
+    };
+    return 0;
+}
+
 /// Materialize a quotation literal at a specific memory address. The serialized
 /// instruction data is at `data_ptr` with length `data_len`. The runtime
 /// deserializes into an Instruction slice and writes the quotation Value to
@@ -10973,6 +11062,35 @@ fn lookupAnyModuleWord(ctx: *Context, word_name: []const u8) ?ModuleWordHit {
 /// as the interpreter runs it. Building a frame of the whole module, such as
 /// the `native` module, on every call would cost far more than the call.
 fn invokeModuleWord(ctx: *Context, hit: ModuleWordHit) !void {
+    // A module-private generic word resolved through this path -- a struct
+    // field getter loaded from the runtime image is the standard case -- carries
+    // the generic marker but only an empty stub body; its real behavior lives in
+    // its dispatch methods. The global-dictionary path (`looked_up_word` above)
+    // already dispatches such a word on its operand type before running the
+    // body; without the same step here the stub runs as a no-op, leaving the
+    // operand on the stack where the caller expects the field value. Dispatch
+    // first, mirroring that path, and only fall through to the body on a miss.
+    //
+    // A method that carries no defining module of its own still resolves
+    // against this module, so the dispatch runs inside its deps frame.
+    const has_generic = for (hit.word.markers) |mk| {
+        if (markers_mod.isGenericMarker(mk)) break true;
+    } else false;
+    if (has_generic and hit.word.dispatch_id != 0) {
+        const pic: ?*pic_mod.PolymorphicCache = if (hit.word.word_id) |wid| blk: {
+            const em = ctx.jit_dispatch.getMut(wid) orelse break :blk null;
+            if (em.dispatch_pic) |p| break :blk p;
+            const p = ctx.allocator.create(pic_mod.PolymorphicCache) catch break :blk null;
+            p.* = .{};
+            em.dispatch_pic = p;
+            break :blk p;
+        } else null;
+
+        try ctx.pushModuleDepsFrame(hit.module);
+        defer ctx.popModuleDepsFrameTraced(hit.module);
+        if (try dispatch_helpers.tryDispatchGenericById(ctx, hit.word.dispatch_id, pic)) return;
+    }
+
     switch (hit.word.action) {
         .native => |func| try func(ctx),
         .host_callback => |host| {
@@ -11849,7 +11967,9 @@ test "emitProgramC: hosted preamble contains libc includes and main shim" {
     try testing.expect(std.mem.indexOf(u8, source, "#include <stdlib.h>") != null);
     try testing.expect(std.mem.indexOf(u8, source, "#include <string.h>") != null);
     try testing.expect(std.mem.indexOf(u8, source, "int main(int argc, char **argv)") != null);
-    try testing.expect(std.mem.indexOf(u8, source, "onez_set_args(rt, argc, argv)") != null);
+    // program_args excludes the program name (argv[0]), matching the interpreter.
+    try testing.expect(std.mem.indexOf(u8, source, "onez_set_args(rt, argc - 1, argv + 1)") != null);
+    try testing.expect(std.mem.indexOf(u8, source, "onez_set_source(rt, argv[0]") != null);
     try testing.expect(std.mem.indexOf(u8, source, "getenv(\"ONEZ_INTERPRETER_FALLBACK\")") != null);
     try testing.expect(std.mem.indexOf(u8, source, "getenv(\"ONEZ_TRACE_WORDS\")") != null);
     try testing.expect(std.mem.indexOf(u8, source, "onez_set_trace_words(rt, trace_env)") != null);

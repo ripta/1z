@@ -359,6 +359,7 @@ export fn onez_load_runtime_image(
     parameter_slots_ptr: ?*anyopaque,
     tagged_slots_ptr: ?*anyopaque,
     mutable_map_slots_ptr: ?*anyopaque,
+    struct_instance_slots_ptr: ?*anyopaque,
     protocoldescriptor_slots_ptr: ?*anyopaque,
     constraintcombinator_slots_ptr: ?*anyopaque,
 ) c_int {
@@ -395,6 +396,10 @@ export fn onez_load_runtime_image(
         @ptrCast(@alignCast(sp))
     else
         null;
+    const struct_instance_slots: ?aot_image_loader.StructInstanceSlotTable = if (struct_instance_slots_ptr) |sp|
+        @ptrCast(@alignCast(sp))
+    else
+        null;
     const protocoldescriptor_slots: ?aot_image_loader.ProtocolDescriptorSlotTable = if (protocoldescriptor_slots_ptr) |sp|
         @ptrCast(@alignCast(sp))
     else
@@ -411,6 +416,7 @@ export fn onez_load_runtime_image(
         .parameters = parameter_slots,
         .tagged = tagged_slots,
         .mutable_maps = mutable_map_slots,
+        .struct_instances = struct_instance_slots,
         .protocol_descriptors = protocoldescriptor_slots,
         .constraint_combinators = constraintcombinator_slots,
     }, null) catch |err| {
@@ -1532,6 +1538,15 @@ export fn onez_set_stdlib_path(ptr: ?*anyopaque, data: [*]const u8, len: usize) 
     };
     handle.ctx.stdlib_path = copy;
     return ONEZ_OK;
+}
+
+/// Null-terminated convenience form of `onez_set_stdlib_path`, mirroring
+/// `onez_set_trace_words`. Used by the generated AOT `main` shim to honor the
+/// `ONEZ_STDLIB` environment variable so a runtime `use`/`load` (e.g. an AOT
+/// lint binary parsing a source file with its own imports) resolves stdlib
+/// modules, just as the interpreter does.
+export fn onez_set_stdlib_path_z(ptr: ?*anyopaque, path: [*:0]const u8) c_int {
+    return onez_set_stdlib_path(ptr, path, std.mem.span(path).len);
 }
 
 export fn onez_set_source(ptr: ?*anyopaque, data: [*]const u8, len: usize) c_int {
