@@ -14,7 +14,14 @@ const RelayTarget = enum {
 const RelaySink = struct {
     list: *std.ArrayListUnmanaged(u8),
     allocator: std.mem.Allocator,
+    // Set when the stream outgrew `max_case_output_bytes`. The relay keeps draining the pipe so
+    // the child never blocks, but buffers nothing more.
+    overflowed: *bool,
 };
+
+/// The most bytes buffered from one stream of a case, matching the build runner's own
+/// `max_stdio_size`. A case that writes more fails instead of exhausting memory.
+const max_case_output_bytes = 10 * 1024 * 1024;
 
 const RelayContext = struct {
     source: std.fs.File,
@@ -302,6 +309,8 @@ fn runCase(allocator: std.mem.Allocator, args: []const []const u8, opts: RunOpti
     defer stdout_buffer.deinit(allocator);
     var stderr_buffer: std.ArrayListUnmanaged(u8) = .empty;
     defer stderr_buffer.deinit(allocator);
+    var stdout_overflowed = false;
+    var stderr_overflowed = false;
 
     var stdin_thread: ?std.Thread = null;
     if (opts.stdin_file) |stdin_file| {
@@ -314,14 +323,14 @@ fn runCase(allocator: std.mem.Allocator, args: []const []const u8, opts: RunOpti
         .source = child_stdout,
         .target = .stdout,
         .capture = stdout_capture,
-        .sink = if (compares) .{ .list = &stdout_buffer, .allocator = allocator } else null,
+        .sink = if (compares) .{ .list = &stdout_buffer, .allocator = allocator, .overflowed = &stdout_overflowed } else null,
         .relay_to_tty = opts.relay_to_tty and !compares,
     }});
     const stderr_thread = try std.Thread.spawn(.{}, relayOutput, .{RelayContext{
         .source = child_stderr,
         .target = .stderr,
         .capture = stderr_capture,
-        .sink = if (buffer_stderr) .{ .list = &stderr_buffer, .allocator = allocator } else null,
+        .sink = if (buffer_stderr) .{ .list = &stderr_buffer, .allocator = allocator, .overflowed = &stderr_overflowed } else null,
         .relay_to_tty = opts.relay_to_tty and !buffer_stderr,
     }});
 
@@ -373,7 +382,12 @@ fn runCase(allocator: std.mem.Allocator, args: []const []const u8, opts: RunOpti
     if (compares) {
         var report_buffer: [4096]u8 = undefined;
         var report = std.fs.File.stderr().writer(&report_buffer);
-        const passed = try checkCase(allocator, &report.interface, opts, term, stdout_buffer.items, stderr_buffer.items);
+        const passed = try checkCase(allocator, &report.interface, opts, term, .{
+            .stdout = stdout_buffer.items,
+            .stderr = stderr_buffer.items,
+            .stdout_overflowed = stdout_overflowed,
+            .stderr_overflowed = stderr_overflowed,
+        });
         try writeStatusFile(opts.status_file, opts.label, if (passed) .ok else .fail, duration_ms);
         if (!passed) std.process.exit(1);
 
@@ -402,6 +416,15 @@ fn replayBufferedStderr(bytes: []const u8) void {
     stderr.writeAll(bytes) catch {};
 }
 
+/// What a finished case wrote. A stream that outgrew `max_case_output_bytes` holds only its
+/// first part.
+const CaseOutput = struct {
+    stdout: []const u8,
+    stderr: []const u8,
+    stdout_overflowed: bool = false,
+    stderr_overflowed: bool = false,
+};
+
 /// Judges a finished case against its expected exit code and output, and returns whether every
 /// expectation held.
 ///
@@ -412,9 +435,9 @@ fn checkCase(
     out: *std.Io.Writer,
     opts: RunOptions,
     term: std.process.Child.Term,
-    stdout_bytes: []const u8,
-    stderr_bytes: []const u8,
+    output: CaseOutput,
 ) !bool {
+    const stderr_bytes = output.stderr;
     const stderr_text = if (opts.normalize_stderr)
         try normalizeStderr(allocator, stderr_bytes)
     else
@@ -435,8 +458,17 @@ fn checkCase(
         }
     }
 
-    try compareStream(allocator, writer, opts, "stdout", opts.expect_stdout, stdout_bytes);
-    try compareStream(allocator, writer, opts, "stderr", opts.expect_stderr, stderr_text);
+    if (output.stdout_overflowed) {
+        try writer.print("FAIL: {s} wrote more than {d} bytes to stdout\n", .{ opts.label, max_case_output_bytes });
+    } else {
+        try compareStream(allocator, writer, opts, "stdout", opts.expect_stdout, output.stdout);
+    }
+
+    if (output.stderr_overflowed) {
+        try writer.print("FAIL: {s} wrote more than {d} bytes to stderr\n", .{ opts.label, max_case_output_bytes });
+    } else {
+        try compareStream(allocator, writer, opts, "stderr", opts.expect_stderr, stderr_text);
+    }
 
     if (report.written().len == 0) return true;
 
@@ -569,7 +601,11 @@ fn relayOutput(ctx: RelayContext) !void {
             try file.writeAll(buf[0..n]);
         }
         if (ctx.sink) |sink| {
-            try sink.list.appendSlice(sink.allocator, buf[0..n]);
+            if (sink.list.items.len + n > max_case_output_bytes) {
+                sink.overflowed.* = true;
+            } else {
+                try sink.list.appendSlice(sink.allocator, buf[0..n]);
+            }
         }
         if (ctx.relay_to_tty) {
             try out.interface.writeAll(buf[0..n]);
@@ -1072,10 +1108,10 @@ test "checkCase judges the exit code and normalizes stderr before comparing" {
     const a = std.testing.allocator;
     const w = &out.writer;
 
-    try std.testing.expect(try checkCase(a, w, opts, .{ .Exited = 3 }, "", ""));
+    try std.testing.expect(try checkCase(a, w, opts, .{ .Exited = 3 }, .{ .stdout = "", .stderr = "" }));
     try std.testing.expectEqualStrings("", out.written());
 
-    try std.testing.expect(!try checkCase(a, w, opts, .{ .Exited = 0 }, "", "boom\n"));
+    try std.testing.expect(!try checkCase(a, w, opts, .{ .Exited = 0 }, .{ .stdout = "", .stderr = "boom\n" }));
     try std.testing.expectEqualStrings(
         "FAIL: case exited with code 0, expected 3\n" ++
             "FAIL: case stderr does not match (empty)\n" ++
@@ -1085,8 +1121,17 @@ test "checkCase judges the exit code and normalizes stderr before comparing" {
     );
     out.clearRetainingCapacity();
 
-    try std.testing.expect(!try checkCase(a, w, opts, .{ .Signal = 9 }, "", ""));
+    try std.testing.expect(!try checkCase(a, w, opts, .{ .Signal = 9 }, .{ .stdout = "", .stderr = "" }));
     try std.testing.expectEqualStrings("FAIL: case was killed by signal 9\n", out.written());
+    out.clearRetainingCapacity();
+
+    // An overflowed stream fails on its size alone, even when its buffered part would match.
+    try std.testing.expect(!try checkCase(a, w, opts, .{ .Exited = 3 }, .{
+        .stdout = "",
+        .stderr = "",
+        .stdout_overflowed = true,
+    }));
+    try std.testing.expectEqualStrings("FAIL: case wrote more than 10485760 bytes to stdout\n", out.written());
     out.clearRetainingCapacity();
 
     var tmp = std.testing.tmpDir(.{});
@@ -1096,8 +1141,9 @@ test "checkCase judges the exit code and normalizes stderr before comparing" {
     defer a.free(path);
     opts.expect_stderr = .{ .file = path };
 
+    const unnormalized: CaseOutput = .{ .stdout = "", .stderr = "blocked_fd=12\n" };
     opts.normalize_stderr = true;
-    try std.testing.expect(try checkCase(a, w, opts, .{ .Exited = 3 }, "", "blocked_fd=12\n"));
+    try std.testing.expect(try checkCase(a, w, opts, .{ .Exited = 3 }, unnormalized));
     opts.normalize_stderr = false;
-    try std.testing.expect(!try checkCase(a, w, opts, .{ .Exited = 3 }, "", "blocked_fd=12\n"));
+    try std.testing.expect(!try checkCase(a, w, opts, .{ .Exited = 3 }, unnormalized));
 }
