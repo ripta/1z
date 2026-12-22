@@ -207,9 +207,17 @@ pub fn build(b: *std.Build) void {
     const capi_test_step = b.step("capi-test", "Run hosted C-API embedding-library unit tests");
     capi_test_step.dependOn(&run_hosted_capi_unit_tests.step);
 
+    const helper_unit_tests = b.addTest(.{
+        .name = "test-case-helper-unit-test",
+        .root_module = helper_module,
+    });
+    const run_helper_unit_tests = b.addRunArtifact(helper_unit_tests);
+    run_helper_unit_tests.setName("test-case helper unit tests");
+
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_lib_unit_tests.step);
     test_step.dependOn(&run_freestanding_capi_unit_tests.step);
+    test_step.dependOn(&run_helper_unit_tests.step);
 
     // Shared library build for dynamic FFI tests
     const toy_shared_module = b.createModule(.{
@@ -251,7 +259,18 @@ pub fn build(b: *std.Build) void {
     var update_files = b.addUpdateSourceFiles();
 
     case_library_installs = b.allocator.dupe(*std.Build.Step, &.{&install_toy_shared.step}) catch @panic("OOM");
-    addIntegrationTests(b, exe, test_case_helper, integration_test_step, &update_files, &integration_status_files, test_entries, has_diff, false, test_case_timeout_secs, verbose_test_reporting, slow_test_threshold_ms, test_filter, test_threads);
+
+    const exe_runner = ExeRunner.init(b, exe, install_exe);
+
+    // The helper installs under zig-out/test-bin/, out of the user-facing bin/ directory.
+    const install_helper = b.addInstallArtifact(test_case_helper, .{
+        .dest_dir = .{ .override = .{ .custom = "test-bin" } },
+    });
+    const helper_runner = ExeRunner.init(b, test_case_helper, install_helper);
+    const ffi_installs = [_]*std.Build.Step.InstallArtifact{install_toy_shared};
+    const test_inputs = TestInputs.init(b, exe_runner, helper_runner, &ffi_installs);
+
+    addIntegrationTests(b, test_inputs, exe_runner, helper_runner, integration_test_step, &update_files, &integration_status_files, test_entries, false, test_case_timeout_secs, verbose_test_reporting, slow_test_threshold_ms, test_filter, test_threads);
     if (verbose_test_reporting) addVerboseSummary(b, test_case_helper, integration_test_step, "integration", integration_status_files.items);
 
     update_golden_step.dependOn(&update_files.step);
@@ -275,7 +294,7 @@ pub fn build(b: *std.Build) void {
     eager_test_step.dependOn(&install_toy_shared.step);
     var eager_status_files = std.ArrayListUnmanaged(std.Build.LazyPath){};
 
-    addIntegrationTests(b, exe, test_case_helper, eager_test_step, null, &eager_status_files, test_entries, has_diff, true, test_case_timeout_secs, verbose_test_reporting, slow_test_threshold_ms, test_filter, test_threads);
+    addIntegrationTests(b, test_inputs, exe_runner, helper_runner, eager_test_step, null, &eager_status_files, test_entries, true, test_case_timeout_secs, verbose_test_reporting, slow_test_threshold_ms, test_filter, test_threads);
     if (verbose_test_reporting) addVerboseSummary(b, test_case_helper, eager_test_step, "eager integration", eager_status_files.items);
 
     // Formatter tests
@@ -311,7 +330,7 @@ pub fn build(b: *std.Build) void {
         const fmt_label = b.fmt("fmt: {s}", .{name_without_ext});
         const fmt_run = addWrappedCommand(
             b,
-            test_case_helper,
+            .{ .artifact = test_case_helper },
             fmt_label,
             test_case_timeout_secs,
             verbose_test_reporting,
@@ -319,6 +338,7 @@ pub fn build(b: *std.Build) void {
             null,
             &fmt_status_files,
             &.{},
+            null,
         );
         fmt_run.addArtifactArg(exe);
         fmt_run.addArg("fmt");
@@ -987,9 +1007,171 @@ fn captureGitCommit(b: *std.Build) []const u8 {
     return b.allocator.dupe(u8, trimmed) catch "";
 }
 
+/// Passes an installed binary to per-case test steps by path.
+///
+/// A run step that takes the binary as an artifact or file input hashes all of it into its own
+/// cache manifest. With hundreds of cases that hashing cost more CPU than the cases themselves. A
+/// single stamp step hashes the binary once, and every case takes the stamp as an input instead,
+/// so a rebuilt binary still invalidates every cached result.
+const ExeRunner = struct {
+    path: []const u8,
+    install: *std.Build.Step,
+    stamp: std.Build.LazyPath,
+
+    fn init(b: *std.Build, exe: *std.Build.Step.Compile, install: *std.Build.Step.InstallArtifact) ExeRunner {
+        // An artifact argument resolves to the installed path once the install has run, and to the
+        // cache path before. `cksum` prints the path, so the stamp takes the emitted binary, whose
+        // path does not depend on step order.
+        const stamp_run = b.addSystemCommand(&.{"cksum"});
+        stamp_run.setName(b.fmt("stamp {s}", .{exe.name}));
+        stamp_run.addFileArg(exe.getEmittedBin());
+
+        return .{
+            .path = b.getInstallPath(install.dest_dir.?, install.dest_sub_path),
+            .install = &install.step,
+            .stamp = stamp_run.captureStdOut(),
+        };
+    }
+
+    /// A run step whose command is the installed binary.
+    fn addRun(self: ExeRunner, b: *std.Build) *std.Build.Step.Run {
+        const run = b.addSystemCommand(&.{self.path});
+        self.track(run);
+        return run;
+    }
+
+    /// Appends the installed binary's path to an existing run step's arguments.
+    fn addArgTo(self: ExeRunner, run: *std.Build.Step.Run) void {
+        run.addArg(self.path);
+        self.track(run);
+    }
+
+    fn track(self: ExeRunner, run: *std.Build.Step.Run) void {
+        run.step.dependOn(self.install);
+        run.addFileInput(self.stamp);
+    }
+};
+
+/// How a wrapped test case invokes the test-case helper.
+///
+/// The integration and eager suites run the installed helper by path, so each case does not hash
+/// the helper binary into its own cache manifest. The other suites still pass the artifact.
+const HelperCommand = union(enum) {
+    artifact: *std.Build.Step.Compile,
+    runner: ExeRunner,
+};
+
+/// One content digest of everything an integration case can read besides its own sources: the
+/// interpreter and helper binaries, the stdlib and example sources, the test trees, and the FFI
+/// libraries.
+///
+/// Each case takes the digest as its single input for those files, so the build runner hashes them
+/// once per build instead of once per case. Any change to a covered file changes the digest, and
+/// every case reruns. Whole trees are covered rather than per-case lists, because several cases
+/// list a directory's contents, and a list cannot see a file added to that directory.
+const TestInputs = struct {
+    digest: std.Build.LazyPath,
+
+    fn init(
+        b: *std.Build,
+        interpreter: ExeRunner,
+        helper: ExeRunner,
+        ffi_installs: []const *std.Build.Step.InstallArtifact,
+    ) TestInputs {
+        const digest_run = b.addSystemCommand(&.{"cksum"});
+        digest_run.setName("digest integration test inputs");
+        digest_run.addFileArg(interpreter.stamp);
+        digest_run.addFileArg(helper.stamp);
+
+        // Cases load the FFI libraries from their install directory, so the digest reads them
+        // there, after the installs.
+        for (ffi_installs) |install| {
+            const installed = b.getInstallPath(install.dest_dir.?, install.dest_sub_path);
+            digest_run.addFileArg(.{ .cwd_relative = installed });
+            digest_run.step.dependOn(&install.step);
+        }
+
+        for (collectTestInputPaths(b)) |path| digest_run.addFileArg(b.path(path));
+
+        return .{ .digest = digest_run.captureStdOut() };
+    }
+};
+
+/// The source files an integration case can read without naming them as inputs, collected in one
+/// walk per configure. Sorted, so the digest step's argv does not depend on directory order.
+///
+/// Goldens under `tests/integration/` are left out, since each case keys on its own. Any path with
+/// a `_tmp_*` component is left out too, because cases write scratch files there while they run.
+fn collectTestInputPaths(b: *std.Build) []const []const u8 {
+    var paths: std.ArrayListUnmanaged([]const u8) = .{};
+    paths.append(b.allocator, "src/prelude.1z") catch @panic("OOM");
+    appendTreePaths(b, &paths, "lib", ".1z", null);
+    appendTreePaths(b, &paths, "examples", ".1z", null);
+    appendTreePaths(b, &paths, "tests/integration", null, ".golden");
+    appendTreePaths(b, &paths, "tests/fixtures", null, null);
+    appendTreePaths(b, &paths, "ext/toy", null, null);
+
+    std.mem.sort([]const u8, paths.items, {}, struct {
+        fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+            return std.mem.lessThan(u8, lhs, rhs);
+        }
+    }.lessThan);
+
+    return paths.items;
+}
+
+fn appendTreePaths(
+    b: *std.Build,
+    paths: *std.ArrayListUnmanaged([]const u8),
+    dir_name: []const u8,
+    only_suffix: ?[]const u8,
+    skip_suffix: ?[]const u8,
+) void {
+    var dir = b.build_root.handle.openDir(dir_name, .{ .iterate = true }) catch |err| {
+        std.debug.print("Warning: Could not open {s}/: {}\n", .{ dir_name, err });
+        return;
+    };
+    defer dir.close();
+
+    var walker = dir.walk(b.allocator) catch |err| {
+        std.debug.print("Warning: Could not walk {s}/: {}\n", .{ dir_name, err });
+        return;
+    };
+    defer walker.deinit();
+
+    while (walker.next() catch null) |entry| {
+        if (entry.kind != .file) continue;
+        if (hasScratchComponent(entry.path)) continue;
+        if (only_suffix) |suffix| {
+            if (!std.mem.endsWith(u8, entry.path, suffix)) continue;
+        }
+        if (skip_suffix) |suffix| {
+            if (std.mem.endsWith(u8, entry.path, suffix)) continue;
+        }
+        paths.append(b.allocator, b.fmt("{s}/{s}", .{ dir_name, entry.path })) catch @panic("OOM");
+    }
+}
+
+fn hasScratchComponent(path: []const u8) bool {
+    var components = std.mem.tokenizeScalar(u8, path, std.fs.path.sep);
+    while (components.next()) |component| {
+        if (std.mem.startsWith(u8, component, "_tmp_")) return true;
+    }
+    return false;
+}
+
+/// The exit code and output a wrapped case must produce. The helper judges them itself, so the case
+/// needs no separate diff step.
+const OutputExpectation = struct {
+    exit_code: u8,
+    stdout_golden: ?[]const u8,
+    stderr_golden: ?[]const u8,
+    actual_label: []const u8,
+};
+
 fn addWrappedCommand(
     b: *std.Build,
-    helper: *std.Build.Step.Compile,
+    helper: HelperCommand,
     label: []const u8,
     timeout_secs: u32,
     print_slow: bool,
@@ -997,9 +1179,13 @@ fn addWrappedCommand(
     stdin_file: ?std.Build.LazyPath,
     status_files: *std.ArrayListUnmanaged(std.Build.LazyPath),
     extra_inputs: []const std.Build.LazyPath,
+    expect: ?OutputExpectation,
 ) *std.Build.Step.Run {
     const run = std.Build.Step.Run.create(b, label);
-    run.addArtifactArg(helper);
+    switch (helper) {
+        .artifact => |artifact| run.addArtifactArg(artifact),
+        .runner => |runner| runner.addArgTo(run),
+    }
     run.addArg("run");
     run.addArg("--label");
     run.addArg(label);
@@ -1016,6 +1202,24 @@ fn addWrappedCommand(
     if (stdin_file) |file| {
         run.addArg("--stdin-file");
         run.addFileArg(file);
+    }
+    if (expect) |e| {
+        run.addArg("--expect-exit");
+        run.addArg(b.fmt("{d}", .{e.exit_code}));
+        if (e.stdout_golden) |golden| {
+            run.addArg("--expect-stdout");
+            run.addFileArg(b.path(golden));
+        } else {
+            run.addArg("--expect-stdout-empty");
+        }
+        if (e.stderr_golden) |golden| {
+            run.addArg("--expect-stderr");
+            run.addFileArg(b.path(golden));
+        } else {
+            run.addArg("--expect-stderr-empty");
+        }
+        run.addArg("--actual-label");
+        run.addArg(e.actual_label);
     }
     run.addArg("--");
     for (extra_inputs) |input| run.addFileInput(input);
@@ -1043,13 +1247,13 @@ fn addVerboseSummary(
 
 fn addIntegrationTests(
     b: *std.Build,
-    artifact: *std.Build.Step.Compile,
-    helper: *std.Build.Step.Compile,
+    inputs: TestInputs,
+    runner: ExeRunner,
+    helper_runner: ExeRunner,
     test_step: *std.Build.Step,
     update_files: ?**std.Build.Step.UpdateSourceFiles,
     status_files: *std.ArrayListUnmanaged(std.Build.LazyPath),
     test_entries: []const TestEntry,
-    has_diff: bool,
     jit_mode: bool,
     timeout_secs: u32,
     verbose_test_reporting: bool,
@@ -1076,22 +1280,35 @@ fn addIntegrationTests(
             b.fmt("integration: {s}", .{te.name_without_ext});
         const effective_timeout_secs = caseTimeoutSeconds(te.flags_lines, te.flags_path, timeout_secs);
         const wrapper_timeout_secs = effective_timeout_secs +| 1;
+
+        // The helper judges a wrapped case's exit code and output itself. A `direct_run` case has
+        // no helper, and a `direct_expect` case asks for the build runner's own comparison, so
+        // both keep the checks below.
+        const helper_judges = !te.direct_run and te.stdio_expect_mode == .diff_capture;
+        const expect: ?OutputExpectation = if (helper_judges) .{
+            .exit_code = te.expected_exit_code orelse 0,
+            .stdout_golden = if (te.has_stdout_golden) te.stdout_golden_path else null,
+            .stderr_golden = if (te.has_stderr_golden) te.stderr_golden_path else null,
+            .actual_label = te.file_path,
+        } else null;
+
         const test_run = if (te.direct_run)
-            b.addRunArtifact(artifact)
+            runner.addRun(b)
         else
             addWrappedCommand(
                 b,
-                helper,
+                .{ .runner = helper_runner },
                 label,
                 wrapper_timeout_secs,
                 verbose_test_reporting,
                 slow_test_threshold_ms,
                 if (te.has_stdin) b.path(te.stdin_path) else null,
                 status_files,
-                &.{artifact.getEmittedBin()},
+                &.{},
+                expect,
             );
         if (!te.direct_run) {
-            test_run.addArtifactArg(artifact);
+            runner.addArgTo(test_run);
         } else if (te.has_stdin) {
             test_run.setStdIn(.{ .bytes = te.stdin_content });
         }
@@ -1106,32 +1323,20 @@ fn addIntegrationTests(
             }
             previous_serial_test_run = &test_run.step;
         }
-        configureIntegrationRun(b, test_run, te, timeout_secs, jit_mode, test_threads);
+        configureIntegrationRun(b, test_run, te, timeout_secs, jit_mode, test_threads, inputs);
+        test_step.dependOn(&test_run.step);
 
-        if (te.has_stderr_golden) {
-            test_run.addFileInput(b.path(te.stderr_golden_path));
-        }
-        if (te.has_stdout_golden) {
-            test_run.addFileInput(b.path(te.stdout_golden_path));
-        }
+        // The helper exits 0 only when the case passed. Declaring that as a check keeps the build
+        // runner from printing the helper's report a second time under `error: stderr:`.
+        if (helper_judges) test_run.expectExitCode(0);
 
-        test_run.expectExitCode(te.expected_exit_code orelse 0);
+        if (!helper_judges) {
+            if (te.has_stderr_golden) test_run.addFileInput(b.path(te.stderr_golden_path));
+            if (te.has_stdout_golden) test_run.addFileInput(b.path(te.stdout_golden_path));
 
-        if (has_diff and te.stdio_expect_mode == .diff_capture) {
-            addGoldenDiff(b, test_step, test_run.captureStdOut(), if (te.has_stdout_golden) te.stdout_golden_path else null, te.file_path);
-            addGoldenDiff(b, test_step, test_run.captureStdErr(), if (te.has_stderr_golden) te.stderr_golden_path else null, te.file_path);
-        } else {
-            if (te.has_stdout_golden) {
-                test_run.expectStdOutEqual(te.stdout_content);
-            } else {
-                test_run.expectStdOutEqual("");
-            }
-            if (te.has_stderr_golden) {
-                test_run.expectStdErrEqual(te.stderr_content);
-            } else {
-                test_run.expectStdErrEqual("");
-            }
-            test_step.dependOn(&test_run.step);
+            test_run.expectExitCode(te.expected_exit_code orelse 0);
+            test_run.expectStdOutEqual(if (te.has_stdout_golden) te.stdout_content else "");
+            test_run.expectStdErrEqual(if (te.has_stderr_golden) te.stderr_content else "");
         }
 
         // Update golden (only for non-JIT mode)
@@ -1139,7 +1344,7 @@ fn addIntegrationTests(
             const update_label = b.fmt("update-golden: {s}", .{te.name_without_ext});
             const update_timeout_secs = effective_timeout_secs +| 1;
             const update_run = std.Build.Step.Run.create(b, update_label);
-            update_run.addArtifactArg(helper);
+            helper_runner.addArgTo(update_run);
             update_run.addArg("run");
             update_run.addArg("--label");
             update_run.addArg(update_label);
@@ -1161,9 +1366,9 @@ fn addIntegrationTests(
                 update_run.addFileArg(b.path(te.stdin_path));
             }
             update_run.addArg("--");
-            update_run.addFileInput(artifact.getEmittedBin());
-            update_run.addArtifactArg(artifact);
-            configureIntegrationRun(b, update_run, te, timeout_secs, false, test_threads);
+            runner.addArgTo(update_run);
+            for (case_library_installs) |install| update_run.step.dependOn(install);
+            configureIntegrationRun(b, update_run, te, timeout_secs, false, test_threads, inputs);
             uf_ptr.*.addCopyFileToSource(update_run.captureStdOut(), te.stdout_golden_path);
 
             const update_exit_code = te.expected_exit_code orelse 0;
@@ -1448,7 +1653,7 @@ fn addAotTests(
         const compile_label = b.fmt("aot build: {s}", .{te.name_without_ext});
         const compile_run = addWrappedCommand(
             b,
-            helper,
+            .{ .artifact = helper },
             compile_label,
             timeout_secs,
             verbose_test_reporting,
@@ -1456,6 +1661,7 @@ fn addAotTests(
             null,
             status_files,
             &.{artifact.getEmittedBin()},
+            null,
         );
         compile_run.addArg(exe_path);
         compile_run.setName(compile_label);
@@ -1652,7 +1858,7 @@ fn addAotTests(
         const exec_label = b.fmt("aot run: {s}", .{te.name_without_ext});
         const exec_run = addWrappedCommand(
             b,
-            helper,
+            .{ .artifact = helper },
             exec_label,
             run_timeout_secs,
             verbose_test_reporting,
@@ -1660,6 +1866,7 @@ fn addAotTests(
             null,
             status_files,
             &.{aot_binary},
+            null,
         );
         exec_run.addFileArg(aot_binary);
         exec_run.setName(exec_label);
@@ -1760,6 +1967,7 @@ fn configureIntegrationRun(
     timeout_secs: u32,
     jit_mode: bool,
     test_threads: []const u8,
+    inputs: TestInputs,
 ) void {
     var raw_mode = false;
     var detected_subcommand: ?[]const u8 = null;
@@ -1802,7 +2010,7 @@ fn configureIntegrationRun(
                 }
             }
         }
-        addCommonFileDeps(b, run);
+        run.addFileInput(inputs.digest);
         if (te.has_flags) run.addFileInput(b.path(te.flags_path));
         if (te.has_stdin) run.addFileInput(b.path(te.stdin_path));
         if (te.has_exitcode) run.addFileInput(b.path(te.exitcode_path));
@@ -1857,7 +2065,7 @@ fn configureIntegrationRun(
             }
         }
     }
-    addCommonFileDeps(b, run);
+    run.addFileInput(inputs.digest);
     if (te.has_args) run.addFileInput(b.path(te.args_path));
     if (te.has_stdin) run.addFileInput(b.path(te.stdin_path));
     if (te.has_flags) run.addFileInput(b.path(te.flags_path));
@@ -2037,7 +2245,7 @@ fn addLspTests(
         const label = b.fmt("lsp: {s}", .{te.name_without_ext});
         const test_run = addWrappedCommand(
             b,
-            helper,
+            .{ .artifact = helper },
             label,
             timeout_secs,
             verbose_test_reporting,
@@ -2045,6 +2253,7 @@ fn addLspTests(
             stdin_file,
             status_files,
             &.{lsp_artifact.getEmittedBin()},
+            null,
         );
         test_run.addArtifactArg(lsp_artifact);
         test_run.setName(label);
