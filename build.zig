@@ -367,7 +367,7 @@ pub fn build(b: *std.Build) void {
     const ffi_installs = [_]*std.Build.Step.InstallArtifact{ install_toy_shared, install_lua_shared };
     const test_inputs = TestInputs.init(b, exe_runner, helper_runner, &ffi_installs);
 
-    addIntegrationTests(b, test_inputs, exe_runner, &shared_lib_installs, test_case_helper, helper_runner, integration_test_step, &update_files, &integration_status_files, test_entries, has_diff, false, test_case_timeout_secs, verbose_test_reporting, slow_test_threshold_ms, test_filter, test_threads);
+    addIntegrationTests(b, test_inputs, exe_runner, &shared_lib_installs, test_case_helper, helper_runner, integration_test_step, &update_files, &integration_status_files, test_entries, false, test_case_timeout_secs, verbose_test_reporting, slow_test_threshold_ms, test_filter, test_threads);
     if (verbose_test_reporting) addVerboseSummary(b, test_case_helper, integration_test_step, "integration", integration_status_files.items);
 
     update_golden_step.dependOn(&update_files.step);
@@ -392,7 +392,7 @@ pub fn build(b: *std.Build) void {
     eager_test_step.dependOn(&install_lua_shared.step);
     var eager_status_files = std.ArrayListUnmanaged(std.Build.LazyPath){};
 
-    addIntegrationTests(b, test_inputs, exe_runner, &shared_lib_installs, test_case_helper, helper_runner, eager_test_step, null, &eager_status_files, test_entries, has_diff, true, test_case_timeout_secs, verbose_test_reporting, slow_test_threshold_ms, test_filter, test_threads);
+    addIntegrationTests(b, test_inputs, exe_runner, &shared_lib_installs, test_case_helper, helper_runner, eager_test_step, null, &eager_status_files, test_entries, true, test_case_timeout_secs, verbose_test_reporting, slow_test_threshold_ms, test_filter, test_threads);
     if (verbose_test_reporting) addVerboseSummary(b, test_case_helper, eager_test_step, "eager integration", eager_status_files.items);
 
     // Formatter tests
@@ -437,6 +437,7 @@ pub fn build(b: *std.Build) void {
             &fmt_status_files,
             &.{},
             false,
+            null,
         );
         fmt_run.addArtifactArg(exe);
         fmt_run.addArg("fmt");
@@ -516,6 +517,7 @@ pub fn build(b: *std.Build) void {
             &fmt_1z_status_files,
             &.{},
             false,
+            null,
         );
         actual_run.addArtifactArg(exe);
         actual_run.addArg("fmt");
@@ -1363,6 +1365,15 @@ fn captureGitCommit(b: *std.Build) []const u8 {
     return b.allocator.dupe(u8, trimmed) catch "";
 }
 
+/// The exit code and output a wrapped case must produce. The helper judges them itself, so the case
+/// needs no separate normalize or diff step.
+const OutputExpectation = struct {
+    exit_code: u8,
+    stdout_golden: ?[]const u8,
+    stderr_golden: ?[]const u8,
+    actual_label: []const u8,
+};
+
 fn addWrappedCommand(
     b: *std.Build,
     helper: HelperCommand,
@@ -1374,6 +1385,7 @@ fn addWrappedCommand(
     status_files: *std.ArrayListUnmanaged(std.Build.LazyPath),
     extra_inputs: []const std.Build.LazyPath,
     stderr_on_failure: bool,
+    expect: ?OutputExpectation,
 ) *std.Build.Step.Run {
     const run = std.Build.Step.Run.create(b, label);
     switch (helper) {
@@ -1399,6 +1411,25 @@ fn addWrappedCommand(
     if (stdin_file) |file| {
         run.addArg("--stdin-file");
         run.addFileArg(file);
+    }
+    if (expect) |e| {
+        run.addArg("--expect-exit");
+        run.addArg(b.fmt("{d}", .{e.exit_code}));
+        if (e.stdout_golden) |golden| {
+            run.addArg("--expect-stdout");
+            run.addFileArg(b.path(golden));
+        } else {
+            run.addArg("--expect-stdout-empty");
+        }
+        if (e.stderr_golden) |golden| {
+            run.addArg("--expect-stderr");
+            run.addFileArg(b.path(golden));
+        } else {
+            run.addArg("--expect-stderr-empty");
+        }
+        run.addArg("--normalize-stderr");
+        run.addArg("--actual-label");
+        run.addArg(e.actual_label);
     }
     run.addArg("--");
     for (extra_inputs) |input| run.addFileInput(input);
@@ -1588,7 +1619,6 @@ fn addIntegrationTests(
     update_files: ?**std.Build.Step.UpdateSourceFiles,
     status_files: *std.ArrayListUnmanaged(std.Build.LazyPath),
     test_entries: []const TestEntry,
-    has_diff: bool,
     jit_mode: bool,
     timeout_secs: u32,
     verbose_test_reporting: bool,
@@ -1615,6 +1645,18 @@ fn addIntegrationTests(
             b.fmt("integration: {s}", .{te.name_without_ext});
         const effective_timeout_secs = caseTimeoutSeconds(te.flags_lines, te.flags_path, timeout_secs);
         const wrapper_timeout_secs = effective_timeout_secs +| 1;
+
+        // The helper judges a wrapped case's exit code and output itself. A `direct_run` case has
+        // no helper, and a `direct_expect` case asks for the build runner's own comparison, so
+        // both keep the checks below.
+        const helper_judges = !te.direct_run and te.stdio_expect_mode == .diff_capture;
+        const expect: ?OutputExpectation = if (helper_judges) .{
+            .exit_code = te.expected_exit_code orelse 0,
+            .stdout_golden = if (te.has_stdout_golden) te.stdout_golden_path else null,
+            .stderr_golden = if (te.has_stderr_golden) te.stderr_golden_path else null,
+            .actual_label = te.file_path,
+        } else null;
+
         const test_run = if (te.direct_run)
             runner.addRun(b)
         else
@@ -1629,6 +1671,7 @@ fn addIntegrationTests(
                 status_files,
                 &.{},
                 false,
+                expect,
             );
         if (!te.direct_run) {
             runner.addArgTo(test_run);
@@ -1647,34 +1690,25 @@ fn addIntegrationTests(
             previous_serial_test_run = &test_run.step;
         }
         configureIntegrationRun(b, test_run, te, timeout_secs, jit_mode, test_threads, runner, inputs);
+        test_step.dependOn(&test_run.step);
 
-        if (te.has_stderr_golden) {
-            test_run.addFileInput(b.path(te.stderr_golden_path));
-        }
-        if (te.has_stdout_golden) {
-            test_run.addFileInput(b.path(te.stdout_golden_path));
-        }
+        // The helper exits 0 only when the case passed. Declaring that as a check keeps the build
+        // runner from printing the helper's report a second time under `error: stderr:`.
+        if (helper_judges) test_run.expectExitCode(0);
 
-        test_run.expectExitCode(te.expected_exit_code orelse 0);
+        if (!helper_judges) {
+            if (te.has_stderr_golden) test_run.addFileInput(b.path(te.stderr_golden_path));
+            if (te.has_stdout_golden) test_run.addFileInput(b.path(te.stdout_golden_path));
 
-        if (has_diff and te.stdio_expect_mode == .diff_capture) {
-            addGoldenDiff(b, test_step, test_run.captureStdOut(), if (te.has_stdout_golden) te.stdout_golden_path else null, te.file_path);
-            addGoldenDiff(b, test_step, normalizeStderr(b, test_run.captureStdErr()), if (te.has_stderr_golden) te.stderr_golden_path else null, te.file_path);
-        } else {
-            if (te.has_stdout_golden) {
-                test_run.expectStdOutEqual(te.stdout_content);
-            } else {
-                test_run.expectStdOutEqual("");
-            }
+            test_run.expectExitCode(te.expected_exit_code orelse 0);
+            test_run.expectStdOutEqual(if (te.has_stdout_golden) te.stdout_content else "");
             if (te.has_stderr_golden) {
-                const normalize = b.addSystemCommand(&.{ "sed", stderr_normalize_script });
-                normalize.addFileArg(test_run.captureStdErr());
+                const normalize = normalizeStderrRun(b, helper_runner, test_run.captureStdErr());
                 normalize.expectStdOutEqual(te.stderr_content);
                 test_step.dependOn(&normalize.step);
             } else {
                 test_run.expectStdErrEqual("");
             }
-            test_step.dependOn(&test_run.step);
         }
 
         // Update golden (only for non-JIT mode)
@@ -1713,7 +1747,7 @@ fn addIntegrationTests(
             if (update_exit_code != 0) {
                 update_run.expectExitCode(update_exit_code);
             }
-            const update_stderr = normalizeStderr(b, update_run.captureStdErr());
+            const update_stderr = normalizeStderrRun(b, helper_runner, update_run.captureStdErr()).captureStdOut();
             if (te.has_stderr_golden or update_exit_code != 0 or te.has_exitcode) {
                 uf_ptr.*.addCopyFileToSource(update_stderr, te.stderr_golden_path);
             } else {
@@ -2058,6 +2092,7 @@ fn addAotTests(
             status_files,
             &.{artifact.getEmittedBin()},
             !is_build_only,
+            null,
         );
         compile_run.addArg(exe_path);
         compile_run.setName(compile_label);
@@ -2262,6 +2297,7 @@ fn addAotTests(
             status_files,
             &.{aot_binary},
             false,
+            null,
         );
         exec_run.addFileArg(aot_binary);
         exec_run.setName(exec_label);
@@ -2502,19 +2538,14 @@ fn configureIntegrationRun(
     if (te.has_env) run.addFileInput(b.path(te.env_path));
 }
 
-/// The scheduler's task dump names the raw descriptor a parked task waits on. The multiplexer
-/// holds descriptors of its own, and kqueue and epoll take a different number of them, so the
-/// value differs between platforms.
-///
-/// The dump's scope grouping token is a raw pointer, so ASLR makes it differ between runs.
-const stderr_normalize_script = "s|blocked_fd=[0-9][0-9]*|blocked_fd=<fd>|g;s|scope=0x[0-9a-f][0-9a-f]*|scope=<scope>|g";
-
-/// Rewrite stderr fields a golden cannot pin. Applied on both the comparison and the
-/// update-golden path so the two agree.
-fn normalizeStderr(b: *std.Build, captured: std.Build.LazyPath) std.Build.LazyPath {
-    const normalize = b.addSystemCommand(&.{ "sed", stderr_normalize_script });
+/// A step that rewrites captured stderr's unpinnable fields, with the code a judged case's own
+/// comparison uses, so a golden update writes what the comparison expects.
+fn normalizeStderrRun(b: *std.Build, helper: ExeRunner, captured: std.Build.LazyPath) *std.Build.Step.Run {
+    const normalize = std.Build.Step.Run.create(b, "normalize stderr");
+    helper.addArgTo(normalize);
+    normalize.addArg("normalize");
     normalize.addFileArg(captured);
-    return normalize.captureStdOut();
+    return normalize;
 }
 
 /// Write `captured` to `golden_path` during a golden update, only when it is non-empty.
@@ -2772,6 +2803,7 @@ fn addLspTests(
             status_files,
             &.{lsp_artifact.getEmittedBin()},
             false,
+            null,
         );
         test_run.addArtifactArg(lsp_artifact);
         test_run.setName(label);
