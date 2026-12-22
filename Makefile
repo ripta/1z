@@ -482,13 +482,13 @@ lsp-test: ## Run LSP server tests
 update-golden: update-integration-golden update-aot-golden update-lsp-golden update-fmt-golden ## Update all golden files
 
 update-aot-golden: ## Update AOT test golden files
-	timeout $(TARGET_TIMEOUT) $(ZIG) build update-aot-golden --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) $(TEST_FILTER_ARG)
+	timeout $(AOT_SUITE_TIMEOUT) $(ZIG) build update-aot-golden --prefix $(ZIG_PREFIX) $(ZIG_TEST_JOBS_ARG) $(TEST_FILTER_ARG)
 
 update-lsp-golden: ## Update LSP test golden files
 	timeout $(TARGET_TIMEOUT) $(ZIG) build update-lsp-golden --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) $(TEST_FILTER_ARG)
 
 update-integration-golden: ## Update integration test golden files
-	timeout $(TARGET_TIMEOUT) $(ZIG) build update-golden --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) $(TEST_FILTER_ARG)
+	timeout $(SUITE_TIMEOUT) $(ZIG) build update-golden --prefix $(ZIG_PREFIX) $(ZIG_TEST_JOBS_ARG) $(TEST_FILTER_ARG)
 
 update-fmt-golden: ## Update formatter test golden files
 	timeout $(TARGET_TIMEOUT) $(ZIG) build update-fmt-golden --prefix $(ZIG_PREFIX) $(ZIG_JOBS_ARG) $(TEST_FILTER_ARG)
