@@ -29,12 +29,24 @@ untestable() {
 }
 
 git rev-parse --git-dir >/dev/null 2>&1 || run_suite "no git repository in the workspace"
+head=$(git rev-parse HEAD) || run_suite "no HEAD commit"
 
+# CI checks out a shallow clone, so the merge base or the parent may be missing at first. Deepen in growing steps
+# until it appears. The steps are bounded so a far-diverged branch falls back to the full suite.
 if [ -n "${BASE_BRANCH:-}" ]; then
   git fetch --quiet origin "$BASE_BRANCH" || run_suite "could not fetch origin/$BASE_BRANCH"
-  base=$(git merge-base FETCH_HEAD HEAD) || run_suite "no merge base with origin/$BASE_BRANCH"
+  base_tip=$(git rev-parse FETCH_HEAD)
+
+  for depth in 50 200 1000; do
+    base=$(git merge-base "$base_tip" "$head" 2>/dev/null) && break
+    git fetch --quiet --deepen="$depth" origin "$BASE_BRANCH" "$head" || run_suite "could not deepen the history"
+  done
+  base=${base:-$(git merge-base "$base_tip" "$head" 2>/dev/null)} || run_suite "no merge base with origin/$BASE_BRANCH"
 else
-  base=$(git rev-parse --verify --quiet HEAD^1) || run_suite "no parent commit to compare against"
+  base=$(git rev-parse --verify --quiet HEAD^1) || {
+    git fetch --quiet --deepen=1 origin "$head" || run_suite "could not fetch the parent commit"
+    base=$(git rev-parse --verify --quiet HEAD^1) || run_suite "no parent commit to compare against"
+  }
 fi
 
 changed=$(git diff --name-only "$base" HEAD) || run_suite "could not diff against $base"
