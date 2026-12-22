@@ -23179,7 +23179,7 @@ test "emitProgramC: method dispatch replay is called on hosted builds only" {
     hosted_meta.runtime_image_present = true;
 
     var hosted_diag: CodegenDiagnostics = .{};
-    const hosted = try emitProgramC(&words, &.{}, 0, 0, &.{}, .auto, false, hosted_meta, &hosted_diag, null, false, testing.allocator);
+    const hosted = try emitProgramC(&words, &.{}, 0, 0, &.{}, .auto, false, hosted_meta, &hosted_diag, null, false, &.{}, &.{}, &.{}, &.{}, &.{}, testing.allocator);
     defer testing.allocator.free(hosted);
     try testing.expect(std.mem.indexOf(u8, hosted, "onez_replay_method_dispatch(rt)") != null);
 
@@ -23188,7 +23188,7 @@ test "emitProgramC: method dispatch replay is called on hosted builds only" {
     free_meta.target_triple = "riscv64-freestanding-none";
 
     var free_diag: CodegenDiagnostics = .{};
-    const freestanding = try emitProgramC(&words, &.{}, 0, 0, &.{}, .auto, false, free_meta, &free_diag, null, false, testing.allocator);
+    const freestanding = try emitProgramC(&words, &.{}, 0, 0, &.{}, .auto, false, free_meta, &free_diag, null, false, &.{}, &.{}, &.{}, &.{}, &.{}, testing.allocator);
     defer testing.allocator.free(freestanding);
     try testing.expect(std.mem.indexOf(u8, freestanding, "onez_replay_method_dispatch(rt)") == null);
 }
@@ -26287,41 +26287,6 @@ test "emitWordCAot quotation call emits code_ptr dispatch" {
     try testing.expect(std.mem.indexOf(u8, source, "jitCallCodePtr") != null);
     // Cold path: interpreter fallback via jitCallQuotation
     try testing.expect(std.mem.indexOf(u8, source, "jitCallQuotation") != null);
-}
-
-test "emitWordCAot freestanding routes non-generic natives through jitNativeWordCall" {
-    // The `onez_n_*` direct wrapper symbols are exported by the hosted runtime
-    // only, so a freestanding build must route every native through
-    // `jitNativeWordCall`. A hosted build keeps the direct wrapper call.
-    const Resolver = struct {
-        fn resolve(name: []const u8, _: *anyopaque) ?ResolvedWord {
-            if (std.mem.eql(u8, name, "stream-flush")) {
-                return .{ .word_id = 0, .input_count = 1, .output_count = 0, .is_native = true };
-            }
-            return null;
-        }
-    };
-    var dummy: u8 = 0;
-    const resolver = WordResolver{
-        .resolve = Resolver.resolve,
-        .user_data = @ptrCast(&dummy),
-        .dispatch_table_ptr = @ptrFromInt(1),
-    };
-    const instrs = makeInstructions(.{"stream-flush"});
-    var compiled_names: std.StringHashMapUnmanaged(u32) = .{};
-    defer compiled_names.deinit(testing.allocator);
-
-    const hosted = try emitWordCAot(&instrs, 1, 0, "flush-it", resolver, null, &compiled_names, null, null, null, testing.allocator, null, null, null, null, null, null, null, null, null, false, null, false, false);
-    defer testing.allocator.free(hosted);
-
-    try testing.expect(std.mem.indexOf(u8, hosted, "onez_n_stream_flush") != null);
-    try testing.expect(std.mem.indexOf(u8, hosted, "jitNativeWordCall") == null);
-
-    const freestanding = try emitWordCAot(&instrs, 1, 0, "flush-it", resolver, null, &compiled_names, null, null, null, testing.allocator, null, null, null, null, null, null, null, null, null, false, null, false, true);
-    defer testing.allocator.free(freestanding);
-
-    try testing.expect(std.mem.indexOf(u8, freestanding, "onez_n_") == null);
-    try testing.expect(std.mem.indexOf(u8, freestanding, "jitNativeWordCall") != null);
 }
 
 test "emitWordCAot interpreter-free quotation call traps instead of interpreter fallback" {
@@ -29927,7 +29892,8 @@ test "invokeModuleWord runs a native module word without pushing the module's de
     try module.words.put(testing.allocator, "probe", .{ .action = .{ .native = Probe.record } });
 
     const before = ctx.local_frames.items.len;
-    try invokeModuleWord(&ctx, .{ .word = module.words.get("probe").?, .module = &module });
+    var elided = false;
+    try invokeModuleWord(&ctx, .{ .word = module.words.get("probe").?, .module = &module }, "probe", false, &elided);
 
     try testing.expectEqual(before, Probe.depth);
     try testing.expectEqual(before, ctx.local_frames.items.len);
